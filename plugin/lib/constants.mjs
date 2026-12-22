@@ -71,6 +71,7 @@ export const DEFAULTS = Object.freeze({
   TIDY_CHECK_INTERVAL_MINUTES: 60,
   GO_CLI_PATH: '',
   COMPACT_REPLACE_NATIVE: false,
+  COMPACT_THRESHOLD_PERCENT: 0,
 })
 
 /** 合法性与边界。 */

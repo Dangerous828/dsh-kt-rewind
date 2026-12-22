@@ -1527,6 +1527,15 @@
         var compactPair = useState(null)
         var compactCfg = compactPair[0]
         var setCompactCfg = compactPair[1]
+        var thresholdPair = useState('')
+        var thresholdDraft = thresholdPair[0]
+        var setThresholdDraft = thresholdPair[1]
+
+        useEffect(function () {
+          if (!compactCfg) return
+          var current = Number(compactCfg.thresholdPercent) > 0 ? String(compactCfg.thresholdPercent) : ''
+          setThresholdDraft(current)
+        }, [compactCfg && compactCfg.thresholdPercent])
 
         function refreshCompact() {
           return callTidy('tidyCall', [JSON.stringify({ op: 'compactSettingsGet' })]).then(function (raw) {
@@ -1545,6 +1554,27 @@
             setBusy(false)
             if (!out.ok) { setError(out.error); return }
             setMessage({ kind: 'ok', text: next === true ? '已接管上下文压缩：原生自动压缩、溢出恢复与 /compact 将按指南文档生成交接文档' : '已关闭接管：恢复 DSH 原生压缩' })
+            void refreshCompact()
+          }, function (caught) { setBusy(false); setError(formatRemoteError(caught)) })
+        }
+
+        function saveThreshold() {
+          if (busy) return
+          var raw = String(thresholdDraft == null ? '' : thresholdDraft).trim()
+          var percent = raw === '' ? 0 : Number(raw)
+          if (!Number.isInteger(percent) || percent < 0 || percent > 99) {
+            setMessage({ kind: 'error', text: '压缩触发阈值请输入 0–99 的整数（留空表示使用宿主原生阈值）' })
+            return
+          }
+          if (compactCfg && percent === (compactCfg.thresholdPercent || 0)) return
+          setBusy(true)
+          setMessage(null)
+          setError(null)
+          callTidy('tidyCall', [JSON.stringify({ op: 'compactSettingsSet', thresholdPercent: percent })]).then(function (res) {
+            var out = parseTidyInner(res)
+            setBusy(false)
+            if (!out.ok) { setError(out.error); return }
+            setMessage({ kind: 'ok', text: percent > 0 ? '压缩触发阈值已设为 ' + percent + '%' : '已恢复宿主原生压缩阈值' })
             void refreshCompact()
           }, function (caught) { setBusy(false); setError(formatRemoteError(caught)) })
         }
@@ -1702,6 +1732,22 @@
                 onChange: function (event) { toggleReplaceNative(!!(event && event.target && event.target.checked)) },
               }),
               createElement('span', null, '用本插件替代原生压缩（自动压缩、溢出恢复与 /compact）')),
+            createElement('label', { className: 'kt-rewind-tidy-field' },
+              createElement('span', null, '触发压缩的上下文占比（%）'),
+              createElement('input', {
+                type: 'number',
+                min: 1,
+                max: 99,
+                step: 1,
+                className: 'kt-rewind-tidy-input',
+                'data-kt-rewind-compact-threshold': '',
+                placeholder: '留空用原生',
+                value: thresholdDraft,
+                disabled: busy,
+                onChange: function (event) { setThresholdDraft(event && event.target ? String(event.target.value) : '') },
+                onBlur: saveThreshold,
+                onKeyDown: function (event) { if (event && event.key === 'Enter') { event.preventDefault?.(); saveThreshold() } },
+              })),
             createElement('p', { className: 'kt-rewind-tidy-meta' },
               '保留要求文档：' + compactCfg.preservePath + (compactCfg.preserveExists ? '（已存在，会追加到内置指南）' : '（未创建；新建此文件写入必须保留的内容）'))))
         }

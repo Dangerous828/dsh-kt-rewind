@@ -151,6 +151,7 @@ export function resolveConfig(config = {}) {
     tidyCheckIntervalMinutes: readConfigField(raw.tidyCheckIntervalMinutes) ?? DEFAULTS.TIDY_CHECK_INTERVAL_MINUTES,
     goCliPath: readConfigField(raw.goCliPath) ?? DEFAULTS.GO_CLI_PATH,
     compactReplaceNative: readConfigField(raw.compactReplaceNative) ?? DEFAULTS.COMPACT_REPLACE_NATIVE,
+    compactThresholdPercent: readConfigField(raw.compactThresholdPercent) ?? DEFAULTS.COMPACT_THRESHOLD_PERCENT,
   }
   if (resolved.enabled === false) return resolved
   if (typeof resolved.enabled !== 'boolean') throw badConfig('enabled must be a boolean')
@@ -861,6 +862,7 @@ export async function apply(ctx, config = {}) {
       ok: true,
       json: JSON.stringify({
         replaceNative: getLive().compactReplaceNative === true,
+        thresholdPercent: getLive().compactThresholdPercent ?? 0,
         preservePath,
         preserveExists,
         activeEngines: compactionOverride.count(),
@@ -869,19 +871,36 @@ export async function apply(ctx, config = {}) {
   }
 
   /**
-   * 写入 compactReplaceNative 开关（通过 DSH Settings 服务持久化到 profile 配置；volatile 字段即时生效）。
-   * @param {boolean} enabled - 是否接管原生压缩。
+   * 写入压缩设置（compactReplaceNative 开关与/或 compactThresholdPercent 触发百分比；通过 DSH Settings 持久化，volatile 即时生效）。
+   * @param {{replaceNative?: unknown, thresholdPercent?: unknown}} patch - 要保存的字段。
    * @returns {Promise<{ok: true, json: string} | {ok: false, error: string}>} 结果。
    */
-  async function setCompactionReplace(enabled) {
+  async function setCompactionSettings(patch) {
     const settings = ctx.get('settings')
     if (settings === undefined || typeof settings.update !== 'function') {
-      return { ok: false, error: 'settings 服务不可用，无法保存压缩开关' }
+      return { ok: false, error: 'settings 服务不可用，无法保存压缩设置' }
     }
+    const fields = {}
+    if (typeof patch?.replaceNative === 'boolean') fields.compactReplaceNative = patch.replaceNative
+    if (patch?.thresholdPercent !== undefined) {
+      const percent = Number(patch.thresholdPercent)
+      if (!Number.isInteger(percent) || percent < 0 || percent > 99) {
+        return { ok: false, error: '压缩触发阈值必须是 0–99 的整数（百分数；0 或留空 = 使用宿主原生阈值）' }
+      }
+      fields.compactThresholdPercent = percent
+    }
+    if (Object.keys(fields).length === 0) return { ok: false, error: '没有可保存的压缩设置' }
     try {
-      await settings.update(SETTINGS_NS, { compactReplaceNative: enabled === true })
+      await settings.update(SETTINGS_NS, fields)
       compactionOverride.sync()
-      return { ok: true, json: JSON.stringify({ replaceNative: enabled === true, activeEngines: compactionOverride.count() }) }
+      return {
+        ok: true,
+        json: JSON.stringify({
+          replaceNative: fields.compactReplaceNative ?? getLive().compactReplaceNative === true,
+          thresholdPercent: fields.compactThresholdPercent ?? getLive().compactThresholdPercent ?? 0,
+          activeEngines: compactionOverride.count(),
+        }),
+      }
     } catch (error) {
       return { ok: false, error: messageOf(error) }
     }
@@ -1179,7 +1198,7 @@ export async function apply(ctx, config = {}) {
         const op = JSON.parse(String(opJson ?? ''))
         if (op !== null && typeof op === 'object') {
           if (op.op === 'compactSettingsGet') return await compactionSettingsInfo()
-          if (op.op === 'compactSettingsSet') return await setCompactionReplace(op.replaceNative === true)
+          if (op.op === 'compactSettingsSet') return await setCompactionSettings(op)
         }
       } catch {
         // 非 JSON / 其他 op 交给 tidyHost 处理并返回其错误

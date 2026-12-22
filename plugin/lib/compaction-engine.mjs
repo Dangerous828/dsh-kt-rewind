@@ -39,6 +39,51 @@ export function discoverCompactionEngines(ctx) {
 }
 
 /**
+ * 读取合法的压缩触发阈值百分比（1–99 的整数；0/其他视为不使用本插件控制，走宿主原生阈值）。
+ * @param {unknown} value - 配置值。
+ * @returns {number} 0 或 1–99。
+ */
+export function effectiveThresholdPercent(value) {
+  const n = typeof value === 'number' ? value : Number(value)
+  return Number.isInteger(n) && n >= 1 && n <= 99 ? n : 0
+}
+
+/**
+ * 按用户填写的百分比构造调整后的压缩引擎配置（仅内存副本，不改宿主冻结的原配置）。
+ * - thresholdRatio = percent/100；
+ * - headroomTokens = 0：去掉 65536 余量对阈值的压低，使 floor(W×ratio) 成为主约束（仍受 W−输出预留 物理上限）；
+ * - 保留尾部比例降到 min(原 retainRatio, ratio/2)，并去掉绝对 retainTokens，保证 retain < threshold（例如 10% → 保留最近 5%）；
+ * - modelPolicies 中的阈值/余量/保留逐项同步覆盖，其余字段（summarization、maxTokens 等）原样保留。
+ * @param {Record<string, any>} config - 原 ResolvedConfig。
+ * @param {number} percent - 1–99 的整数。
+ * @returns {Record<string, any>} 调整后的配置副本。
+ */
+export function buildThresholdAdjustedConfig(config, percent) {
+  const ratio = percent / 100
+  const baseRetain = typeof config?.retainRatio === 'number' ? config.retainRatio : 0.16
+  const safeRetain = Math.min(baseRetain, ratio / 2)
+  const { retainTokens: _ignoredRetainTokens, ...rest } = config ?? {}
+  const adjustPolicy = (policy) => {
+    if (policy === null || typeof policy !== 'object') return policy
+    const policyRetainBase = typeof policy.retainRatio === 'number' ? policy.retainRatio : baseRetain
+    const { retainTokens: _policyRetainTokens, ...policyRest } = policy
+    return {
+      ...policyRest,
+      thresholdRatio: ratio,
+      headroomTokens: 0,
+      retainRatio: Math.min(policyRetainBase, ratio / 2),
+    }
+  }
+  return {
+    ...rest,
+    thresholdRatio: ratio,
+    headroomTokens: 0,
+    retainRatio: safeRetain,
+    ...(Array.isArray(config?.modelPolicies) ? { modelPolicies: config.modelPolicies.map(adjustPolicy) } : {}),
+  }
+}
+
+/**
  * 安装压缩接管：给所有当前及之后发现的压缩引擎包装 summarize；动态读取开关。
  * @param {{ctx: any, getLive: () => any, dataDirOf: () => string, warn: (message: string) => void}} deps - 依赖。
  * @returns {{sync: () => number, restore: () => void, count: () => number, dispose: () => void}} 控制句柄。
@@ -74,11 +119,42 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn }) {
         }
         return original.call(this, input, agent, signal)
       }
+      // 触发阈值控制：把实例的 config 属性换成动态 getter（原配置对象冻结不动），
+      // 百分比 > 0 时返回调整后的副本（thresholdRatio/headroomTokens/retainRatio）；0 时返回原配置。
+      let baseConfig = engine.config
+      let configCache = { percent: 0, config: baseConfig }
+      const readAdjustedConfig = () => {
+        const percent = effectiveThresholdPercent(getLive().compactThresholdPercent)
+        if (percent <= 0) return baseConfig
+        if (configCache.percent !== percent || configCache.base !== baseConfig) {
+          configCache = { percent, base: baseConfig, config: buildThresholdAdjustedConfig(baseConfig, percent) }
+        }
+        return configCache.config
+      }
+      const configDescriptor = Object.getOwnPropertyDescriptor(engine, 'config')
+      let configOverridden = false
+      try {
+        Object.defineProperty(engine, 'config', {
+          configurable: true,
+          enumerable: true,
+          get: readAdjustedConfig,
+          set(value) { baseConfig = value },
+        })
+        configOverridden = true
+      } catch (error) {
+        warn(`kt-rewind: wrap compaction config failed: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
+      }
       try {
         engine.summarize = wrapper
         engine[PATCH_MARK] = wrapper
-        patched.set(engine, { original, wrapper, hadOwn })
+        patched.set(engine, { original, wrapper, hadOwn, configDescriptor, configOverridden })
       } catch (error) {
+        if (configOverridden) {
+          try {
+            if (configDescriptor !== undefined) Object.defineProperty(engine, 'config', configDescriptor)
+            else delete engine.config
+          } catch { /* noop */ }
+        }
         warn(`kt-rewind: wrap compaction engine failed: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
       }
     }
@@ -91,6 +167,10 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn }) {
         if (engine[PATCH_MARK] === entry.wrapper) {
           if (entry.hadOwn) engine.summarize = entry.original
           else delete engine.summarize
+          if (entry.configOverridden) {
+            if (entry.configDescriptor !== undefined) Object.defineProperty(engine, 'config', entry.configDescriptor)
+            else delete engine.config
+          }
           delete engine[PATCH_MARK]
         }
       } catch {

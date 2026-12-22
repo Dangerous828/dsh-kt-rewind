@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs/promises'
-import { installCompactionOverride, discoverCompactionEngines } from '../lib/compaction-engine.mjs'
+import { buildThresholdAdjustedConfig, discoverCompactionEngines, effectiveThresholdPercent, installCompactionOverride } from '../lib/compaction-engine.mjs'
 import { mountPlugin } from './helpers/ctx-harness.mjs'
 
 function makeFakeLlm(options = {}) {
@@ -186,6 +186,113 @@ describe('installCompactionOverride（替代原生压缩的摘要提示词）', 
   })
 })
 
+describe('buildThresholdAdjustedConfig / 触发百分比（compactThresholdPercent）', () => {
+  it('按百分比调整 thresholdRatio/headroomTokens/retainRatio 与 modelPolicies，不改原对象', () => {
+    const orig = {
+      thresholdRatio: 0.8,
+      headroomTokens: 65536,
+      retainRatio: 0.16,
+      maxTokens: 8192,
+      summarizationProvider: 'p',
+      compactionRetries: 1,
+      modelPolicies: [
+        { provider: 'mp', model: 'mm', thresholdRatio: 0.7, headroomTokens: 32768, retainRatio: 0.2, maxTokens: 4096 },
+        { provider: 'm2', model: 'm2', retainTokens: 2000 },
+      ],
+    }
+    const a40 = buildThresholdAdjustedConfig(orig, 40)
+    assert.equal(a40.thresholdRatio, 0.4)
+    assert.equal(a40.headroomTokens, 0)
+    assert.equal(a40.retainRatio, 0.16)
+    assert.equal(a40.maxTokens, 8192)
+    assert.equal(a40.summarizationProvider, 'p')
+    assert.equal(a40.compactionRetries, 1)
+    assert.equal('retainTokens' in a40, false)
+    assert.equal(a40.modelPolicies[0].thresholdRatio, 0.4)
+    assert.equal(a40.modelPolicies[0].headroomTokens, 0)
+    assert.equal(a40.modelPolicies[0].retainRatio, 0.2)
+    assert.equal(a40.modelPolicies[0].maxTokens, 4096)
+    assert.equal(a40.modelPolicies[1].thresholdRatio, 0.4)
+    assert.equal(a40.modelPolicies[1].headroomTokens, 0)
+    assert.equal('retainTokens' in a40.modelPolicies[1], false)
+    assert.equal(a40.modelPolicies[1].retainRatio, 0.16)
+    // 原配置对象保持冻结/不变
+    assert.equal(orig.thresholdRatio, 0.8)
+    assert.equal(orig.headroomTokens, 65536)
+    assert.equal(orig.retainRatio, 0.16)
+    assert.equal(orig.modelPolicies[0].thresholdRatio, 0.7)
+
+    // 低阈值：保留尾部同步降到 min(原比例, ratio/2)，确保 retain < threshold
+    const a10 = buildThresholdAdjustedConfig(orig, 10)
+    assert.equal(a10.thresholdRatio, 0.1)
+    assert.equal(a10.retainRatio, 0.05)
+    assert.equal(a10.modelPolicies[0].retainRatio, 0.05)
+    assert.equal(a10.modelPolicies[1].retainRatio, 0.05)
+    assert.equal(a10.retainRatio < a10.thresholdRatio, true)
+
+    // 触发阈值公式（宿主 resolveCompactSpec）：floor(min(W×ratio, W−O−headroom))
+    const W = 200000
+    const O = 4000
+    const nativeThreshold = Math.floor(Math.min(W * 0.8, W - O - 65536))
+    assert.equal(nativeThreshold, 130464)
+    assert.equal(Math.floor(Math.min(W * a40.thresholdRatio, W - O - a40.headroomTokens)), 80000)
+    const p80 = buildThresholdAdjustedConfig(orig, 80)
+    assert.equal(Math.floor(Math.min(W * p80.thresholdRatio, W - O - p80.headroomTokens)), 160000)
+    const p67 = buildThresholdAdjustedConfig(orig, 67)
+    assert.equal(Math.floor(Math.min(W * p67.thresholdRatio, W - O - p67.headroomTokens)), 134000)
+    const p10 = buildThresholdAdjustedConfig(orig, 10)
+    assert.equal(Math.floor(Math.min(W * p10.thresholdRatio, W - O - p10.headroomTokens)), 20000)
+    // 保留 token 数随阈值下降：10% 时 0.05*(W-O)=9800 < 20000
+    assert.equal(Math.floor((W - O) * p10.retainRatio) < 20000, true)
+  })
+
+  it('effectiveThresholdPercent 只接受 1–99 整数；其余视为不控制（0）', () => {
+    assert.equal(effectiveThresholdPercent(40), 40)
+    assert.equal(effectiveThresholdPercent(10), 10)
+    assert.equal(effectiveThresholdPercent(99), 99)
+    assert.equal(effectiveThresholdPercent(1), 1)
+    assert.equal(effectiveThresholdPercent(0), 0)
+    assert.equal(effectiveThresholdPercent(100), 0)
+    assert.equal(effectiveThresholdPercent(-5), 0)
+    assert.equal(effectiveThresholdPercent(40.5), 0)
+    assert.equal(effectiveThresholdPercent('50'), 50)
+    assert.equal(effectiveThresholdPercent('abc'), 0)
+    assert.equal(effectiveThresholdPercent(undefined), 0)
+  })
+
+  it('引擎实例 config getter 动态反映百分比；0 返回原配置；卸载恢复原属性', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-compact-threshold-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const env = makeEnv({ engineConfig: { thresholdRatio: 0.8, headroomTokens: 65536, retainRatio: 0.16, maxTokens: 65536 } })
+    const originalConfig = env.engine.config
+    const live = { compactReplaceNative: true, compactThresholdPercent: 0 }
+    const handle = installCompactionOverride({ ctx: env.ctx, getLive: () => live, dataDirOf: () => dataDir, warn: () => {} })
+    assert.equal(env.engine.config, originalConfig)
+    assert.equal(env.engine.config.thresholdRatio, 0.8)
+
+    live.compactThresholdPercent = 40
+    assert.equal(env.engine.config.thresholdRatio, 0.4)
+    assert.equal(env.engine.config.headroomTokens, 0)
+    assert.equal(env.engine.config.retainRatio, 0.16)
+    assert.equal(env.engine.config.summarizationProvider, originalConfig.summarizationProvider)
+    // summarize 路由/生成仍走指南，使用调整后的 config 计算 maxTokens 等
+    await env.engine.summarize(env.input, env.agent)
+    assert.equal(env.llm.calls.length, 1)
+
+    live.compactThresholdPercent = 10
+    assert.equal(env.engine.config.thresholdRatio, 0.1)
+    assert.equal(env.engine.config.retainRatio, 0.05)
+
+    live.compactThresholdPercent = 0
+    assert.equal(env.engine.config, originalConfig)
+
+    handle.dispose()
+    assert.equal(Object.getOwnPropertyDescriptor(env.engine, 'config').value, originalConfig)
+    assert.equal(env.engine.config, originalConfig)
+    assert.equal(env.engine.config.thresholdRatio, 0.8)
+  })
+})
+
 describe('设置 ops（tidyCall 转发）：compactSettingsGet / compactSettingsSet', () => {
   it('读取开关与保留要求文档状态；写入通过 settings.update("kt-rewind", …) 持久化', async (t) => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-compact-settings-'))
@@ -200,6 +307,7 @@ describe('设置 ops（tidyCall 转发）：compactSettingsGet / compactSettings
     assert.equal(initial.ok, true, initial.error)
     const info = JSON.parse(initial.json)
     assert.equal(info.replaceNative, false)
+    assert.equal(info.thresholdPercent, 0)
     assert.equal(info.preservePath, path.join(dataDir, 'compaction-preserve.md'))
     assert.equal(info.preserveExists, false)
 
@@ -227,5 +335,46 @@ describe('设置 ops（tidyCall 转发）：compactSettingsGet / compactSettings
     const noSettings = await appNoSettings.root.get('ktRewind').tidyCall(JSON.stringify({ op: 'compactSettingsSet', replaceNative: true }))
     assert.equal(noSettings.ok, false)
     assert.match(noSettings.error, /settings 服务不可用/u)
+  })
+})
+
+describe('触发百分比设置 op（compactSettingsSet.thresholdPercent）', () => {
+  it('保存 1–99 整数；留空/0 恢复原生；非法值拒绝；可与接管开关同次保存', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-compact-threshold-set-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const updates = []
+    const settings = { async update(ns, patch) { updates.push({ ns, patch }) } }
+    const app = await mountPlugin({ config: { dataDir }, services: { settings } })
+    t.after(() => app.dispose())
+    const remote = app.root.get('ktRewind')
+
+    const set40 = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', thresholdPercent: 40 }))
+    assert.equal(set40.ok, true, set40.error)
+    assert.deepEqual(updates.at(-1), { ns: 'kt-rewind', patch: { compactThresholdPercent: 40 } })
+    assert.equal(JSON.parse(set40.json).thresholdPercent, 40)
+    assert.equal(JSON.parse(set40.json).replaceNative, false)
+
+    const reset = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', thresholdPercent: 0 }))
+    assert.equal(reset.ok, true)
+    assert.deepEqual(updates.at(-1), { ns: 'kt-rewind', patch: { compactThresholdPercent: 0 } })
+    assert.equal(JSON.parse(reset.json).thresholdPercent, 0)
+
+    const both = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', replaceNative: true, thresholdPercent: 67 }))
+    assert.equal(both.ok, true, both.error)
+    assert.deepEqual(updates.at(-1), { ns: 'kt-rewind', patch: { compactReplaceNative: true, compactThresholdPercent: 67 } })
+    const bothInfo = JSON.parse(both.json)
+    assert.equal(bothInfo.replaceNative, true)
+    assert.equal(bothInfo.thresholdPercent, 67)
+
+    for (const bad of [100, -1, 1.5, 'abc']) {
+      const before = updates.length
+      const res = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', thresholdPercent: bad }))
+      assert.equal(res.ok, false, `thresholdPercent=${bad} should be rejected`)
+      assert.match(res.error, /0–99 的整数/u)
+      assert.equal(updates.length, before, '非法值不写入 settings')
+    }
+    const empty = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet' }))
+    assert.equal(empty.ok, false)
+    assert.match(empty.error, /没有可保存的压缩设置/u)
   })
 })

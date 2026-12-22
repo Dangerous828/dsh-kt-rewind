@@ -118,3 +118,5 @@
 - 配置字段：`compactReplaceNative`（boolean，默认 false；volatile）。设置页「对话整理」通过既有 `tidyCall` 转发 op `compactSettingsGet` / `compactSettingsSet`（`{op:'compactSettingsSet', replaceNative:boolean}`）读写；写入走 DSH `settings.update('kt-rewind', {compactReplaceNative})`。
 - 用户保留要求文档：`<dataDir>/compaction-preserve.md`，每轮压缩读取追加在 `docs/compaction-guide.md` 之后。
 - 原生压缩接管：包装各 `BasicCompactionEngine.summarize(input, agent, signal)`；开关打开时走指南摘要（prefix 保持 `input.messages` + `tools` + `toolHistory`，末尾追加指南 user 消息），失败/不可用回退原生 `summarize`；关闭或卸载时还原。
+
+- 触发阈值：配置字段 `compactThresholdPercent`（0–99 整数，0=原生；1–99 时引擎 `config` getter 返回 `thresholdRatio=p/100, headroomTokens=0, retainRatio=min(orig,p/200)`、去 `retainTokens`，`modelPolicies` 同步）。同一 `tidyCall` op `compactSettingsSet` 可带 `thresholdPercent`（也可与 `replaceNative` 同次）；`compactSettingsGet` 返回 `thresholdPercent`。
