@@ -2,10 +2,12 @@
 
 ## 0.2.0 — 2026-12-22
 
-- 新增「上下文压缩交接文档」：`/kt-rewind compact [重点]` 按专门指南文档（`docs/compaction-guide.md`，可被 `<dataDir>/compaction-guide.md` 覆盖）让模型生成结构化语义状态文档，官方 surface replace 替换较早历史（保留 system 与最近 2 轮原文）；旧消息先归档，可用 `/kt-rewind undo` 撤销。
-- 新增证据按需取回（SCH 状态-证据分离）：模型工具 `kt_recall` 与命令 `/kt-rewind recall <seq|关键词>` 可按 seq 或关键词检索本会话完整日志（含被压缩/回退隐藏的消息与工具结果，自动脱敏），文档里用 `〔seq:N〕` 引用证据。
-- 调研依据：ACON（arXiv:2510.00615，失败驱动的压缩指南文档）与 Semantic Context Handoff（arXiv:2611.24357，语义状态 + 证据归档 + 按需恢复）；另参考 DSH 原生 compaction-basic 的固定交接摘要提示词（本功能是插件自己的可定制替代，不替换原生 `/compact`）。
-- 测试：新增 `test/compaction.test.mjs`（9 项纯函数）、`test/compaction-host.test.mjs`（4 项命令/模型/归档/工具）；单测共 169 项。
+- **设置开关替代原生压缩**：新增配置 `compactReplaceNative` 与设置页「对话整理 → 上下文压缩」勾选「用本插件替代原生压缩（自动压缩、溢出恢复与 /compact）」。打开后插件包装宿主 `dsh-compaction-basic` 的 `summarize()` 定制钩子（不替换引擎、不改宿主文件），自动压缩/溢出恢复/`/compact` 的摘要改用压缩指南文档生成；关闭开关或禁用/卸载插件立即恢复原生摘要。默认关闭。
+- **用户保留要求文档**：`<dataDir>/compaction-preserve.md`（默认 `~/.dsh/kt-rewind/compaction-preserve.md`）内容每次压缩时追加到内置指南 `docs/compaction-guide.md` 之后，作为「用户自定义保留要求（必须逐条遵守）」；用户把想保留的东西/注意事项写进去即可，改完即用。
+- **手动压缩交接文档**：`/kt-rewind compact [重点]` 保留 system 与最近 2 轮原文，压缩更早区间（含旧交接文档合并，不切开工具组），旧消息归档 `kind:'compact'` 可 `/kt-rewind undo`；失败关闭。
+- **证据按需取回（SCH 状态–证据分离）**：工具 `kt_recall`（`seq`/`query`/`limit`）与命令 `/kt-rewind recall <seq|关键词>` 检索本会话完整追加日志（含被隐藏消息/工具结果），自动脱敏并标注是否在当前上下文。
+- 调研依据：ACON（arXiv:2510.00615，失败驱动的压缩指南文档）与 Semantic Context Handoff（arXiv:2611.24357，语义状态 + 证据归档 + 按需恢复）；DSH 原生 compaction-basic 固定交接提示词作为对照。
+- 测试：新增 `test/compaction.test.mjs`、`test/compaction-host.test.mjs`、`test/compaction-engine.test.mjs`；单测共 175 项。
 
 ## 0.1.1 — 2026-12-22
 

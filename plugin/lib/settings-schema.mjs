@@ -75,6 +75,7 @@ function buildKtRewindSettingsSchema(mark) {
       .step(1)
       .default(DEFAULTS.TIDY_CHECK_INTERVAL_MINUTES)),
     goCliPath: mark(z.string().default(DEFAULTS.GO_CLI_PATH)),
+    compactReplaceNative: mark(z.boolean().default(DEFAULTS.COMPACT_REPLACE_NATIVE)),
   })
 }
 
@@ -117,4 +118,5 @@ export function validateKtRewindSettings(value) {
     throw new Error(`kt-rewind settings: tidyCheckIntervalMinutes must be an integer in [${LIMITS.MIN_TIDY_INTERVAL_MINUTES}, ${LIMITS.MAX_TIDY_INTERVAL_MINUTES}]`)
   }
   if (typeof value.goCliPath !== 'string') throw new Error('kt-rewind settings: goCliPath must be a string')
+  if (typeof value.compactReplaceNative !== 'boolean') throw new Error('kt-rewind settings: compactReplaceNative must be a boolean')
 }

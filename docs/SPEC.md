@@ -74,12 +74,13 @@ DSH 会话跑偏、说错话、或需要撤回/重发某条消息时，目前没
 - 回退语义：命令 `/kt-rewind <短号>` 回退到该检查点对应的用户消息**之前**（移除该消息及其之后）；消息行「回退到此」**保留选中的那条消息**（用户或助手），只移除它之后的节点。
 - 四者与回退共用同一套替换、归档、空闲检查、投影隐藏与降级机制；消息行动作顺序：最后一条用户消息为「撤回重发 / 删除整轮 / 删除单条 / 回退到此」，其余用户消息为「删除整轮 / 删除单条 / 回退到此」，助手消息为「删除单条 / 回退到此」；按钮只显示图标，悬停/聚焦显示中文提示。
 
-**上下文压缩（压缩交接文档，0.2.0）**
+**上下文压缩（压缩交接文档 / 替代原生压缩，0.2.0）**
 - 调研依据：ACON（arXiv:2510.00615）的独立压缩指南文档；SCH（arXiv:2611.24357）的状态–证据分离与按需证据恢复；DSH 原生 `dsh-compaction-basic` 的固定交接摘要提示词作为对照。完整 SCH（逐轮稀疏状态增量、确定性控制器）不在本期范围。
-- `/kt-rewind compact [重点]`：空闲时保留 system 与最近 2 个真实用户轮次原文，压缩更早的连续区间（边界在用户消息上，不切开工具调用/结果组）；用 `docs/compaction-guide.md`（可被 `<dataDir>/compaction-guide.md` 覆盖）作为压缩器 system 指南，默认模型输出结构化交接文档；旧消息先归档（记录 `kind:'compact'`），再用官方 surface `replace` 写入文档（`source.kind='plugin:kt-rewind-compact'`）；`/kt-rewind undo` 可撤销。
-- 失败关闭：会话忙、轮次不足、模型失败/空返回、生成期间会话有新消息都拒绝且不修改会话。
-- 证据按需取回：工具 `kt_recall`（`seq`/`query`/`limit`）与命令 `/kt-rewind recall <seq|关键词>` 查询本会话完整追加日志（含被回退/压缩隐藏的消息、工具调用与结果），返回脱敏截断片段并标注是否在当前上下文。
-- 不改宿主文件、不替换原生 `/compact`/自动压缩；原生自动压缩仍按宿主固定提示词运行。
+- **设置开关 `compactReplaceNative`**（默认关；DSH Settings 持久化，volatile 即时生效；设置页「对话整理 → 上下文压缩」勾选）：打开后插件包装宿主 `dsh-compaction-basic` 的 `summarize()` 定制钩子（通过 Cordis registry 枚举各隔离作用域中的压缩引擎实例），不改宿主文件、不替换压缩引擎；自动压缩（压力/模型切换）、溢出恢复、`/compact` 仍由原生引擎决定时机/保留/锁/surface replace，但摘要改用本插件指南文档；关闭时原样调用原生 `summarize()`，禁用/卸载插件时还原。插件加载后短暂补捞晚注册的引擎。
+- **压缩指南与用户保留要求**：包内 `docs/compaction-guide.md` 是默认规则/模板；可选 `<dataDir>/compaction-preserve.md`（默认 `~/.dsh/kt-rewind/compaction-preserve.md`）每次压缩时读取并追加为「用户自定义保留要求（必须逐条遵守）」。用户把想保留的内容/注意事项写在此文件；两种压缩路径共用。原生压缩输入没有 seq 编号时，指南要求保留可检索关键词/短语供 `kt_recall` 查询。
+- **手动 `/kt-rewind compact [重点]`**：空闲时保留 system 与最近 2 个真实用户轮次原文，压缩更早的连续区间（含旧压缩交接文档、不切开工具调用/结果组）；默认模型输出结构化交接文档；旧消息先归档（记录 `kind:'compact'`）再用官方 surface `replace` 写入文档（`source.kind='plugin:kt-rewind-compact'`，界面按普通消息显示）；`/kt-rewind undo` 可撤销。失败关闭：会话忙、轮次不足、模型失败/空返回、生成期间会话有新消息都拒绝且不修改会话。
+- **证据按需取回**：工具 `kt_recall`（`seq`/`query`/`limit`）与命令 `/kt-rewind recall <seq|关键词>` 查本会话完整追加日志（含回退/压缩隐藏的消息、工具调用与结果），返回脱敏截断片段并标注是否在当前上下文。
+- 原生压缩接管的前置条件不满足（引擎/LLM/指南不可用）或模型调用失败（非取消）时记录警告并回退原生摘要；取消则抛出。
 
 **界面**
 - 消息级入口用官方槽位：`conversation.chat.user-actions`、`conversation.chat.assistant-actions`（拿到 `messageId`，动作经 `ctx.remote` 调宿主）。

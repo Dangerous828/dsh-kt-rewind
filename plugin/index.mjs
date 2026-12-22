@@ -18,6 +18,7 @@
 
 import fs from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
+import path from 'node:path'
 import { createRequire } from 'node:module'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
@@ -33,6 +34,7 @@ import {
   MARKER_SOURCE_KIND,
   PLUGIN_NAME,
   RECALL_TOOL_NAME,
+  SETTINGS_NS,
   REWIND_MARKER_TEXT,
 } from './lib/constants.mjs'
 import { badConfig, messageOf, registryUnavailable } from './lib/errors.mjs'
@@ -58,7 +60,8 @@ import { KtRewindRemoteService } from './lib/remote.mjs'
 import { planUndoReplay } from './lib/replay.mjs'
 import { createHandoffHost } from './lib/handoff-host.mjs'
 import { COMPACT_KEEP_TURNS, composeCompactReplacement, planCompact, searchEvidence, transcriptForCompaction } from './lib/compaction.mjs'
-import { summarizeForCompaction } from './lib/compaction-host.mjs'
+import { COMPACTION_PRESERVE_FILENAME, summarizeForCompaction } from './lib/compaction-host.mjs'
+import { installCompactionOverride } from './lib/compaction-engine.mjs'
 import { truncateChars } from './lib/handoff.mjs'
 import { createTidyHost } from './lib/tidy-host.mjs'
 import { checkHostCompatibility, readHostDshVersion } from './lib/compat.mjs'
@@ -147,6 +150,7 @@ export function resolveConfig(config = {}) {
     tidyAutoDelete: readConfigField(raw.tidyAutoDelete) ?? DEFAULTS.TIDY_AUTO_DELETE,
     tidyCheckIntervalMinutes: readConfigField(raw.tidyCheckIntervalMinutes) ?? DEFAULTS.TIDY_CHECK_INTERVAL_MINUTES,
     goCliPath: readConfigField(raw.goCliPath) ?? DEFAULTS.GO_CLI_PATH,
+    compactReplaceNative: readConfigField(raw.compactReplaceNative) ?? DEFAULTS.COMPACT_REPLACE_NATIVE,
   }
   if (resolved.enabled === false) return resolved
   if (typeof resolved.enabled !== 'boolean') throw badConfig('enabled must be a boolean')
@@ -204,6 +208,8 @@ export async function apply(ctx, config = {}) {
   const dataDirOf = () => archive.resolveDataDir(getLive().dataDir)
   const handoffHost = createHandoffHost({ ctx, getLive, warn })
   const tidyHost = createTidyHost({ ctx, getLive, warn, dataDirOf })
+  // 可选：接管宿主原生压缩（compactReplaceNative 开关打开时生效；关闭时原样走原生摘要）。
+  const compactionOverride = installCompactionOverride({ ctx, getLive, dataDirOf, warn })
 
   // --- 存储领域 'kt-rewind'：惰性解析 + 记忆化（storageDomain 可选；缺失时命令返回结构化错误）。
   /** @type {Promise<any> | undefined} */
@@ -839,6 +845,49 @@ export async function apply(ctx, config = {}) {
    * @returns {Promise<{kind: 'success' | 'error', text: string}>} 命令结果。
    */
   /**
+   * 读取压缩接管开关与保留要求文档信息（设置页用）。
+   * @returns {Promise<{ok: true, json: string}>} 结果。
+   */
+  async function compactionSettingsInfo() {
+    const preservePath = path.join(dataDirOf(), COMPACTION_PRESERVE_FILENAME)
+    let preserveExists = false
+    try {
+      await fs.access(preservePath)
+      preserveExists = true
+    } catch {
+      preserveExists = false
+    }
+    return {
+      ok: true,
+      json: JSON.stringify({
+        replaceNative: getLive().compactReplaceNative === true,
+        preservePath,
+        preserveExists,
+        activeEngines: compactionOverride.count(),
+      }),
+    }
+  }
+
+  /**
+   * 写入 compactReplaceNative 开关（通过 DSH Settings 服务持久化到 profile 配置；volatile 字段即时生效）。
+   * @param {boolean} enabled - 是否接管原生压缩。
+   * @returns {Promise<{ok: true, json: string} | {ok: false, error: string}>} 结果。
+   */
+  async function setCompactionReplace(enabled) {
+    const settings = ctx.get('settings')
+    if (settings === undefined || typeof settings.update !== 'function') {
+      return { ok: false, error: 'settings 服务不可用，无法保存压缩开关' }
+    }
+    try {
+      await settings.update(SETTINGS_NS, { compactReplaceNative: enabled === true })
+      compactionOverride.sync()
+      return { ok: true, json: JSON.stringify({ replaceNative: enabled === true, activeEngines: compactionOverride.count() }) }
+    } catch (error) {
+      return { ok: false, error: messageOf(error) }
+    }
+  }
+
+  /**
    * 压缩交接文档格式的结果文本（命令与 kt_recall 工具共用）。
    * @param {{total: number, hits: Array<{seq: number, role: string, text: string, inContext?: boolean}>}} result - 检索结果。
    * @returns {string} 文本。
@@ -1126,6 +1175,15 @@ export async function apply(ctx, config = {}) {
       return tidyHost.savePolicy(policyJson)
     },
     async tidyCall(opJson) {
+      try {
+        const op = JSON.parse(String(opJson ?? ''))
+        if (op !== null && typeof op === 'object') {
+          if (op.op === 'compactSettingsGet') return await compactionSettingsInfo()
+          if (op.op === 'compactSettingsSet') return await setCompactionReplace(op.replaceNative === true)
+        }
+      } catch {
+        // 非 JSON / 其他 op 交给 tidyHost 处理并返回其错误
+      }
       return tidyHost.callOp(opJson, 'ui')
     },
   }

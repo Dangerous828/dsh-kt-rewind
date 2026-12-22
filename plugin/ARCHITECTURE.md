@@ -12,11 +12,12 @@
 - `lib/projection.mjs`：session projection `kt-rewind` → `{version:1, hidden:[…], handoff?:{to,title,seq,time,open}}`。
 - `lib/wire.mjs` / `lib/remote.mjs`：Typert Remote 服务 `ktRewind`（10 个方法，strict codec）与客户端描述符一一对应。
 - `lib/compaction.mjs`：压缩交接纯函数（指南/证据提取、压缩规划 `planCompact`、带 seq 记录、证据检索 `searchEvidence`）。
-- `lib/compaction-host.mjs`：读取压缩指南（`<dataDir>/compaction-guide.md` 或包内 `docs/compaction-guide.md`）+ 默认模型生成交接文档。
+- `lib/compaction-host.mjs`：读取包内压缩指南 + 追加 `<dataDir>/compaction-preserve.md`；默认模型生成手动交接文档；原生压缩器 `summarize()` 钩子用的指令/路由/SummaryResult 组装。
+- `lib/compaction-engine.mjs`：通过 Cordis registry 枚举各作用域的原生 `BasicCompactionEngine`，包装 `summarize()`（开关 `compactReplaceNative` 控制；关闭/卸载还原）。
 - `lib/handoff.mjs`：交接纯函数（对话记录提取、脱敏、`/handoff` 规范摘要提示词、降级节选、首条消息拼装与字节上限、标题）。
 - `lib/handoff-host.mjs`：默认模型摘要（失败降级）、新建同 workspace 会话（create/rename/prompt）、`kt_handoff` 工具执行体、向来源会话追加仅日志插件记录 `plugin:kt-rewind/handoff`。
 - `lib/tidy.mjs` / `lib/tidy-store.mjs` / `lib/go-cli.mjs` / `lib/tidy-host.mjs`：整理策略与计划、状态/审计/回收站落盘、Go CLI 调用与 JS 兜底、官方归档/软删护栏/自动检查。
-- `index.mjs`：Cordis 入口——自动检查点、`/kt-rewind` 命令、`/kt-handoff`（与 `/kt-rewind handoff` 共用）、`kt_handoff` / `kt_recall` 工具注册（`ctx.inject(['tools'])`）、Remote 挂载、自动整理定时器（unref）。
+- `index.mjs`：Cordis 入口——自动检查点、`/kt-rewind` 命令、`/kt-handoff`（与 `/kt-rewind handoff` 共用）、`kt_handoff` / `kt_recall` 工具注册（`ctx.inject(['tools'])`）、原生压缩接管钩子、Remote 挂载、自动整理定时器（unref）。
 
 ## 客户端半（client/index.js）
 

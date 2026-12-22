@@ -171,15 +171,18 @@ describe('/kt-rewind compact（压缩交接文档）', () => {
     assert.deepEqual(empty.app.session.deriveMessages().map(message => message.content.map(block => block.text ?? '').join(' ')), beforeEmpty)
   })
 
-  it('自定义指南文档（<dataDir>/compaction-guide.md）覆盖内置指南', async (t) => {
+  it('自定义保留要求文档（<dataDir>/compaction-preserve.md）追加在内置指南之后', async (t) => {
     const { app, llm, dataDir } = await makeApp(t)
-    await fs.writeFile(path.join(dataDir, 'compaction-guide.md'), '# 我的压缩指南\n只保留自定义字段。\n', 'utf8')
+    await fs.writeFile(path.join(dataDir, 'compaction-preserve.md'), '必须原样保留：\n- 暗号 KEEP-42\n- 文件 src/magic.ts\n', 'utf8')
     runFourTurns(app)
     const result = await executeCommand(app.root, app.agent, '/kt-rewind compact')
     assert.equal(result.kind, 'success', result.text)
     const system = llm.calls[1].options.system
-    assert.match(system, /^# 我的压缩指南\n只保留自定义字段。/u)
-    assert.equal(system.includes('上下文压缩交接文档指南（压缩器专用）'), false)
+    assert.match(system, /^# 上下文压缩交接文档指南/u)
+    assert.match(system, /用户自定义保留要求（必须逐条遵守/u)
+    assert.match(system, /暗号 KEEP-42/u)
+    assert.match(system, /src\/magic\.ts/u)
+    assert.match(system, /严格按指南模板的章节/u)
   })
 
   it('生成期间会话有新消息 → 拒绝应用旧文档', async (t) => {

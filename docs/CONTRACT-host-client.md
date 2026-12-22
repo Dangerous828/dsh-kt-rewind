@@ -112,3 +112,9 @@
 - 右键菜单槽位 `sidebar.workspaces.session.menu.item`：交接… / 保护·取消保护 / 立即归档 / 移入回收站（危险操作弹确认）。
 - 设置页标签 `settings.section` id `kt-rewind-tidy`，label「对话整理」。
 - `dsh.client.inject` 增补 `@deepseek-ai/dsh-client-ui-workspace` 与 `@deepseek-ai/dsh-client-ui-settings`。
+
+## 压缩接管设置（0.2.0）
+
+- 配置字段：`compactReplaceNative`（boolean，默认 false；volatile）。设置页「对话整理」通过既有 `tidyCall` 转发 op `compactSettingsGet` / `compactSettingsSet`（`{op:'compactSettingsSet', replaceNative:boolean}`）读写；写入走 DSH `settings.update('kt-rewind', {compactReplaceNative})`。
+- 用户保留要求文档：`<dataDir>/compaction-preserve.md`，每轮压缩读取追加在 `docs/compaction-guide.md` 之后。
+- 原生压缩接管：包装各 `BasicCompactionEngine.summarize(input, agent, signal)`；开关打开时走指南摘要（prefix 保持 `input.messages` + `tools` + `toolHistory`，末尾追加指南 user 消息），失败/不可用回退原生 `summarize`；关闭或卸载时还原。

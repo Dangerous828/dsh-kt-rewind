@@ -1,11 +1,11 @@
 # KT Rewind (dsh-kt-rewind)
 
-### Context compaction with a dedicated guide document (0.2.0)
+### Context compaction replacement with a dedicated guide document (0.2.0)
 
-- `/kt-rewind compact [focus]` generates a structured semantic handoff document using `docs/compaction-guide.md` (override with `<dataDir>/compaction-guide.md`), archives earlier messages and replaces them via official surface replace; the last 2 user turns and system prompt stay verbatim; `/kt-rewind undo` restores.
-- Evidence stays addressable: tool `kt_recall` (`seq` / `query`) and `/kt-rewind recall <seq|keyword>` retrieve original messages, tool calls and tool results (including hidden ones) from the append-only log, with redaction and context annotations.
+- **Setting switch**: Settings → "对话整理" → "上下文压缩" → *Use this plugin to replace native compaction (auto compaction, overflow recovery and `/compact`)*. Config field `compactReplaceNative` (default off, persisted through DSH Settings, effective immediately). When on, the host's native BasicCompactionEngine still decides timing/retention/locking/surface replace, but its `summarize()` hook is wrapped to generate the summary from our guide document; when off (or the plugin is disabled) the native prompt is used unchanged.
+- **Put what you want to keep into a document**: edit `<dataDir>/compaction-preserve.md` (default `~/.dsh/kt-rewind/compaction-preserve.md`). Its content is appended to the built-in `docs/compaction-guide.md` as "user preservation requirements (must be followed item by item)" for every compaction, both native-takeover and manual. It applies immediately on the next compaction.
+- Manual `/kt-rewind compact [focus]` remains available independently; evidence stays addressable via tool `kt_recall` (`seq` / `query`) and `/kt-rewind recall <seq|keyword>`.
 - Research basis: ACON (arXiv:2510.00615, compression guidelines) and Semantic Context Handoff (arXiv:2611.24357, state-evidence separation with on-demand evidence recovery).
-
 
 Install: `dsh plugin --profile desktop add dsh-kt-rewind@0.2.0` (npm package `dsh-kt-rewind`, current 0.2.0), then restart DSH.
 

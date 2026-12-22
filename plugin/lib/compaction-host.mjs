@@ -1,4 +1,4 @@
-// lib/compaction-host.mjs — 压缩交接文档的模型调用与指南文档读取（宿主侧）。
+// lib/compaction-host.mjs — 压缩交接文档的指南读取、模型调用（手动命令 + 原生压缩器钩子）。
 
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -9,32 +9,143 @@ import { messageOf } from './errors.mjs'
 
 const SUMMARY_TIMEOUT_MS = 60_000
 const PACKAGED_GUIDE = fileURLToPath(new URL('../docs/compaction-guide.md', import.meta.url))
-const GUIDE_OVERRIDE_FILENAME = 'compaction-guide.md'
+/** 用户自定义保留要求文档（可选，追加到内置指南之后）。 */
+export const COMPACTION_PRESERVE_FILENAME = 'compaction-preserve.md'
 
 /**
- * 读取压缩指南文档：优先用户自定义 `<dataDir>/compaction-guide.md`，否则用包内 docs/compaction-guide.md。
+ * 读取压缩指南文档：始终使用包内 docs/compaction-guide.md 作为规则与模板；
+ * 若 `<dataDir>/compaction-preserve.md` 存在且非空，把它作为「用户自定义保留要求」追加在末尾。
  * @param {{dataDir: string, warn?: (message: string) => void}} deps - 依赖。
- * @returns {Promise<{ok: true, guide: string, source: string} | {ok: false, error: string}>} 结果。
+ * @returns {Promise<{ok: true, guide: string, source: string, preservePath: string, preserveUsed: boolean} | {ok: false, error: string}>} 结果。
  */
 export async function readCompactionGuide({ dataDir, warn }) {
-  const override = path.join(String(dataDir ?? ''), GUIDE_OVERRIDE_FILENAME)
+  let base
   try {
-    const guide = await fs.readFile(override, 'utf8')
-    if (guide.trim() !== '') return { ok: true, guide, source: override }
-  } catch (error) {
-    if (/** @type {{code?: string}} */ (error).code !== 'ENOENT') warn?.(`读取自定义压缩指南失败，改用内置指南：${messageOf(error)}`)
-  }
-  try {
-    const guide = await fs.readFile(PACKAGED_GUIDE, 'utf8')
-    if (guide.trim() === '') return { ok: false, error: '内置压缩指南文档为空' }
-    return { ok: true, guide, source: PACKAGED_GUIDE }
+    base = await fs.readFile(PACKAGED_GUIDE, 'utf8')
   } catch (error) {
     return { ok: false, error: `读取内置压缩指南文档失败：${messageOf(error)}` }
+  }
+  if (base.trim() === '') return { ok: false, error: '内置压缩指南文档为空' }
+  const preservePath = path.join(String(dataDir ?? ''), COMPACTION_PRESERVE_FILENAME)
+  let notes = ''
+  try {
+    notes = await fs.readFile(preservePath, 'utf8')
+  } catch (error) {
+    if (/** @type {{code?: string}} */ (error).code !== 'ENOENT') warn?.(`读取自定义保留要求失败，已忽略：${messageOf(error)}`)
+  }
+  if (notes.trim() === '') return { ok: true, guide: base, source: PACKAGED_GUIDE, preservePath, preserveUsed: false }
+  const extra = `\n\n---\n\n## 用户自定义保留要求（必须逐条遵守；与上文规则冲突时以本节为准）\n\n${notes.trim()}\n`
+  return { ok: true, guide: `${base}${extra}`, source: `${PACKAGED_GUIDE} + ${preservePath}`, preservePath, preserveUsed: true }
+}
+
+/**
+ * 原生压缩器钩子模式下的最终指令：保留对话前缀缓存，在末尾追加指南作为压缩指令。
+ * @param {string} guide - 指南文档（含用户自定义保留要求）。
+ * @returns {string} 指令文本。
+ */
+export function buildEngineCompactionInstruction(guide) {
+  return [
+    String(guide ?? '').trim(),
+    '',
+    '---',
+    '',
+    '输出要求：只输出一份中文 Markdown 交接文档（严格按指南模板的章节），不要用代码围栏包整篇文档，不要输出任何前言、后语或工具调用。',
+    '如果记录里没有〔seq:N〕编号，请给出可用于 kt_recall 关键词检索的原文短语/标识符（路径、命令、错误码、文件名、数字、用户原话），代替证据编号。',
+  ].join('\n')
+}
+
+/**
+ * 解析原生压缩器本次应使用的 provider/model（与 BasicCompactionEngine 的顺序对齐：显式配置 → 最新请求头 → agent options → 默认模型选择）。
+ * @param {any} ctx - 插件上下文（fallback 取默认模型）。
+ * @param {any} engine - 原生 BasicCompactionEngine 实例。
+ * @param {any} agent - agent。
+ * @returns {{provider: string, model: string} | undefined} 路由。
+ */
+export function resolveEngineRoute(ctx, engine, agent) {
+  const config = engine?.config ?? {}
+  const complete = (provider, model) => typeof provider === 'string' && provider !== '' && typeof model === 'string' && model !== ''
+    ? { provider, model }
+    : undefined
+  const configured = complete(config.summarizationProvider, config.summarizationModel)
+  if (configured !== undefined) return configured
+  let header
+  try { header = agent?.session?.requestHeader?.() } catch { header = undefined }
+  const fromHeader = complete(header?.config?.provider, header?.config?.model)
+  if (fromHeader !== undefined) return fromHeader
+  const fromOptions = complete(agent?.options?.provider, agent?.options?.model)
+  if (fromOptions !== undefined) return fromOptions
+  try {
+    const defaults = ctx.get('agentDefaultModel')
+    const selection = typeof defaults?.currentSelection === 'function' ? defaults.currentSelection() : undefined
+    const fromDefault = complete(selection?.provider, selection?.model)
+    if (fromDefault !== undefined) return fromDefault
+  } catch {
+    // 默认模型不可用时返回 undefined，由调用方回退原生摘要
+  }
+  return undefined
+}
+
+/**
+ * 用指南文档生成原生压缩器所需的 SummaryResult（保持前缀 messages + tools + toolHistory，仅末尾指令替换；不运行 agent loop）。
+ * 前置条件失败（指南/路由/LLM 不可用）返回 {ok:false}，调用方可回退原生摘要；模型流错误直接抛出。
+ * @param {{ctx: any, engine: any, input: any, agent: any, signal?: AbortSignal, dataDir: string, warn?: (message: string) => void}} args - 输入。
+ * @returns {Promise<{ok: true, result: any} | {ok: false, error: string}>} 结果。
+ */
+export async function summarizeEngineWithGuide({ ctx, engine, input, agent, signal, dataDir, warn }) {
+  const guideResult = await readCompactionGuide({ dataDir, warn })
+  if (!guideResult.ok) return guideResult
+  const route = resolveEngineRoute(ctx, engine, agent)
+  if (route === undefined) return { ok: false, error: '无法确定压缩使用的 provider/model' }
+  const llm = engine?.ctx?.llm ?? ctx.get('llm')
+  if (llm === undefined || typeof llm.stream !== 'function') return { ok: false, error: 'LLM stream 不可用' }
+  const configuredMax = Number(engine?.config?.maxTokens)
+  const maxTokens = Number.isFinite(configuredMax) && configuredMax > 0 ? Math.min(Math.trunc(configuredMax), 8192) : 8192
+  const messages = [
+    ...(Array.isArray(input?.messages) ? input.messages : []),
+    { role: 'user', content: [{ type: 'text', text: buildEngineCompactionInstruction(guideResult.guide) }] },
+  ]
+  const options = {
+    provider: route.provider,
+    model: route.model,
+    messages,
+    ...(input?.tools === undefined ? {} : { tools: [...input.tools] }),
+    ...(typeof agent?.session?.toolHistory === 'function' ? { toolHistory: agent.session.toolHistory() } : {}),
+    maxTokens,
+    ...(agent?.session?.id === undefined ? {} : { sessionId: agent.session.id }),
+    purpose: 'compaction',
+    ...(signal === undefined ? {} : { signal }),
+  }
+  const assembler = new BlockAssembler()
+  for await (const chunk of llm.stream(options)) assembler.push(chunk)
+  const finish = assembler.finish
+  if (finish?.kind === 'error' || finish?.kind === 'aborted') {
+    const failure = finish.failure ?? {}
+    const detail = [typeof failure.code === 'string' ? failure.code : '', typeof failure.message === 'string' ? failure.message : '']
+      .filter(part => part !== '')
+      .join(' — ')
+    throw new Error(`guided compaction failed (${finish.kind}${detail !== '' ? `: ${detail}` : ''})`)
+  }
+  if (finish?.kind === 'max-tokens') throw new Error('guided compaction summary truncated at the token cap')
+  const rawOutput = assembler.blocks()
+  if (rawOutput.some(block => block?.type === 'image')) throw new Error('compaction summary cannot contain image output')
+  const summary = rawOutput.filter(block => block?.type === 'text' && typeof block.text === 'string')
+  if (!summary.some(block => block.text.trim() !== '')) throw new Error('guided compaction produced no text summary content')
+  return {
+    ok: true,
+    result: {
+      summary,
+      rawOutput,
+      llmStreamCall: true,
+      provider: route.provider,
+      model: route.model,
+      maxTokens,
+      ...(assembler.usage === undefined ? {} : { usage: assembler.usage }),
+    },
   }
 }
 
 /**
- * 用默认模型单次调用生成压缩交接文档（失败返回错误；绝不修改会话）。
+ * 用默认模型单次调用生成压缩交接文档（手动 /kt-rewind compact；失败返回错误；绝不修改会话）。
  * @param {{
  *   ctx: any,
  *   dataDir: string,

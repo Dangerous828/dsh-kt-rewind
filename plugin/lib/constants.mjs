@@ -70,6 +70,7 @@ export const DEFAULTS = Object.freeze({
   TIDY_AUTO_DELETE: false,
   TIDY_CHECK_INTERVAL_MINUTES: 60,
   GO_CLI_PATH: '',
+  COMPACT_REPLACE_NATIVE: false,
 })
 
 /** 合法性与边界。 */

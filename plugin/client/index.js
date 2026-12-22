@@ -1524,8 +1524,33 @@
         var errorPair = useState(null)
         var error = errorPair[0]
         var setError = errorPair[1]
+        var compactPair = useState(null)
+        var compactCfg = compactPair[0]
+        var setCompactCfg = compactPair[1]
+
+        function refreshCompact() {
+          return callTidy('tidyCall', [JSON.stringify({ op: 'compactSettingsGet' })]).then(function (raw) {
+            var out = parseTidyInner(raw)
+            if (out.ok && out.data) setCompactCfg(out.data)
+          }, function () { /* 开关信息读取失败不阻塞整理页 */ })
+        }
+
+        function toggleReplaceNative(next) {
+          if (busy) return
+          setBusy(true)
+          setMessage(null)
+          setError(null)
+          callTidy('tidyCall', [JSON.stringify({ op: 'compactSettingsSet', replaceNative: next === true })]).then(function (raw) {
+            var out = parseTidyInner(raw)
+            setBusy(false)
+            if (!out.ok) { setError(out.error); return }
+            setMessage({ kind: 'ok', text: next === true ? '已接管上下文压缩：原生自动压缩、溢出恢复与 /compact 将按指南文档生成交接文档' : '已关闭接管：恢复 DSH 原生压缩' })
+            void refreshCompact()
+          }, function (caught) { setBusy(false); setError(formatRemoteError(caught)) })
+        }
 
         function refresh() {
+          void refreshCompact()
           return callTidy('tidyGet', []).then(function (raw) {
             var out = parseTidyInner(raw)
             if (!out.ok) { setError(out.error); return }
@@ -1662,6 +1687,23 @@
           return createElement(react.Fragment, null,
             createElement('div', { className: 'kt-rewind-tidy', 'data-kt-rewind-tidy': '' }, children),
             createElement(GlobalDialogsHost, { onClose: closeGlobalDialog, onOpenSession: function (id) { runtime.openSession(id) } }))
+        }
+
+        // 上下文压缩：接管开关（替代原生压缩器摘要提示词）
+        if (compactCfg) {
+          children.push(createElement('div', { key: 'compact', className: 'kt-rewind-tidy-section' },
+            createElement('h3', null, '上下文压缩'),
+            createElement('label', { className: 'kt-rewind-tidy-field' },
+              createElement('input', {
+                type: 'checkbox',
+                'data-kt-rewind-compact-replace': '',
+                checked: compactCfg.replaceNative === true,
+                disabled: busy,
+                onChange: function (event) { toggleReplaceNative(!!(event && event.target && event.target.checked)) },
+              }),
+              createElement('span', null, '用本插件替代原生压缩（自动压缩、溢出恢复与 /compact）')),
+            createElement('p', { className: 'kt-rewind-tidy-meta' },
+              '保留要求文档：' + compactCfg.preservePath + (compactCfg.preserveExists ? '（已存在，会追加到内置指南）' : '（未创建；新建此文件写入必须保留的内容）'))))
         }
 
         // 全局策略
