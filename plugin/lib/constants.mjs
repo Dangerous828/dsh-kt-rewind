@@ -21,6 +21,10 @@ export const SETTINGS_NS = 'kt-rewind'
 
 /** 回退标记事件的 source.kind（生产者自有格式，DSH format v4 接受）。 */
 export const MARKER_SOURCE_KIND = 'plugin:kt-rewind'
+/** 压缩交接文档替换事件的 source.kind（与回退标记区分：客户端按普通用户消息渲染文档）。 */
+export const COMPACT_SOURCE_KIND = 'plugin:kt-rewind-compact'
+/** 压缩交接工具名。 */
+export const RECALL_TOOL_NAME = 'kt_recall'
 /** 交接自动打开用的仅日志插件记录类型（ignorable，不进模型可见 surface）。 */
 export const HANDOFF_RECORD_TYPE = 'plugin:kt-rewind/handoff'
 /** 交接工具名。 */

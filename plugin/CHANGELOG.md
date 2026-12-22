@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0 — 2026-12-22
+
+- 新增「上下文压缩交接文档」：`/kt-rewind compact [重点]` 按专门指南文档（`docs/compaction-guide.md`，可被 `<dataDir>/compaction-guide.md` 覆盖）让模型生成结构化语义状态文档，官方 surface replace 替换较早历史（保留 system 与最近 2 轮原文）；旧消息先归档，可用 `/kt-rewind undo` 撤销。
+- 新增证据按需取回（SCH 状态-证据分离）：模型工具 `kt_recall` 与命令 `/kt-rewind recall <seq|关键词>` 可按 seq 或关键词检索本会话完整日志（含被压缩/回退隐藏的消息与工具结果，自动脱敏），文档里用 `〔seq:N〕` 引用证据。
+- 调研依据：ACON（arXiv:2510.00615，失败驱动的压缩指南文档）与 Semantic Context Handoff（arXiv:2611.24357，语义状态 + 证据归档 + 按需恢复）；另参考 DSH 原生 compaction-basic 的固定交接摘要提示词（本功能是插件自己的可定制替代，不替换原生 `/compact`）。
+- 测试：新增 `test/compaction.test.mjs`（9 项纯函数）、`test/compaction-host.test.mjs`（4 项命令/模型/归档/工具）；单测共 169 项。
+
 ## 0.1.1 — 2026-12-22
 
 - 发布收口：`npm run verify`（单测 + 集成 + 客户端 + lint）并作为 `prepack`；新增 `test:client`。

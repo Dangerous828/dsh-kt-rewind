@@ -24,6 +24,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
   CHECKPOINT_KINDS,
   COMMAND_NAME,
+  COMPACT_SOURCE_KIND,
   CONFIRM_CHANNELS,
   DEFAULTS,
   HANDOFF_COMMAND_NAME,
@@ -31,6 +32,7 @@ import {
   LIMITS,
   MARKER_SOURCE_KIND,
   PLUGIN_NAME,
+  RECALL_TOOL_NAME,
   REWIND_MARKER_TEXT,
 } from './lib/constants.mjs'
 import { badConfig, messageOf, registryUnavailable } from './lib/errors.mjs'
@@ -55,6 +57,8 @@ import * as archive from './lib/archive.mjs'
 import { KtRewindRemoteService } from './lib/remote.mjs'
 import { planUndoReplay } from './lib/replay.mjs'
 import { createHandoffHost } from './lib/handoff-host.mjs'
+import { COMPACT_KEEP_TURNS, composeCompactReplacement, planCompact, searchEvidence, transcriptForCompaction } from './lib/compaction.mjs'
+import { summarizeForCompaction } from './lib/compaction-host.mjs'
 import { truncateChars } from './lib/handoff.mjs'
 import { createTidyHost } from './lib/tidy-host.mjs'
 import { checkHostCompatibility, readHostDshVersion } from './lib/compat.mjs'
@@ -403,8 +407,8 @@ export async function apply(ctx, config = {}) {
     const markerData = {
       id: randomUUID(),
       role: 'user',
-      content: [{ type: 'text', text: REWIND_MARKER_TEXT }],
-      source: { kind: MARKER_SOURCE_KIND },
+      content: [{ type: 'text', text: typeof meta.replacementText === 'string' && meta.replacementText !== '' ? meta.replacementText : REWIND_MARKER_TEXT }],
+      source: { kind: typeof meta.sourceKind === 'string' && meta.sourceKind !== '' ? meta.sourceKind : MARKER_SOURCE_KIND },
     }
     let marker
     try {
@@ -429,6 +433,7 @@ export async function apply(ctx, config = {}) {
         createdAt,
         file: blob.file,
         bytes: blob.bytes,
+        ...(typeof meta.archiveKind === 'string' && meta.archiveKind !== '' ? { kind: meta.archiveKind } : {}),
         undone: false,
       })
       await archive.enforceArchiveLimits(dataDir, {
@@ -833,6 +838,71 @@ export async function apply(ctx, config = {}) {
    * @param {import('@deepseek-ai/dsh-commands').CommandInvocation} invocation - 命令调用。
    * @returns {Promise<{kind: 'success' | 'error', text: string}>} 命令结果。
    */
+  /**
+   * 压缩交接文档格式的结果文本（命令与 kt_recall 工具共用）。
+   * @param {{total: number, hits: Array<{seq: number, role: string, text: string, inContext?: boolean}>}} result - 检索结果。
+   * @returns {string} 文本。
+   */
+  function renderRecallHits(result) {
+    if (result.hits.length === 0) return '没有找到匹配的原始证据；可换关键词或按 seq 查询（只能查本会话的对话/工具事件）。'
+    const lines = [`命中 ${result.total} 条（显示 ${result.hits.length} 条）：`]
+    for (const hit of result.hits) {
+      const where = hit.inContext === false ? '（已不在当前上下文，来自归档日志）' : hit.inContext === true ? '（当前上下文可见）' : ''
+      lines.push(`〔seq:${hit.seq}〕 ${hit.role}${where}\n${hit.text}`)
+    }
+    return lines.join('\n\n')
+  }
+
+  /**
+   * /kt-rewind compact [重点]：按指南文档生成结构化压缩交接文档，替换较早历史（保留最近 2 轮原文），归档旧消息可 undo。
+   * @param {any} session - 会话。
+   * @param {any} agent - agent。
+   * @param {string} focus - 用户指定的压缩重点。
+   * @returns {Promise<{kind: string, text: string}>} 命令结果。
+   */
+  async function handleCompact(session, agent, focus) {
+    await drain()
+    const busy = busyReason(sessionEvents(session))
+    if (busy !== null) return { kind: 'error', text: `kt-rewind compact: 会话正忙（${busy}），无法压缩；请等待当前生成/工具调用结束后再试` }
+    const events = sessionEvents(session)
+    const surface = surfaceNodesOf(session)
+    const plan = planCompact(events, surface, { keepTurns: COMPACT_KEEP_TURNS })
+    if (!plan.ok) return { kind: 'error', text: `kt-rewind compact: ${plan.error.message}（${plan.error.code}）` }
+    const transcript = transcriptForCompaction(events, plan.shadowedSeqs)
+    if (transcript.trim() === '') return { kind: 'error', text: 'kt-rewind compact: 可压缩范围内没有可读文本，未修改会话' }
+    const summary = await summarizeForCompaction({ ctx, dataDir: dataDirOf(), transcript, focus, warn })
+    if (!summary.ok) return { kind: 'error', text: `kt-rewind compact: ${summary.error}（未修改会话）` }
+    const replacementText = composeCompactReplacement(summary.doc)
+    return schedule(async () => {
+      const busyAgain = busyReason(sessionEvents(session))
+      if (busyAgain !== null) return { kind: 'error', text: `kt-rewind compact: 会话正忙（${busyAgain}），未执行压缩` }
+      const fresh = planCompact(sessionEvents(session), surfaceNodesOf(session), { keepTurns: COMPACT_KEEP_TURNS })
+      if (!fresh.ok) return { kind: 'error', text: `kt-rewind compact: ${fresh.error.message}（${fresh.error.code}）` }
+      if (fresh.startSeq !== plan.startSeq || fresh.endSeq !== plan.endSeq) {
+        return { kind: 'error', text: 'kt-rewind compact: 生成交接文档期间会话有新消息，未修改会话；请重新执行 /kt-rewind compact' }
+      }
+      const replaced = await archiveAndReplace(session, fresh, { replacementText, sourceKind: COMPACT_SOURCE_KIND, archiveKind: 'compact' })
+      if (!replaced.ok) return { kind: 'error', text: `kt-rewind compact: ${replaced.error}` }
+      const docLength = Array.from(summary.doc).length
+      return {
+        kind: 'success',
+        text: `kt-rewind compact: 已压缩 ${replaced.affected} 个节点（seq ${replaced.startSeq}..${replaced.endSeq}），保留最近 ${fresh.keptTurns} 轮原文；交接文档 ${docLength} 字已写入上下文。可用 /kt-rewind undo 撤销；文档中的〔seq:N〕可用 kt_recall 或 /kt-rewind recall <seq|关键词> 取回原始证据。${replaced.warning}`,
+      }
+    })
+  }
+
+  /**
+   * /kt-rewind recall <seq|关键词>：人工查看被隐藏/归档的原始证据。
+   * @param {any} session - 会话。
+   * @param {{seq?: number, query?: string}} args - 查询。
+   * @returns {{kind: string, text: string}} 命令结果。
+   */
+  function handleRecall(session, args) {
+    const result = searchEvidence(sessionEvents(session), { ...args, surfaceSeqs: surfaceNodesOf(session) })
+    if (!result.ok) return { kind: 'error', text: `kt-rewind recall: ${result.error}` }
+    return { kind: 'success', text: `kt-rewind recall: ${renderRecallHits(result)}` }
+  }
+
   async function handleCommand(invocation) {
     const agent = invocation?.agent
     const session = agent?.session
@@ -848,12 +918,19 @@ export async function apply(ctx, config = {}) {
       if (tokens[0] === 'archive') return await handleArchive(session, tokens)
       if (tokens[0] === 'tidy') return await tidyHost.handleCommand(session, agent, tokens.slice(1), invocation.signal ?? new AbortController().signal)
       if (tokens[0] === 'handoff') return await handleHandoff(session, tokens.slice(1).join(' '))
+      if (tokens[0] === 'compact') return await handleCompact(session, agent, tokens.slice(1).join(' '))
+      if (tokens[0] === 'recall') {
+        const rest = tokens.slice(1)
+        if (rest.length === 0) return { kind: 'error', text: 'kt-rewind recall: 用法：/kt-rewind recall <seq|关键词>' }
+        if (rest.length === 1 && /^\d+$/u.test(rest[0])) return handleRecall(session, { seq: Number(rest[0]) })
+        return handleRecall(session, { query: rest.join(' ') })
+      }
       if (tokens.length === 1 && /^\d+$/u.test(tokens[0])) {
         const short = Number(tokens[0])
         if (!isShortNumber(short)) return { kind: 'error', text: 'kt-rewind: 短号必须是正整数' }
         return await handleRewind(session, agent, short, invocation.signal ?? new AbortController().signal)
       }
-      return { kind: 'error', text: 'kt-rewind: 用法：/kt-rewind [list | <short> | undo | archive clear [--all] | archive list | tidy … | handoff [下一段重点] | selfcheck]' }
+      return { kind: 'error', text: 'kt-rewind: 用法：/kt-rewind [list | <short> | undo | archive clear [--all] | archive list | tidy … | handoff [下一段重点] | compact [重点] | recall <seq|关键词> | selfcheck]' }
     } catch (error) {
       return { kind: 'error', text: `kt-rewind: 命令失败：${messageOf(error)}` }
     }
@@ -861,8 +938,8 @@ export async function apply(ctx, config = {}) {
 
   ctx.commands.register({
     name: COMMAND_NAME,
-    description: '对话上下文工具：原地回退、撤销回退、归档、整理老对话、交接为新对话与兼容自检。',
-    input: { hint: '[list | <short> | undo | archive clear [--all] | archive list | tidy … | handoff [下一段重点] | selfcheck]' },
+    description: '对话上下文工具：原地回退、撤销回退、归档、压缩交接文档、证据检索、整理老对话、交接为新对话与兼容自检。',
+    input: { hint: '[list | <short> | undo | archive clear [--all] | archive list | tidy … | handoff [下一段重点] | compact [重点] | recall <seq|关键词> | selfcheck]' },
     handler: handleCommand,
   })
 
@@ -925,6 +1002,49 @@ export async function apply(ctx, config = {}) {
       }))
     } catch (error) {
       warn(`kt_handoff tool registration failed: ${messageOf(error)}`)
+    }
+    try {
+      scope.tools.register(defineTool({
+        name: RECALL_TOOL_NAME,
+        host: 'independent',
+        description: 'Read-only evidence retrieval for this conversation. Search original user/assistant messages, tool calls and tool results by exact event seq or keyword terms, including messages hidden by /kt-rewind compact or rewind (they stay in the append-only log). After context compaction, use this when a handoff document cites 〔seq:N〕 or when you need to verify an exact file path, command, error, number, identifier or user constraint. Results are redacted and truncated; at least one of seq or query is required.',
+        parameters: {
+          seq: { type: 'integer', description: 'Exact original event seq, e.g. the N from 〔seq:N〕 in a compaction handoff document.' },
+          query: { type: 'string', description: 'Keyword text to search; whitespace-separated terms must all match (case-insensitive).' },
+          limit: { type: 'integer', description: 'Max hits for query (1-8, default 3).' },
+        },
+        output: {
+          schema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              total: { type: 'number', required: true },
+              text: { type: 'string', required: true },
+            },
+          },
+          render: (_args, value) => [{ type: 'text', text: value.text }],
+        },
+        presentCall: (args) => ({
+          card: 'generic',
+          kind: 'other',
+          title: '取回原始证据',
+          rawInput: Number.isInteger(args?.seq) ? `seq ${args.seq}` : String(args?.query ?? ''),
+          content: [],
+        }),
+        async execute(args, exec) {
+          const session = exec?.agent?.session
+          if (session === undefined || session === null) throw new Error('kt_recall 需要一个活动会话')
+          const query = { surfaceSeqs: surfaceNodesOf(session) }
+          if (Number.isInteger(args?.seq)) query.seq = args.seq
+          if (typeof args?.query === 'string' && args.query.trim() !== '') query.query = args.query
+          if (Number.isInteger(args?.limit)) query.limit = args.limit
+          const result = searchEvidence(sessionEvents(session), query)
+          if (!result.ok) throw new Error(result.error)
+          return { total: result.total, text: renderRecallHits(result) }
+        },
+      }))
+    } catch (error) {
+      warn(`kt_recall tool registration failed: ${messageOf(error)}`)
     }
   })
 

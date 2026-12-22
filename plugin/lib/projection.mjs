@@ -3,12 +3,12 @@
 // 契约（docs/CONTRACT-host-client.md）：
 // key: 'kt-rewind'
 // wire/state: { version: 1, hidden: [{ startSeq, endSeq, markerSeq }] }
-// hidden 由日志里带 source.kind 'plugin:kt-rewind' 的 replace 事件折叠得到；
+// hidden 由日志里带 source.kind 'plugin:kt-rewind'（回退标记）或 'plugin:kt-rewind-compact'（压缩）的 replace 事件折叠得到；
 // markerSeq 为标记事件自身 seq。
 
 import { z } from 'zod'
 import { HANDOFF_RECORD_TYPE, PROJECTION_KEY } from './constants.mjs'
-import { isRewindMarkerEvent } from './truncation-plan.mjs'
+import { isCompactMarkerEvent, isRewindMarkerEvent } from './truncation-plan.mjs'
 
 /** 单条隐藏区间。 */
 export const hiddenRangeSchema = z.object({
@@ -66,7 +66,7 @@ export function applyKtRewindProjection(state, event) {
       },
     }
   }
-  if (!isRewindMarkerEvent(event)) return state
+  if (!isRewindMarkerEvent(event) && !isCompactMarkerEvent(event)) return state
   const op = /** @type {{op: 'replace', startSeq: number, endSeq: number}} */ (/** @type {unknown} */ (event.surfaceOp))
   if (!Number.isInteger(op.startSeq) || !Number.isInteger(op.endSeq) || !Number.isInteger(event.seq)) return state
   return {

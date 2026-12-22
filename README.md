@@ -1,10 +1,10 @@
 # KT Rewind · 对话上下文回退与整理
 
-GitHub：[Dangerous828/dsh-kt-rewind](https://github.com/Dangerous828/dsh-kt-rewind) · npm：`dsh-kt-rewind@0.1.1`
+GitHub：[Dangerous828/dsh-kt-rewind](https://github.com/Dangerous828/dsh-kt-rewind) · npm：`dsh-kt-rewind@0.2.0`
 
-生产安装：`dsh plugin --profile desktop add dsh-kt-rewind@0.1.1`（装完重启 DSH 桌面端）；或见 [`plugin/README.md`](plugin/README.md#安装生产)。
+生产安装：`dsh plugin --profile desktop add dsh-kt-rewind@0.2.0`（装完重启 DSH 桌面端）；或见 [`plugin/README.md`](plugin/README.md#安装生产)。
 
-DeepSeek Harness（DSH）纯插件：在同一个会话里原地回退、删除、撤回重发；把对话交接为新会话；整理老对话。只针对对话消息，不改工作区文件、git、config，不做 fork。
+DeepSeek Harness（DSH）纯插件：在同一个会话里原地回退、删除、撤回重发；按专门指南文档生成压缩交接文档并按需取回原始证据；把对话交接为新会话；整理老对话。只针对对话消息，不改工作区文件、git、config，不做 fork。
 
 - 插件源码与使用说明：[`plugin/README.md`](plugin/README.md)
 - 规格与已定决策（Q1–Q52）：[`docs/SPEC.md`](docs/SPEC.md)

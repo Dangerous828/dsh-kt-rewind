@@ -12,7 +12,7 @@
 // - 删除整轮：目标 user/message 节点起到下一个真实用户消息（或 surface 末尾）
 //   之前的全部节点（用户消息 + 助手回复 + 工具调用/结果等）。
 
-import { MARKER_SOURCE_KIND } from './constants.mjs'
+import { COMPACT_SOURCE_KIND, MARKER_SOURCE_KIND } from './constants.mjs'
 
 /**
  * 事件类型查询。
@@ -315,6 +315,21 @@ export function isRewindMarkerEvent(event) {
   const candidate = /** @type {{type?: unknown, surfaceOp?: unknown, data?: {source?: {kind?: unknown}}}} */ (event)
   return candidate.type === 'user/message'
     && candidate.data?.source?.kind === MARKER_SOURCE_KIND
+    && candidate.surfaceOp !== null
+    && typeof candidate.surfaceOp === 'object'
+    && /** @type {{op?: unknown}} */ (candidate.surfaceOp).op === 'replace'
+}
+
+/**
+ * 是否为 kt-rewind 压缩交接文档的 replace 事件（旧对话被隐藏，但文档本身按普通消息显示）。
+ * @param {unknown} event - 会话事件。
+ * @returns {boolean} true 表示压缩替换事件。
+ */
+export function isCompactMarkerEvent(event) {
+  if (event === null || typeof event !== 'object') return false
+  const candidate = /** @type {{type?: unknown, surfaceOp?: unknown, data?: {source?: {kind?: unknown}}}} */ (event)
+  return candidate.type === 'user/message'
+    && candidate.data?.source?.kind === COMPACT_SOURCE_KIND
     && candidate.surfaceOp !== null
     && typeof candidate.surfaceOp === 'object'
     && /** @type {{op?: unknown}} */ (candidate.surfaceOp).op === 'replace'

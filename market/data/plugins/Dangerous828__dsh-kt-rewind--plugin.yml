@@ -2,6 +2,6 @@ url: https://github.com/Dangerous828/dsh-kt-rewind/tree/main/plugin
 name: Dangerous828/dsh-kt-rewind#plugin
 category: session
 description:
-  en: In-place conversation rewind, message and whole-turn delete, withdraw-resend, conversation handoff, and old-conversation tidy for DeepSeek Harness.
-  zh: DeepSeek Harness 的对话原地回退、删除单条/整轮、撤回重发、对话交接与老对话整理插件。
+  en: In-place conversation rewind, guided context compaction with a handoff document and evidence recall, message and whole-turn delete, withdraw-resend, conversation handoff, and old-conversation tidy for DeepSeek Harness.
+  zh: DeepSeek Harness 的对话原地回退、带指南文档的上下文压缩与证据取回、删除单条/整轮、撤回重发、对话交接与老对话整理插件。
 icon: https://raw.githubusercontent.com/Dangerous828/dsh-kt-rewind/main/plugin/assets/icon-180.png

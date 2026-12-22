@@ -74,6 +74,13 @@ DSH 会话跑偏、说错话、或需要撤回/重发某条消息时，目前没
 - 回退语义：命令 `/kt-rewind <短号>` 回退到该检查点对应的用户消息**之前**（移除该消息及其之后）；消息行「回退到此」**保留选中的那条消息**（用户或助手），只移除它之后的节点。
 - 四者与回退共用同一套替换、归档、空闲检查、投影隐藏与降级机制；消息行动作顺序：最后一条用户消息为「撤回重发 / 删除整轮 / 删除单条 / 回退到此」，其余用户消息为「删除整轮 / 删除单条 / 回退到此」，助手消息为「删除单条 / 回退到此」；按钮只显示图标，悬停/聚焦显示中文提示。
 
+**上下文压缩（压缩交接文档，0.2.0）**
+- 调研依据：ACON（arXiv:2510.00615）的独立压缩指南文档；SCH（arXiv:2611.24357）的状态–证据分离与按需证据恢复；DSH 原生 `dsh-compaction-basic` 的固定交接摘要提示词作为对照。完整 SCH（逐轮稀疏状态增量、确定性控制器）不在本期范围。
+- `/kt-rewind compact [重点]`：空闲时保留 system 与最近 2 个真实用户轮次原文，压缩更早的连续区间（边界在用户消息上，不切开工具调用/结果组）；用 `docs/compaction-guide.md`（可被 `<dataDir>/compaction-guide.md` 覆盖）作为压缩器 system 指南，默认模型输出结构化交接文档；旧消息先归档（记录 `kind:'compact'`），再用官方 surface `replace` 写入文档（`source.kind='plugin:kt-rewind-compact'`）；`/kt-rewind undo` 可撤销。
+- 失败关闭：会话忙、轮次不足、模型失败/空返回、生成期间会话有新消息都拒绝且不修改会话。
+- 证据按需取回：工具 `kt_recall`（`seq`/`query`/`limit`）与命令 `/kt-rewind recall <seq|关键词>` 查询本会话完整追加日志（含被回退/压缩隐藏的消息、工具调用与结果），返回脱敏截断片段并标注是否在当前上下文。
+- 不改宿主文件、不替换原生 `/compact`/自动压缩；原生自动压缩仍按宿主固定提示词运行。
+
 **界面**
 - 消息级入口用官方槽位：`conversation.chat.user-actions`、`conversation.chat.assistant-actions`（拿到 `messageId`，动作经 `ctx.remote` 调宿主）。
 - 「已回退到此处」分隔提示：注册自定义会话节点 Definition + keyed 渲染器，锚定 replace 事件（参照官方 `inherited-history` 分隔条先例）。
