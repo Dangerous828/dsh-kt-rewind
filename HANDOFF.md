@@ -125,3 +125,11 @@ npm test                      # 先确认底座在本机全绿
 - 兼容：`plugin/lib/compat.mjs` 白名单仅 `0.3.0-rc.4`，apply 期版本不匹配则 warn 并停用；selfcheck 增 `host version` 项；`dshWorkshop.compatibility.dshVersions` 收窄为 `["0.3.0-rc.4"]`；新增 `docs/TEST-MATRIX.md`。
 - 消息级：新增「删除整轮」`planDeleteTurn` + Remote `deleteTurn`；「撤回重发」仅最后一条真实用户消息可用。
 - 未做：检查点时间线/diff 面板（原底座剥离时删除，未补）；侧栏「展开其余」旁整理入口（Q43 C 按推荐未做）。未提交 git。
+
+## 发布与安装状态（2026-12-22）
+
+- 公开仓库：https://github.com/Dangerous828/dsh-kt-rewind （`main`，插件在 `plugin/` 子目录；topics: dsh-plugin / deepseek-harness / dsh）。
+- npm：`dsh-kt-rewind@0.1.0` 尚未发布；npm 账号 johnsonnie 的 classic token 发布被 403 拦（需要 2FA OTP 或启用 bypass 2FA 的 granular token）。
+- 桌面端已安装：`~/.dsh/profiles/desktop` 的依赖为 `dsh-kt-rewind: file:/Users/cpuser/.dsh/plugins/kt-rewind/dsh-kt-rewind-0.1.0.tgz`，bundles 已含 `dsh-kt-rewind`；重启桌面 App 后生效。
+- 市场：`market/awesome-dsh-plugin-entry.yml` 已备好；仓库创建于 2026-12-22 03:41 UTC，`awesome-dsh-plugin` 要求满 1 天，最早 2026-12-23 03:41 UTC 后提 PR；Discover 索引还需 npm 发布版本。
+- 隔离测试 profile `~/.dsh-kt-test` 已关闭。
