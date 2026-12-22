@@ -1,0 +1,114 @@
+# Host ↔ Client 契约（M1 PoC）
+
+插件包：`dsh-kt-rewind` · 命令：`/kt-rewind` · 存储域：`kt-rewind`
+
+## 回退标记事件（host 写，client 读）
+
+- 类型：`user/message`
+- 载荷：`{ role: 'user', content: [{ type: 'text', text: <回退提示文案> }], source: { kind: 'plugin:kt-rewind' } }`
+- surfaceOp：`{ op: 'replace', startSeq, endSeq }`（端点为包含边界的 surface 节点 seq；永不覆盖节点 0）
+- 识别：`event.type === 'user/message' && event.data?.source?.kind === 'plugin:kt-rewind' && event.surfaceOp?.op === 'replace'`
+
+## Session projection
+
+- key：`kt-rewind`
+- wire/state 形状（client 用 `useProjection('kt-rewind')` 读）：
+
+```json
+{
+  "version": 1,
+  "hidden": [{ "startSeq": 12, "endSeq": 48, "markerSeq": 49 }]
+}
+```
+
+- `hidden` 由投影折叠日志里的回退标记事件得到：`startSeq/endSeq` 取 `surfaceOp`，`markerSeq` 为标记事件自身 seq。
+- 客户端把 `hidden` 与 `useChat` 快照节点（`anchorSeq`/`location`/`messageId`）对应，隐藏落在区间内的旧消息行；`markerSeq` 的节点显示为「已回退到此处」分隔线。
+
+## Typert Remote 服务（client 按钮调 host）
+
+- service：`ktRewind`（`TypertRemoteService`，typert.host.mjs 清单，client `ctx.remote.$mount`）
+- 方法（PoC 最小面）：
+  - `listCheckpoints(sessionId)` → `{ rows: [{ short, seq, time, preview }] }`
+  - `rewindTo(sessionId, seq)` → `{ ok: true, affected: number } | { ok: false, error: string }`（消息行「回退到此」：保留目标 user/assistant 消息，只 replace 它之后的 surface 节点；目标之后为空返回 EMPTY_RANGE）
+  - `deleteMessage(sessionId, seq)` → 同上（只删目标消息；assistant 连同其工具结果组）
+  - `deleteTurn(sessionId, seq)` → 同上（目标必须是真实用户消息；删除该轮全部节点，后续轮保留）
+  - `withdrawMessage(sessionId, seq)` → 同上并返回 `text` 供输入框回填（目标必须是最后一条真实用户消息；非最后一条返回 ok:false 并提示「删除整轮」）
+  - `undo(sessionId)` → 同上
+- 客户端点击按钮时先弹自己的确认弹窗，再调 remote；host 端仍做空闲检查与参数校验。
+
+## 消息行槽位
+
+- `conversation.chat.user-actions`（list，owner `{messageId}`）：最后一条用户消息 = 撤回重发 / 删除整轮 / 删除单条 / 回退到此；其余用户消息 = 删除整轮 / 删除单条 / 回退到此
+- `conversation.chat.assistant-actions`（list，owner `{messageId}`）：删除单条 / 回退到此
+- 分隔线：自定义 ConversationNodeDefinition + keyed 渲染器，锚定回退标记事件。
+- 隐藏旧行：DOM/CSS（`[data-chat-node-key="…"]{display:none}`），失效时降级为灰显标记。
+
+## 对话交接（M5）
+
+### 仅日志的插件记录 + projection.handoff
+
+- 工具/命令路径成功后，host 用 `appendPluginRecord(session, 'plugin:kt-rewind/handoff', { to, title, open })` 向**来源会话**追加一条 `ignorable: true` 的记录（不进模型可见 surface，客户端 chat 不渲染为消息）。
+- projection `kt-rewind` 折叠为可选字段：
+
+```json
+{
+  "version": 1,
+  "hidden": [],
+  "handoff": { "to": "session-…", "title": "交接 · …", "seq": 12, "time": 1766300000000, "open": true }
+}
+```
+
+- 客户端 overlay：`handoff.open === true`、`Date.now() - handoff.time < 120000`、且 `seq` 未被本标签页处理过（sessionStorage `kt-rewind:handoff-opened:<sourceSessionId>`）时调用 `ctx.uiWorkspace.openSession(handoff.to)` 并记忆 seq。
+
+### Remote 方法
+
+- `handoffSession(sessionId, focus)` → `{ ok: true, sessionId: newSessionId, title, warning? } | { ok: false, error }`
+  - 右击路径：读来源会话（冷/热均可）→ 脱敏、截断（`handoffMaxBytes`）→ 默认模型摘要（失败降级对话节选 + warning）→ 同 workspace 新建普通会话 → 自动发送首条消息 → 返回新 id/标题。客户端拿到结果后自行 `uiWorkspace.openSession(newId)`。
+  - 首条消息格式：`## 交接\n\n来源会话 ID：<sourceSessionId>\n\n<交接正文>\n\n## 下一步任务\n\n<task>`（无 task 则省略最后一节；仅 task 时仍带 `## 交接` + 来源会话 ID 一节）。来源会话 ID 来自工具/命令/右击的来源会话，始终写在最前，字节截断只裁尾部。
+
+### LLM 工具
+
+- 名称：`kt_handoff`；host `independent`
+- 参数：`handoff?: string`（交接正文）、`task?: string`（下一步任务）、`title?: string`；`handoff` 与 `task` 至少一个非空。
+- 返回：`{ session_id: string, title: string, started: boolean }`。
+- 来源 = 调用者当前会话；新会话建在同一 workspace（沿用 agentPreset）；`handoffEnabled=false` 时拒绝。
+
+### 命令
+
+- `/kt-handoff [下一段重点]`：与右击同逻辑，在当前会话所在 workspace/当前会话为来源；同一处理器的别名 `/kt-rewind handoff [下一段重点]`。
+
+## 对话整理（M6）
+
+### 命令
+
+- `/kt-rewind tidy` → 打印策略 + 待归档/待删除计划（数量与总大小）+ 回收站概况
+- `/kt-rewind tidy archive` → 确认门（展示数量、字节）→ 批量官方归档计划内候选
+- `/kt-rewind tidy delete` → 确认门 → 把计划内删除候选移入回收站
+- `/kt-rewind tidy trash` → 列出回收站
+- `/kt-rewind tidy restore <trashId>` → 恢复
+- `/kt-rewind tidy purge [--all]` → 清理过期（或全部）回收站条目
+- `/kt-rewind tidy protect <sessionId>` / `unprotect <sessionId>`
+- `/kt-rewind tidy policy` → 打印策略
+
+### Remote 方法（均为 `{ ok, json?, error? }`，json 为 JSON 字符串）
+
+- `tidyGet()`：返回 `{ state, workspaces, plan, trash, audit, scanSource, now }`。`plan = { archive: Candidate[], delete: Candidate[], archiveBytes, deleteBytes }`；`Candidate = { sessionId, title, workspaceId, bytes, lastActivity, idleDays }`；`trash = [{ id, sessionId, title, bytes, trashedAt, expired, originalPath, workspaceId }]`。
+- `tidySavePolicy(policyJson)`：`{"global"?: Partial<Policy>, "workspaces"?: {id: Partial<Policy>}}`；返回更新后的 `{ state }`。
+- `tidyCall(opJson)`：`{op, …}`：
+  - `protect` `{sessionId, protect: boolean}`
+  - `archive` `{sessionId}`
+  - `unarchive` `{sessionId}`
+  - `trash` `{sessionId}`（软删；host 再做护栏校验）
+  - `batchArchive` `{sessionIds: string[]}`
+  - `batchTrash` `{sessionIds: string[]}`
+  - `restore` `{trashId}`
+  - `purge` `{trashId}`
+  - `purgeExpired()`
+  - `sessionInfo` `{sessionId}` → `{sessionId, protected, archived, pinned, live}`
+- `Policy = { archiveAfterDays, deleteAfterDays, trashRetentionDays, autoArchive, autoDelete, checkIntervalMinutes }`。
+
+### 客户端入口
+
+- 右键菜单槽位 `sidebar.workspaces.session.menu.item`：交接… / 保护·取消保护 / 立即归档 / 移入回收站（危险操作弹确认）。
+- 设置页标签 `settings.section` id `kt-rewind-tidy`，label「对话整理」。
+- `dsh.client.inject` 增补 `@deepseek-ai/dsh-client-ui-workspace` 与 `@deepseek-ai/dsh-client-ui-settings`。

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "KT Rewind",
+    "description": "In-place conversation rewind, message/turn delete, withdraw & resend, conversation handoff to a fresh session, old-conversation tidy with official archive / plugin trash / audit, and a compatibility selfcheck."
+  }
+}

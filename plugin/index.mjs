@@ -1,0 +1,1025 @@
+// index.mjs — dsh-kt-rewind (KT Rewind) 插件入口（M1 宿主核心）。
+//
+// 纯插件、只针对对话消息的原地回退：
+// - 自动检查点：监听 session/event，每条 user/message（surfaceOp append，且
+//   source.kind 不是本插件标记）自动在存储域 'kt-rewind' 记录一条小检查点
+//   {id, short, sessionId, seq, time, kind, preview}；每会话短号从 1 递增、永不复用。
+// - /kt-rewind：无参/list 列出检查点；<short> 回退到该用户消息之前（空闲检查 →
+//   目标校验 → 确认门 → 归档 → 追加 replace 标记事件）；undo 恢复最近一条未撤销
+//   归档；archive clear / archive list；selfcheck 兼容自检。
+// - 回退原语：官方 user/message + surfaceOp {op:'replace', startSeq, endSeq}，
+//   永不覆盖 surface 节点 0；日志只追加不删；被遮蔽事件归档为 zstd 压缩 blob。
+// - session projection：key 'kt-rewind'，{version:1, hidden:[{startSeq,endSeq,markerSeq}]}。
+// - 只消费公开服务：sessions / commands（inject 硬依赖）；storageDomain /
+//   sessionProjections / userQuestions / approval 可选查找（缺失优雅降级或失败关闭）。
+// - 对话交接（M5）：/kt-handoff、kt_handoff 工具、handoffSession remote；摘要失败降级对话节选。
+// - 对话整理（M6）：/kt-rewind tidy、tidyGet / tidySavePolicy / tidyCall remote；
+//   官方归档 + 插件回收站 + 审计 + 可选自动检查（Go CLI 批处理，JS 兜底）。
+
+import fs from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import {
+  CHECKPOINT_KINDS,
+  COMMAND_NAME,
+  CONFIRM_CHANNELS,
+  DEFAULTS,
+  HANDOFF_COMMAND_NAME,
+  HANDOFF_TOOL_NAME,
+  LIMITS,
+  MARKER_SOURCE_KIND,
+  PLUGIN_NAME,
+  REWIND_MARKER_TEXT,
+} from './lib/constants.mjs'
+import { badConfig, messageOf, registryUnavailable } from './lib/errors.mjs'
+import { ktRewindDomainSpec } from './lib/domain.mjs'
+import {
+  extractUserMessageText,
+  formatCheckpointList,
+  isShortNumber,
+  planShortNumbers,
+  previewOfUserMessage,
+} from './lib/checkpoints.mjs'
+import { isLastRealUserMessage, planDelete, planDeleteTurn, planRewindAfterMessage, planRewindBeforeMessage, seqsForStorage } from './lib/truncation-plan.mjs'
+import { busyReason, confirmRewind } from './lib/gate.mjs'
+import { ktRewindProjectionDefinition } from './lib/projection.mjs'
+import {
+  ktRewindLegacySettingsSchema,
+  ktRewindSettingsNamespace,
+  ktRewindSettingsSchema,
+  validateKtRewindSettings,
+} from './lib/settings-schema.mjs'
+import * as archive from './lib/archive.mjs'
+import { KtRewindRemoteService } from './lib/remote.mjs'
+import { planUndoReplay } from './lib/replay.mjs'
+import { createHandoffHost } from './lib/handoff-host.mjs'
+import { truncateChars } from './lib/handoff.mjs'
+import { createTidyHost } from './lib/tidy-host.mjs'
+import { checkHostCompatibility, readHostDshVersion } from './lib/compat.mjs'
+
+export const name = PLUGIN_NAME
+
+/** 必需服务：缺失即加载失败（响亮）。storageDomain / sessionProjections 可选。 */
+export const inject = ['sessions', 'commands']
+
+/** 插件 Config = 设置页表单 schema（最小 settings）。 */
+export const Config = ktRewindSettingsSchema
+
+/**
+ * 会话事件快照（兼容老宿主 .events）。
+ * @param {any} session - 宿主 Session。
+ * @returns {readonly any[]} 事件数组。
+ */
+function sessionEvents(session) {
+  if (session === undefined || session === null) return []
+  if (typeof session.snapshotEvents === 'function') return session.snapshotEvents()
+  return Array.isArray(session.events) ? session.events : []
+}
+
+/**
+ * 当前 surface 节点 seq 列表。
+ * @param {any} session - 宿主 Session。
+ * @returns {number[]} surface 节点 seq 副本。
+ */
+function surfaceNodesOf(session) {
+  const nodes = session?.surface?.nodes
+  return Array.isArray(nodes) ? [...nodes] : []
+}
+
+/**
+ * 读取一个配置字段（解包 volatile 引用）。
+ * @param {unknown} value - 字段原值。
+ * @returns {any} 纯值。
+ */
+function readConfigField(value) {
+  return typeof /** @type {any} */ (value)?.get === 'function' ? /** @type {any} */ (value).get() : value
+}
+
+const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
+
+/**
+ * 收集配置对象里的 volatile 引用。
+ * @param {unknown} value - apply 收到的配置。
+ * @returns {Array<{get: () => unknown}>} 引用列表。
+ */
+function collectVolatileRefs(value) {
+  /** @type {Array<{get: () => unknown}>} */
+  const found = []
+  /** @param {unknown} node */
+  const visit = (node) => {
+    if (typeof node !== 'object' || node === null) return
+    if (VOLATILE_WRITE in node) {
+      found.push(/** @type {{get: () => unknown}} */ (/** @type {unknown} */ (node)))
+      return
+    }
+    for (const child of Object.values(node)) visit(child)
+  }
+  visit(value)
+  return found
+}
+
+/**
+ * 显式补齐默认 + 加载期校验（非法配置响亮失败）。
+ * @param {Record<string, any>} [config] - 插件配置。
+ * @returns {{enabled: boolean, confirmVia: string, maxArchives: number, maxArchiveBytes: number, dataDir: string}} 校验后的配置。
+ */
+export function resolveConfig(config = {}) {
+  const raw = config ?? {}
+  const resolved = {
+    enabled: readConfigField(raw.enabled) ?? DEFAULTS.ENABLED,
+    confirmVia: readConfigField(raw.confirmVia) ?? DEFAULTS.CONFIRM_VIA,
+    maxArchives: readConfigField(raw.maxArchives) ?? DEFAULTS.MAX_ARCHIVES,
+    maxArchiveBytes: readConfigField(raw.maxArchiveBytes) ?? DEFAULTS.MAX_ARCHIVE_BYTES,
+    dataDir: readConfigField(raw.dataDir) ?? DEFAULTS.DATA_DIR,
+    handoffEnabled: readConfigField(raw.handoffEnabled) ?? DEFAULTS.HANDOFF_ENABLED,
+    handoffMaxBytes: readConfigField(raw.handoffMaxBytes) ?? DEFAULTS.HANDOFF_MAX_BYTES,
+    handoffAutoOpen: readConfigField(raw.handoffAutoOpen) ?? DEFAULTS.HANDOFF_AUTO_OPEN,
+    tidyArchiveAfterDays: readConfigField(raw.tidyArchiveAfterDays) ?? DEFAULTS.TIDY_ARCHIVE_AFTER_DAYS,
+    tidyDeleteAfterDays: readConfigField(raw.tidyDeleteAfterDays) ?? DEFAULTS.TIDY_DELETE_AFTER_DAYS,
+    tidyTrashRetentionDays: readConfigField(raw.tidyTrashRetentionDays) ?? DEFAULTS.TIDY_TRASH_RETENTION_DAYS,
+    tidyAutoArchive: readConfigField(raw.tidyAutoArchive) ?? DEFAULTS.TIDY_AUTO_ARCHIVE,
+    tidyAutoDelete: readConfigField(raw.tidyAutoDelete) ?? DEFAULTS.TIDY_AUTO_DELETE,
+    tidyCheckIntervalMinutes: readConfigField(raw.tidyCheckIntervalMinutes) ?? DEFAULTS.TIDY_CHECK_INTERVAL_MINUTES,
+    goCliPath: readConfigField(raw.goCliPath) ?? DEFAULTS.GO_CLI_PATH,
+  }
+  if (resolved.enabled === false) return resolved
+  if (typeof resolved.enabled !== 'boolean') throw badConfig('enabled must be a boolean')
+  if (!Object.values(CONFIRM_CHANNELS).includes(/** @type {any} */ (resolved.confirmVia))) {
+    throw badConfig(`confirmVia ${JSON.stringify(resolved.confirmVia)} must be one of auto|userQuestions|approval`)
+  }
+  if (!Number.isInteger(resolved.maxArchives) || resolved.maxArchives < LIMITS.MIN_MAX_ARCHIVES || resolved.maxArchives > LIMITS.MAX_MAX_ARCHIVES) {
+    throw badConfig(`maxArchives must be an integer in [${LIMITS.MIN_MAX_ARCHIVES}, ${LIMITS.MAX_MAX_ARCHIVES}]`)
+  }
+  if (!Number.isFinite(resolved.maxArchiveBytes) || resolved.maxArchiveBytes < LIMITS.MIN_MAX_ARCHIVE_BYTES) {
+    throw badConfig(`maxArchiveBytes must be ≥ ${LIMITS.MIN_MAX_ARCHIVE_BYTES}`)
+  }
+  if (typeof resolved.dataDir !== 'string') throw badConfig('dataDir must be a string')
+  try {
+    validateKtRewindSettings(resolved)
+  } catch (error) {
+    throw badConfig(messageOf(error).replace(/^kt-rewind settings: /u, ''))
+  }
+  return resolved
+}
+
+/**
+ * 插件挂载。enabled:false 时不注册任何东西；非法配置在加载期响亮抛错。
+ * @param {import('@deepseek-ai/cordis').Context} ctx - Cordis 上下文。
+ * @param {Record<string, any>} [config] - 插件配置。
+ */
+export async function apply(ctx, config = {}) {
+  const resolved = resolveConfig(config)
+  if (resolved.enabled === false) return
+
+  const logger = ctx.logger(PLUGIN_NAME)
+  /** @type {(message: string) => void} */
+  const warn = (message) => logger.warn(message)
+
+  // 运行时版本门（Q24）：版本可读且不在已验证清单 → 记录原因并停用，不带着未知差异改会话。
+  const hostCompat = checkHostCompatibility(readHostDshVersion())
+  if (!hostCompat.ok) {
+    warn(hostCompat.detail)
+    return
+  }
+
+  // 活配置：新宿主把 volatile 字段解析为引用并就地更新，读值一律走 getLive()。
+  let liveConfig = resolved
+  const volatileRefs = collectVolatileRefs(config)
+  let volatileValues = volatileRefs.map(ref => ref.get())
+  const getLive = () => {
+    if (volatileRefs.length === 0) return liveConfig
+    const current = volatileRefs.map(ref => ref.get())
+    if (current.some((value, index) => value !== volatileValues[index])) {
+      volatileValues = current
+      liveConfig = resolveConfig(config)
+    }
+    return liveConfig
+  }
+  const dataDirOf = () => archive.resolveDataDir(getLive().dataDir)
+  const handoffHost = createHandoffHost({ ctx, getLive, warn })
+  const tidyHost = createTidyHost({ ctx, getLive, warn, dataDirOf })
+
+  // --- 存储领域 'kt-rewind'：惰性解析 + 记忆化（storageDomain 可选；缺失时命令返回结构化错误）。
+  /** @type {Promise<any> | undefined} */
+  let tablePromise
+  /** @type {any} */
+  let openedDomain
+  const getTablePromise = () => {
+    if (tablePromise !== undefined) return tablePromise
+    const storageDomain = ctx.get('storageDomain')
+    tablePromise = storageDomain === undefined
+      ? Promise.reject(registryUnavailable(
+        'the storageDomain service is not composed in this profile — add the storage stack rows '
+        + '(@deepseek-ai/dsh-storage + @deepseek-ai/dsh-storage-json with config.root + '
+        + '@deepseek-ai/dsh-storage-domain with config.backend: json) to enable kt-rewind checkpoints',
+      ))
+      : (async () => {
+          const domain = await storageDomain.open(ktRewindDomainSpec)
+          openedDomain = domain
+          ctx.effect(() => () => { void domain.close() }, `${PLUGIN_NAME}.domain.close`)
+          return domain.table('checkpoints')
+        })()
+    tablePromise.catch(() => {})
+    return tablePromise
+  }
+
+  // 领域/归档写操作串行链。
+  let ops = Promise.resolve()
+  /** @type {any} undo 重放期间正在 append 的会话（同步标志位，抑制自动检查点）。 */
+  let undoReplay
+  /** @template T @param {() => Promise<T>} fn @returns {Promise<T>} */
+  const schedule = (fn) => {
+    const run = ops.then(fn, fn)
+    ops = run.then(() => undefined, () => undefined)
+    return run
+  }
+  const drain = async () => { await ops.catch(() => {}) }
+
+  // --- 每会话短号：单调、持久、永不复用（记录 short 为权威，领域 global 槽防复用）。
+  let warnedNoCounterSlot = false
+  const shortCounterSlot = () => {
+    const domain = openedDomain
+    if (domain === undefined) return undefined
+    try {
+      return domain.global
+    } catch {
+      return undefined
+    }
+  }
+  const shortWatermarkOf = (sessionId) => {
+    const slot = shortCounterSlot()
+    if (slot === undefined) {
+      if (!warnedNoCounterSlot) {
+        warnedNoCounterSlot = true
+        warn('storage domain has no global slot (older host row): checkpoint short numbers fall back to the highest stored number')
+      }
+      return 0
+    }
+    const value = slot.get()?.shortCounters?.[sessionId]
+    return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : 0
+  }
+  const raiseShortWatermark = async (sessionId, value) => {
+    const slot = shortCounterSlot()
+    if (slot === undefined) return
+    const current = slot.get() ?? {}
+    const counters = { ...current.shortCounters }
+    const existing = counters[sessionId]
+    if (Number.isInteger(existing) && existing >= value) return
+    counters[sessionId] = value
+    await slot.set({ ...current, shortCounters: counters })
+  }
+  /**
+   * 短号对账：给缺 short 的记录按创建序补号并持久化；返回对账后的高水位。
+   * @param {any} table - 检查点表。
+   * @param {string} sessionId - 会话 id。
+   * @returns {Promise<number>} 高水位。
+   */
+  async function ensureShortNumbers(table, sessionId) {
+    const mine = [...table.entries()]
+      .filter(([, record]) => record.sessionId === sessionId)
+      .map(([, record]) => record)
+    const watermark = shortWatermarkOf(sessionId)
+    const plan = planShortNumbers(mine, watermark)
+    for (const assignment of plan.assignments) {
+      const current = table.get(assignment.id)
+      if (current === undefined) continue
+      await table.put(assignment.id, { ...current, short: assignment.short })
+    }
+    if (plan.high !== watermark) await raiseShortWatermark(sessionId, plan.high)
+    return plan.high
+  }
+
+  // --- 自动检查点：每条真实用户消息（append、source.kind='user'）记录一条。
+  // 宿主注入的 user/message（runtime-context / skill-catalog / time-context 等）不是用户消息，不记录。
+  // undo 重放归档事件期间同样不记录（恢复的是历史消息，不是新发送的用户消息）。
+  ctx.on('session/event', (session, event) => {
+    if (event?.type !== 'user/message') return
+    if (event.surfaceOp !== 'append') return
+    if (event.data?.source?.kind !== 'user') return
+    if (undoReplay === session) return
+    const sessionId = String(session.id)
+    const seq = event.seq
+    const time = typeof event.time === 'number' && Number.isFinite(event.time) ? Math.trunc(event.time) : Date.now()
+    const preview = previewOfUserMessage(event.data, LIMITS.PREVIEW_LENGTH)
+    void schedule(async () => {
+      try {
+        const table = await getTablePromise()
+        const high = await ensureShortNumbers(table, sessionId)
+        const short = high + 1
+        const record = {
+          id: randomUUID(),
+          short,
+          sessionId,
+          seq,
+          time,
+          kind: CHECKPOINT_KINDS.AUTO,
+          preview,
+        }
+        await table.put(record.id, record)
+        await raiseShortWatermark(sessionId, short)
+      } catch (error) {
+        warn(`auto checkpoint failed: ${messageOf(error)}`)
+      }
+    })
+  })
+
+  // --- session projection 'kt-rewind'（可选能力；随插件 fiber 卸载撤销）。
+  const projectionStatus = { registered: false, error: undefined, ready: Promise.resolve() }
+  ctx.inject(['sessionProjections'], (projectionCtx) => {
+    try {
+      const handle = projectionCtx.sessionProjections.register(ktRewindProjectionDefinition)
+      if (handle !== null && typeof handle === 'object' && typeof handle.then === 'function') {
+        projectionStatus.ready = Promise.resolve(handle).then(
+          () => { projectionStatus.registered = true; projectionStatus.error = undefined },
+          (error) => { projectionStatus.registered = false; projectionStatus.error = error; warn(`session projection registration failed: ${messageOf(error)}`) },
+        )
+      } else {
+        projectionStatus.registered = true
+      }
+    } catch (error) {
+      projectionStatus.error = error
+      warn(`session projection registration failed: ${messageOf(error)}`)
+    }
+  })
+
+  // --- 会话检查点记录读取（含短号对账）。
+  async function recordsFor(session) {
+    const sessionId = String(session.id)
+    const table = await getTablePromise()
+    await ensureShortNumbers(table, sessionId)
+    const rows = [...table.entries()]
+      .filter(([, record]) => record.sessionId === sessionId)
+      .map(([, record]) => record)
+    rows.sort((a, b) => (a.short ?? 0) - (b.short ?? 0) || a.time - b.time || a.seq - b.seq)
+    return rows
+  }
+
+  /** @param {any} session */
+  async function handleList(session) {
+    try {
+      await drain()
+      const rows = await recordsFor(session)
+      const surface = new Set(surfaceNodesOf(session))
+      const formatted = rows.map(record => ({ ...record, rewound: !surface.has(record.seq) }))
+      return { kind: 'success', text: formatCheckpointList(formatted, { sessionId: String(session.id) }) }
+    } catch (error) {
+      return { kind: 'error', text: `kt-rewind: 无法读取检查点：${messageOf(error)}` }
+    }
+  }
+
+  /**
+   * 归档被遮蔽的 surface 节点并追加 replace 标记事件（核心原语）。
+   * @param {any} session - 会话。
+   * @param {any} plan - 成功的截断规划（含 startSeq/endSeq/shadowedSeqs/affected）。
+   * @param {{checkpointShort?: number}} [meta] - 归档元数据。
+   * @returns {Promise<{ok: true, affected: number, startSeq: number, endSeq: number, markerSeq: number, archiveId: string, warning: string} | {ok: false, error: string}>} 结果。
+   */
+  async function archiveAndReplace(session, plan, meta = {}) {
+    const sessionId = String(session.id)
+    const events = sessionEvents(session)
+    const shadowedEvents = plan.shadowedSeqs
+      .map(seq => events.find(event => event.seq === seq))
+      .filter(event => event !== undefined)
+      .map(event => JSON.parse(JSON.stringify(event)))
+    const dataDir = dataDirOf()
+    const archiveId = randomUUID()
+    const createdAt = Date.now()
+    let blob
+    try {
+      blob = await archive.writeArchiveBlob(dataDir, {
+        id: archiveId,
+        sessionId,
+        startSeq: plan.startSeq,
+        endSeq: plan.endSeq,
+        checkpointShort: meta.checkpointShort,
+        createdAt,
+        events: shadowedEvents,
+      })
+    } catch (error) {
+      return { ok: false, error: `归档失败，未执行操作：${messageOf(error)}` }
+    }
+    const markerData = {
+      id: randomUUID(),
+      role: 'user',
+      content: [{ type: 'text', text: REWIND_MARKER_TEXT }],
+      source: { kind: MARKER_SOURCE_KIND },
+    }
+    let marker
+    try {
+      marker = session.append('user/message', markerData, {
+        surfaceOp: { op: 'replace', startSeq: plan.startSeq, endSeq: plan.endSeq },
+        sourceEventSeqs: seqsForStorage(plan.shadowedSeqs),
+      })
+    } catch (error) {
+      await archive.removeArchiveFile(dataDir, blob.file).catch(() => {})
+      return { ok: false, error: `追加回退标记失败，未修改会话：${messageOf(error)}` }
+    }
+    let warning = ''
+    try {
+      await archive.appendArchiveEntry(dataDir, {
+        id: archiveId,
+        sessionId,
+        checkpointShort: meta.checkpointShort ?? null,
+        startSeq: plan.startSeq,
+        endSeq: plan.endSeq,
+        affected: plan.affected,
+        markerSeq: marker.seq,
+        createdAt,
+        file: blob.file,
+        bytes: blob.bytes,
+        undone: false,
+      })
+      await archive.enforceArchiveLimits(dataDir, {
+        maxArchives: getLive().maxArchives,
+        maxArchiveBytes: getLive().maxArchiveBytes,
+      })
+    } catch (error) {
+      warning = `（注意：归档索引写入失败，undo 可能不可用：${messageOf(error)}）`
+      warn(`archive index update failed: ${messageOf(error)}`)
+    }
+    return {
+      ok: true,
+      affected: plan.affected,
+      startSeq: plan.startSeq,
+      endSeq: plan.endSeq,
+      markerSeq: marker.seq,
+      archiveId,
+      warning,
+    }
+  }
+
+  /**
+   * 按操作类型选截断规划函数（performTruncation 首次规划与串行重校验共用）。
+   * @param {'rewind' | 'rewind-to' | 'delete' | 'delete-turn' | 'withdraw'} kind - 操作类型。
+   * @param {readonly any[]} events - 会话事件。
+   * @param {readonly number[]} surface - surface 节点 seq。
+   * @param {number} targetSeq - 目标 seq。
+   * @returns {any} 规划结果。
+   */
+  function planForKind(kind, events, surface, targetSeq) {
+    if (kind === 'delete') return planDelete(events, surface, targetSeq)
+    if (kind === 'delete-turn') return planDeleteTurn(events, surface, targetSeq)
+    if (kind === 'rewind-to') return planRewindAfterMessage(events, surface, targetSeq)
+    return planRewindBeforeMessage(events, surface, targetSeq)
+  }
+
+  /**
+   * 通用截断操作（rewind / rewind-to / delete / delete-turn / withdraw）：空闲检查 → 规划 → 可选确认门 →
+   * 串行重校验 → 归档 + replace 标记追加。
+   * - rewind：命令回退到检查点之前（从目标到末尾）；
+   * - rewind-to：消息行「回退到此」（保留目标消息，只移除其后的对话）；
+   * - delete：只删目标一条（assistant 连同其工具结果组）；
+   * - delete-turn：从目标用户消息删到下一轮用户消息之前（整轮）；
+   * - withdraw：仅最后一条真实用户消息；删除该轮到末尾并把原文回填输入框。
+   * @param {any} session - 会话。
+   * @param {any} agent - agent（确认门用）。
+   * @param {{targetSeq: number, kind?: 'rewind' | 'rewind-to' | 'delete' | 'delete-turn' | 'withdraw', requireConfirm?: boolean, signal?: AbortSignal, checkpointShort?: number}} opts - 选项。
+   * @returns {Promise<{ok: true, affected: number, startSeq: number, endSeq: number, markerSeq: number, archiveId: string, warning: string, text?: string} | {ok: false, error: string}>} 结果。
+   */
+  async function performTruncation(session, agent, opts) {
+    const { targetSeq, kind = 'rewind', requireConfirm = false, signal } = opts
+    if (!Number.isInteger(targetSeq) || targetSeq < 0) {
+      return { ok: false, error: `目标 seq 必须是非负整数（收到 ${String(targetSeq)}）` }
+    }
+    const busy = busyReason(sessionEvents(session))
+    if (busy !== null) {
+      return { ok: false, error: `会话正忙（${busy}），无法执行；请等待当前生成/工具调用结束并处于空闲状态后再试` }
+    }
+    const events = sessionEvents(session)
+    const surface = surfaceNodesOf(session)
+    const targetEvent = events.find(event => event.seq === targetSeq)
+    if (kind === 'withdraw' && targetEvent?.type !== 'user/message') {
+      return { ok: false, error: `只能撤回用户消息（seq ${targetSeq} 不是 user/message）` }
+    }
+    // 只允许对真实用户消息（source.kind='user'）做回退/删除/撤回；宿主注入的上下文消息不是用户消息。
+    if (targetEvent?.type === 'user/message' && targetEvent?.data?.source?.kind !== 'user') {
+      const injectedKind = String(targetEvent?.data?.source?.kind ?? 'unknown')
+      return { ok: false, error: `只能对真实用户消息执行该操作（seq ${targetSeq} 是宿主注入的 ${injectedKind} 消息）` }
+    }
+    // 撤回并重发只针对最后一条用户轮；中间轮用「删除整轮」保留后续对话。
+    if (kind === 'withdraw' && targetEvent?.type === 'user/message'
+      && targetEvent?.data?.source?.kind === 'user'
+      && !isLastRealUserMessage(events, surface, targetSeq)) {
+      return { ok: false, error: '撤回并重发只能用于最后一条用户消息；要删掉中间某一轮并保留后面的对话，请用「删除整轮」' }
+    }
+    const plan = planForKind(kind, events, surface, targetSeq)
+    if (!plan.ok) return { ok: false, error: `${plan.error.message}（${plan.error.code}）` }
+    const withdrawText = kind === 'withdraw' ? extractUserMessageText(targetEvent?.data) : undefined
+    let checkpointShort = opts.checkpointShort
+    if (checkpointShort === undefined) {
+      try {
+        const rows = await recordsFor(session)
+        const match = rows.find(row => row.seq === targetSeq) ?? [...rows].reverse().find(row => row.seq <= targetSeq)
+        checkpointShort = match?.short
+      } catch {
+        checkpointShort = undefined
+      }
+    }
+    if (requireConfirm) {
+      const action = kind === 'delete'
+        ? '删除该消息'
+        : kind === 'delete-turn'
+          ? '删除整轮（该用户消息及本轮的助手回复/工具调用与结果，后续轮保留）'
+          : kind === 'rewind-to'
+            ? '回退到此消息（保留该消息，移除其后的对话）'
+            : kind === 'withdraw'
+              ? '撤回该消息并回填原文'
+              : `回退到检查点 #${checkpointShort ?? '?'} 之前`
+      const summary = `将${action}：遮蔽当前 surface 的 ${plan.affected} 个节点（seq ${plan.startSeq}..${plan.endSeq}）。被遮蔽内容会先归档，可用 /kt-rewind undo 撤销。`
+      const verdict = await confirmRewind({ ctx, confirmVia: getLive().confirmVia, summary }, agent, signal)
+      if (!verdict.allowed) {
+        const verb = kind === 'delete' ? '删除' : kind === 'delete-turn' ? '删除整轮' : kind === 'withdraw' ? '撤回' : '回退'
+        return { ok: false, error: `未执行${verb}（${verdict.reason ?? 'confirmation denied'}）` }
+      }
+    }
+    return schedule(async () => {
+      const busyAgain = busyReason(sessionEvents(session))
+      if (busyAgain !== null) return { ok: false, error: `会话正忙（${busyAgain}），未执行操作` }
+      const fresh = planForKind(kind, sessionEvents(session), surfaceNodesOf(session), targetSeq)
+      if (!fresh.ok) return { ok: false, error: `${fresh.error.message}（${fresh.error.code}）` }
+      const replaced = await archiveAndReplace(session, fresh, { checkpointShort })
+      if (!replaced.ok) return replaced
+      return { ...replaced, text: withdrawText }
+    })
+  }
+
+  /**
+   * 撤销本会话最近一条未撤销归档：空闲检查 → 读取归档 → 重新追加归档事件
+   * （surfaceOp append，新 seq）→ 标记归档已撤销。
+   * @param {any} session - 会话。
+   * @returns {Promise<{ok: true, affected: number, restoredSeqs: number[], entryId: string, text: string} | {ok: false, error: string}>} 结果。
+   */
+  async function performUndo(session) {
+    return schedule(async () => {
+      const busy = busyReason(sessionEvents(session))
+      if (busy !== null) {
+        return { ok: false, error: `会话正忙（${busy}），无法撤销；请等待当前生成/工具调用结束并处于空闲状态后再试` }
+      }
+      const sessionId = String(session.id)
+      const dataDir = dataDirOf()
+      let entry
+      try {
+        const entries = await archive.listSessionArchives(dataDir, sessionId)
+        entry = entries.filter(item => item.undone !== true).at(-1)
+      } catch (error) {
+        return { ok: false, error: `无法读取归档索引：${messageOf(error)}` }
+      }
+      if (entry === undefined) {
+        return { ok: false, error: '当前会话没有可撤销的回退' }
+      }
+      let blob
+      try {
+        blob = await archive.readArchiveBlob(dataDir, entry)
+      } catch (error) {
+        const code = /** @type {{code?: string}} */ (error).code
+        if (code === 'ARCHIVE_MISSING') {
+          return { ok: false, error: `最近一次回退的归档已被清理，无法撤销（归档 ${entry.id} 不存在）` }
+        }
+        return { ok: false, error: `读取归档失败，无法撤销：${messageOf(error)}` }
+      }
+      const archived = blob.events.filter(event => event !== null && typeof event === 'object' && typeof event.type === 'string')
+      if (archived.length === 0) {
+        return { ok: false, error: `归档 ${entry.id} 为空，无法撤销` }
+      }
+      // 结构化重放：把归档消息重放进一个完整的新 turn（turn/start → step → … → turn/end），
+      // 保持日志的轮次/步骤/工具生命周期不变量，持久化层重载时不会判为 corrupt。
+      const plan = planUndoReplay(sessionEvents(session), archived)
+      if (!plan.ok) return { ok: false, error: `无法规划撤销重放：${plan.error}` }
+      if (plan.restored === 0) return { ok: false, error: `归档 ${entry.id} 没有可重放的消息（跳过 ${plan.skipped} 条）` }
+      const restoredSeqs = []
+      // undo 重放期间抑制自动检查点：session/event 在 append 内同步触发，故用同步标志位。
+      undoReplay = session
+      try {
+        for (const item of plan.events) {
+          const out = session.append(item.type, item.data, item.opts)
+          restoredSeqs.push(out.seq)
+        }
+      } catch (error) {
+        return {
+          ok: false,
+          error: `恢复归档事件失败（已重放 ${restoredSeqs.length}/${plan.events.length} 条，归档保持未撤销）：${messageOf(error)}`,
+        }
+      } finally {
+        undoReplay = undefined
+      }
+      let undoWarning = ''
+      try {
+        await archive.updateArchiveEntry(dataDir, entry.id, {
+          undone: true,
+          undoneAt: Date.now(),
+          restoredSeqs,
+        })
+      } catch (error) {
+        undoWarning = `（注意：撤销状态写入失败：${messageOf(error)}）`
+        warn(`archive undo state update failed: ${messageOf(error)}`)
+      }
+      const firstSeq = restoredSeqs[0]
+      const lastSeq = restoredSeqs[restoredSeqs.length - 1]
+      return {
+        ok: true,
+        affected: plan.restored,
+        restoredSeqs,
+        entryId: entry.id,
+        text: `已撤销最近一次回退（归档 ${String(entry.id).slice(0, 8)}）：在新 turn ${plan.turn} 中重放 ${plan.restored} 条消息（新 seq ${firstSeq}..${lastSeq}），模型重新可见。${plan.degraded > 0 ? `（${plan.degraded} 条缺少工具结果的助手消息已降级为文本）` : ''}${undoWarning}`,
+      }
+    })
+  }
+
+  /** @param {any} session @param {any} agent @param {number} short @param {AbortSignal} signal */
+  async function handleRewind(session, agent, short, signal) {
+    await drain()
+    let record
+    try {
+      const rows = await recordsFor(session)
+      record = rows.find(item => item.short === short)
+    } catch (error) {
+      return { kind: 'error', text: `kt-rewind: 无法读取检查点：${messageOf(error)}` }
+    }
+    if (record === undefined) {
+      return { kind: 'error', text: `kt-rewind: 找不到检查点 #${short}（用 /kt-rewind 查看当前会话检查点）` }
+    }
+    const result = await performTruncation(session, agent, {
+      targetSeq: record.seq,
+      kind: 'rewind',
+      requireConfirm: true,
+      signal,
+      checkpointShort: record.short,
+    })
+    if (!result.ok) return { kind: 'error', text: `kt-rewind: ${result.error}` }
+    return {
+      kind: 'success',
+      text: `kt-rewind: 已回退到检查点 #${record.short} 之前：影响 ${result.affected} 条消息（区间 seq ${result.startSeq}..${result.endSeq}，marker seq ${result.markerSeq}）。被遮蔽内容已归档，可用 /kt-rewind undo 撤销。${result.warning}`,
+    }
+  }
+
+  /** @param {any} session */
+  async function handleUndo(session) {
+    const result = await performUndo(session)
+    if (!result.ok) return { kind: 'error', text: `kt-rewind: ${result.error}` }
+    return { kind: 'success', text: `kt-rewind: ${result.text}` }
+  }
+
+  /** @param {any} session @param {string[]} tokens */
+  async function handleArchive(session, tokens) {
+    const sub = tokens[1]
+    if (sub === 'clear') {
+      return schedule(async () => {
+        const dataDir = dataDirOf()
+        const all = tokens.includes('--all') || tokens.includes('all')
+        try {
+          const count = await archive.clearArchives(dataDir, all ? undefined : String(session.id))
+          return {
+            kind: 'success',
+            text: all
+              ? `kt-rewind: 已清空全部归档（${count} 条）；对应回退之后无法 undo。`
+              : `kt-rewind: 已清空本会话归档（${count} 条）；对应回退之后无法 undo。`,
+          }
+        } catch (error) {
+          return { kind: 'error', text: `kt-rewind: 清空归档失败：${messageOf(error)}` }
+        }
+      })
+    }
+    if (sub === 'list') {
+      try {
+        const entries = await archive.listSessionArchives(dataDirOf(), String(session.id))
+        if (entries.length === 0) return { kind: 'success', text: 'kt-rewind: 当前会话没有归档。' }
+        const lines = entries.map(entry => `  ${String(entry.id).slice(0, 8)}  marker seq ${entry.markerSeq}  区间 ${entry.startSeq}..${entry.endSeq}  ${entry.undone ? '[已撤销]' : '[可撤销]'}`)
+        return { kind: 'success', text: ['当前会话归档：', ...lines].join('\n') }
+      } catch (error) {
+        return { kind: 'error', text: `kt-rewind: 读取归档失败：${messageOf(error)}` }
+      }
+    }
+    return { kind: 'error', text: 'kt-rewind: 用法：/kt-rewind archive clear [--all] | archive list' }
+  }
+
+  /** @param {any} session @param {any} agent */
+  async function handleSelfcheck(session, agent) {
+    const lines = []
+    let ok = true
+    /** @param {boolean} condition @param {string} label @param {string} detail */
+    const item = (condition, label, detail) => {
+      if (!condition) ok = false
+      lines.push(`[${condition ? 'ok' : 'FAIL'}] ${label}${detail ? `: ${detail}` : ''}`)
+    }
+
+    // 1) DSH 包版本
+    const require = createRequire(import.meta.url)
+    const versions = []
+    for (const pkg of ['@deepseek-ai/dsh-session', '@deepseek-ai/dsh-session-store', '@deepseek-ai/dsh-session-projection', '@deepseek-ai/dsh-storage-domain', '@deepseek-ai/dsh-commands']) {
+      try {
+        const info = require(`${pkg}/package.json`)
+        versions.push(`${pkg.replace('@deepseek-ai/', '')}@${info.version}`)
+      } catch {
+        versions.push(`${pkg.replace('@deepseek-ai/', '')}@unknown`)
+      }
+    }
+    item(versions.every(entry => !entry.endsWith('@unknown')), 'DSH packages', versions.join(', '))
+    const hostCheck = checkHostCompatibility(readHostDshVersion())
+    item(hostCheck.ok, 'host version', hostCheck.detail)
+
+    // 2) 会话关键 API
+    const apiChecks = {
+      snapshotEvents: typeof session?.snapshotEvents === 'function',
+      deriveMessages: typeof session?.deriveMessages === 'function',
+      surface: Array.isArray(session?.surface?.nodes),
+      append: typeof session?.append === 'function',
+    }
+    const missingApi = Object.entries(apiChecks).filter(([, present]) => !present).map(([key]) => key)
+    item(missingApi.length === 0, 'session API', missingApi.length === 0 ? 'snapshotEvents/deriveMessages/surface/append' : `missing ${missingApi.join(', ')}`)
+
+    // 3) 存储领域
+    let storageOk = false
+    let storageDetail = ''
+    try {
+      if (ctx.get('storageDomain') === undefined) {
+        storageDetail = 'storageDomain service is not composed'
+      } else {
+        const table = await getTablePromise()
+        storageOk = typeof table?.get === 'function' && typeof table?.put === 'function' && typeof table?.entries === 'function'
+        storageDetail = storageOk ? "domain 'kt_rewind' (logical kt-rewind) table 'checkpoints' open" : 'table handle shape unexpected'
+      }
+    } catch (error) {
+      storageDetail = messageOf(error)
+    }
+    item(storageOk, 'storageDomain', storageDetail)
+
+    // 4) session projection 注册
+    await new Promise(resolve => setImmediate(resolve))
+    try { await projectionStatus.ready } catch {}
+    let projectionOk = false
+    let projectionDetail = ''
+    if (ctx.get('sessionProjections') === undefined) {
+      projectionDetail = 'sessionProjections service is not composed'
+    } else if (!projectionStatus.registered) {
+      projectionDetail = projectionStatus.error ? messageOf(projectionStatus.error) : 'registration pending or failed'
+    } else {
+      projectionOk = true
+      projectionDetail = "key 'kt-rewind' registered"
+      try {
+        const registry = ctx.get('sessionProjections')
+        if (typeof registry?.snapshot === 'function' && session) {
+          const snapshot = registry.snapshot(session)
+          if (snapshot?.values !== undefined && Object.hasOwn(snapshot.values, 'kt-rewind')) {
+            projectionDetail = "key 'kt-rewind' registered (snapshot served)"
+          }
+        }
+      } catch (error) {
+        projectionDetail = `registered but snapshot failed: ${messageOf(error)}`
+      }
+    }
+    item(projectionOk, 'sessionProjections', projectionDetail)
+
+    // 5) 命令注册
+    let commandOk = false
+    let commandDetail = ''
+    try {
+      const listed = typeof ctx.commands?.list === 'function' ? ctx.commands.list(agent) : []
+      commandOk = Array.isArray(listed) && listed.some(entry => entry?.name === COMMAND_NAME)
+      if (!commandOk && typeof ctx.commands?.find === 'function') {
+        commandOk = ctx.commands.find(agent, COMMAND_NAME) !== undefined
+      }
+      commandDetail = commandOk ? `/${COMMAND_NAME} registered` : `/${COMMAND_NAME} not found`
+    } catch (error) {
+      commandDetail = messageOf(error)
+    }
+    item(commandOk, 'command', commandDetail)
+
+    // 5b) Typert Remote 服务
+    const remoteOk = ctx.get('ktRewind') !== undefined
+    item(remoteOk, 'remote service', remoteOk ? 'ktRewind (10 methods: listCheckpoints/rewindTo/deleteMessage/deleteTurn/withdrawMessage/undo/handoffSession/tidyGet/tidySavePolicy/tidyCall)' : 'ktRewind service missing')
+
+    // 6) 归档目录可写
+    let archiveOk = false
+    let archiveDetail = ''
+    try {
+      const dir = archive.archiveRoot(dataDirOf())
+      await fs.mkdir(dir, { recursive: true })
+      await fs.access(dir)
+      archiveOk = true
+      archiveDetail = dir
+    } catch (error) {
+      archiveDetail = messageOf(error)
+    }
+    item(archiveOk, 'archive dir', archiveDetail)
+
+    return {
+      kind: ok ? 'success' : 'error',
+      text: [`kt-rewind selfcheck: ${ok ? 'PASS' : 'FAIL'}`, ...lines].join('\n'),
+    }
+  }
+
+  /** 把当前会话交接为新对话（`/kt-rewind handoff` 与 `/kt-handoff` 共用）。 */
+  async function handleHandoff(session, focusRaw) {
+    if (session === undefined || session === null) {
+      return { kind: 'error', text: 'kt-handoff: 当前没有活动会话' }
+    }
+    try {
+      const focus = typeof focusRaw === 'string' ? focusRaw.trim() : ''
+      const result = await handoffHost.handoffFromSource({ sessionId: String(session.id), focus, notifySource: true })
+      if (!result.ok) return { kind: 'error', text: `kt-handoff: ${result.error}` }
+      return {
+        kind: 'success',
+        text: `kt-handoff: 已创建交接对话「${result.title}」（session ${result.sessionId}），首条交接消息已发送。${result.warning ? `（${result.warning}）` : ''}`,
+      }
+    } catch (error) {
+      return { kind: 'error', text: `kt-handoff: ${messageOf(error)}` }
+    }
+  }
+
+  /**
+   * /kt-rewind 命令处理器。
+   * @param {import('@deepseek-ai/dsh-commands').CommandInvocation} invocation - 命令调用。
+   * @returns {Promise<{kind: 'success' | 'error', text: string}>} 命令结果。
+   */
+  async function handleCommand(invocation) {
+    const agent = invocation?.agent
+    const session = agent?.session
+    if (session === undefined || session === null) {
+      return { kind: 'error', text: 'kt-rewind: 当前没有活动会话' }
+    }
+    const raw = typeof invocation.rawInput === 'string' ? invocation.rawInput.trim() : ''
+    const tokens = raw === '' ? [] : raw.split(/\s+/u).filter(Boolean)
+    try {
+      if (tokens.length === 0 || tokens[0] === 'list') return await handleList(session)
+      if (tokens[0] === 'undo') return await handleUndo(session)
+      if (tokens[0] === 'selfcheck') return await handleSelfcheck(session, agent)
+      if (tokens[0] === 'archive') return await handleArchive(session, tokens)
+      if (tokens[0] === 'tidy') return await tidyHost.handleCommand(session, agent, tokens.slice(1), invocation.signal ?? new AbortController().signal)
+      if (tokens[0] === 'handoff') return await handleHandoff(session, tokens.slice(1).join(' '))
+      if (tokens.length === 1 && /^\d+$/u.test(tokens[0])) {
+        const short = Number(tokens[0])
+        if (!isShortNumber(short)) return { kind: 'error', text: 'kt-rewind: 短号必须是正整数' }
+        return await handleRewind(session, agent, short, invocation.signal ?? new AbortController().signal)
+      }
+      return { kind: 'error', text: 'kt-rewind: 用法：/kt-rewind [list | <short> | undo | archive clear [--all] | archive list | tidy … | handoff [下一段重点] | selfcheck]' }
+    } catch (error) {
+      return { kind: 'error', text: `kt-rewind: 命令失败：${messageOf(error)}` }
+    }
+  }
+
+  ctx.commands.register({
+    name: COMMAND_NAME,
+    description: '对话上下文工具：原地回退、撤销回退、归档、整理老对话、交接为新对话与兼容自检。',
+    input: { hint: '[list | <short> | undo | archive clear [--all] | archive list | tidy … | handoff [下一段重点] | selfcheck]' },
+    handler: handleCommand,
+  })
+
+  // --- /kt-handoff 命令：把当前会话交接为同 workspace 的新对话（摘要失败降级节选）。 ---
+  ctx.commands.register({
+    name: HANDOFF_COMMAND_NAME,
+    description: '把当前对话交接为一个新对话：生成交接摘要并新建会话、自动发送首条交接消息（界面自动跳转）。',
+    input: { hint: '[下一段重点]' },
+    handler: async (invocation) => handleHandoff(invocation?.agent?.session, typeof invocation.rawInput === 'string' ? invocation.rawInput : ''),
+  })
+
+  // --- kt_handoff 工具：LLM 自带交接正文直接开新对话（tools 服务可选；缺失时不注册）。 ---
+  ctx.inject(['tools'], (scope) => {
+    try {
+      scope.tools.register(defineTool({
+        name: HANDOFF_TOOL_NAME,
+        host: 'independent',
+        description: 'Create a new conversation in the same workspace and hand off work to it. Write the handoff document yourself (goal, current state, decisions, key file paths, next steps, suggested skills; redact secrets) and pass it as handoff; optionally pass task for what the new conversation should do next. The new conversation receives handoff + task as its first user message, is auto-sent, and the UI switches to it. Use when context is getting long or work should continue in a fresh conversation.',
+        parameters: {
+          handoff: { type: 'string', description: 'Handoff document body written by you (follow the /handoff format). May be omitted when task is provided.' },
+          task: { type: 'string', description: 'Optional next-step task or focus for the new conversation.' },
+          title: { type: 'string', description: 'Optional title for the new conversation (default: 交接 · <current title>).' },
+        },
+        output: {
+          schema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              session_id: { type: 'string', required: true },
+              title: { type: 'string' },
+              started: { type: 'boolean' },
+              warning: { type: 'string' },
+            },
+          },
+          render: (_args, value) => [{
+            type: 'text',
+            text: `已创建交接对话：「${value.title || '(未命名)'}」 session_id=${value.session_id}；首条交接消息已发送${value.warning ? `；注意：${value.warning}` : ''}`,
+          }],
+        },
+        presentCall: (args) => ({
+          card: 'generic',
+          kind: 'other',
+          title: '交接为新对话',
+          rawInput: typeof args?.title === 'string' && args.title !== '' ? args.title : 'kt_handoff',
+          content: [{
+            type: 'text',
+            text: truncateChars(String(args?.task ?? args?.handoff ?? ''), 400),
+          }],
+        }),
+        async execute(args, exec) {
+          const result = await handoffHost.toolHandoff(args, exec)
+          if (!result.ok) throw new Error(result.error ?? 'kt_handoff failed')
+          return {
+            session_id: result.session_id,
+            title: result.title ?? '',
+            started: result.started === true,
+            ...(typeof result.warning === 'string' && result.warning !== '' ? { warning: result.warning } : {}),
+          }
+        },
+      }))
+    } catch (error) {
+      warn(`kt_handoff tool registration failed: ${messageOf(error)}`)
+    }
+  })
+
+  // --- ktRewind Typert Remote 服务（client 消息级动作调用；内层返回 {ok, affected?, text?} | {ok:false, error}）。
+  const resolveSession = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+    try {
+      return ctx.sessions.get(SessionId(sessionId))
+    } catch {
+      return undefined
+    }
+  }
+  const withRemoteSession = async (sessionId, fn) => {
+    const session = resolveSession(sessionId)
+    if (session === undefined) return { ok: false, error: `找不到会话 ${String(sessionId)}` }
+    try {
+      return await fn(session)
+    } catch (error) {
+      return { ok: false, error: messageOf(error) }
+    }
+  }
+  const remoteDeps = {
+    async listCheckpoints(sessionId) {
+      const session = resolveSession(sessionId)
+      if (session === undefined) return { ok: false, error: `找不到会话 ${String(sessionId)}`, rows: [] }
+      try {
+        await drain()
+        const rows = await recordsFor(session)
+        return {
+          ok: true,
+          rows: rows.map(row => ({ short: row.short, seq: row.seq, time: row.time, preview: row.preview })),
+        }
+      } catch (error) {
+        return { ok: false, error: messageOf(error), rows: [] }
+      }
+    },
+    async rewindTo(sessionId, seq) {
+      return withRemoteSession(sessionId, async (session) => {
+        const result = await performTruncation(session, undefined, { targetSeq: seq, kind: 'rewind-to', requireConfirm: false })
+        if (!result.ok) return { ok: false, error: result.error }
+        return { ok: true, affected: result.affected, text: `已回退到此消息（保留该消息，移除其后 ${result.affected} 条）` }
+      })
+    },
+    async deleteMessage(sessionId, seq) {
+      return withRemoteSession(sessionId, async (session) => {
+        const result = await performTruncation(session, undefined, { targetSeq: seq, kind: 'delete', requireConfirm: false })
+        if (!result.ok) return { ok: false, error: result.error }
+        return { ok: true, affected: result.affected, text: `已删除该消息（影响 ${result.affected} 条）` }
+      })
+    },
+    async withdrawMessage(sessionId, seq) {
+      return withRemoteSession(sessionId, async (session) => {
+        const result = await performTruncation(session, undefined, { targetSeq: seq, kind: 'withdraw', requireConfirm: false })
+        if (!result.ok) return { ok: false, error: result.error }
+        return { ok: true, affected: result.affected, text: typeof result.text === 'string' ? result.text : '' }
+      })
+    },
+    async deleteTurn(sessionId, seq) {
+      return withRemoteSession(sessionId, async (session) => {
+        const result = await performTruncation(session, undefined, { targetSeq: seq, kind: 'delete-turn', requireConfirm: false })
+        if (!result.ok) return { ok: false, error: result.error }
+        return { ok: true, affected: result.affected }
+      })
+    },
+    async undo(sessionId) {
+      return withRemoteSession(sessionId, async (session) => {
+        const result = await performUndo(session)
+        if (!result.ok) return { ok: false, error: result.error }
+        return { ok: true, affected: result.affected, text: result.text }
+      })
+    },
+    async handoffSession(sessionId, focus) {
+      return handoffHost.handoffFromSource({ sessionId, focus, notifySource: false })
+    },
+    async tidyGet() {
+      return tidyHost.snapshot()
+    },
+    async tidySavePolicy(policyJson) {
+      return tidyHost.savePolicy(policyJson)
+    },
+    async tidyCall(opJson) {
+      return tidyHost.callOp(opJson, 'ui')
+    },
+  }
+  await ctx.plugin(KtRewindRemoteService, remoteDeps)
+
+  // 可选自动整理：启动 5 秒后一次 + 按 checkIntervalMinutes 定时（timer unref，不阻塞退出）。
+  try {
+    tidyHost.startAutoCheck()
+  } catch (error) {
+    warn(`auto tidy scheduler failed: ${messageOf(error)}`)
+  }
+
+  // 导出内部辅助给同包测试/兼容（不改变公开契约）。
+  return undefined
+}
+
+export { ktRewindLegacySettingsSchema, ktRewindSettingsNamespace }

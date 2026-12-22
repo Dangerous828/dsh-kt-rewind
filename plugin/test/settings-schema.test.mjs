@@ -1,0 +1,93 @@
+// test/settings-schema.test.mjs — 'kt-rewind' 最小配置 schema 与 resolveConfig。
+
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { Config, resolveConfig } from '../index.mjs'
+import {
+  ktRewindLegacySettingsSchema,
+  ktRewindSettingsNamespace,
+  ktRewindSettingsSchema,
+  validateKtRewindSettings,
+} from '../lib/settings-schema.mjs'
+
+function plain(value) {
+  if (Array.isArray(value)) return value.map(plain)
+  if (value !== null && typeof value === 'object') {
+    if (typeof value.get === 'function') return plain(value.get())
+    return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, plain(child)]))
+  }
+  return value
+}
+
+describe('ktRewindSettingsNamespace', () => {
+  it('命名空间为 kt-rewind', () => {
+    assert.equal(ktRewindSettingsNamespace(), 'kt-rewind')
+    assert.match(ktRewindSettingsNamespace(), /^[a-z][a-z0-9-]*$/u)
+  })
+})
+
+describe('Config schema（最小 settings）', () => {
+  it('导出的 Config 就是 schema；可调用且 volatile 字段可解包', () => {
+    assert.equal(Config, ktRewindSettingsSchema)
+    assert.equal(typeof ktRewindSettingsSchema, 'function')
+    const value = ktRewindSettingsSchema({})
+    assert.equal(typeof value.enabled.get, 'function')
+    assert.equal(value.enabled.get(), true)
+    assert.equal(value.confirmVia.get(), 'auto')
+    assert.equal(value.maxArchives.get(), 20)
+    assert.equal(value.maxArchiveBytes.get(), 200 * 1024 * 1024)
+    assert.equal(value.dataDir.get(), '')
+    assert.equal(value.handoffEnabled.get(), true)
+    assert.equal(value.handoffMaxBytes.get(), 16384)
+    assert.equal(value.handoffAutoOpen.get(), true)
+    assert.equal(value.tidyArchiveAfterDays.get(), 30)
+    assert.equal(value.tidyDeleteAfterDays.get(), 30)
+    assert.equal(value.tidyTrashRetentionDays.get(), 7)
+    assert.equal(value.tidyAutoArchive.get(), true)
+    assert.equal(value.tidyAutoDelete.get(), false)
+    assert.equal(value.tidyCheckIntervalMinutes.get(), 60)
+    assert.equal(value.goCliPath.get(), '')
+  })
+
+  it('schema 默认值与 resolveConfig 默认值一致', () => {
+    const schemaValue = plain(ktRewindSettingsSchema({}))
+    const entryValue = resolveConfig({})
+    assert.deepEqual(Object.keys(schemaValue).sort(), Object.keys(entryValue).sort())
+    for (const key of Object.keys(entryValue)) assert.deepEqual(schemaValue[key], entryValue[key], key)
+  })
+
+  it('resolveConfig 接受 volatile 形态配置并补齐默认', () => {
+    const resolved = resolveConfig(ktRewindSettingsSchema({ confirmVia: 'userQuestions', maxArchives: 3, dataDir: '/tmp/x' }))
+    assert.equal(resolved.confirmVia, 'userQuestions')
+    assert.equal(resolved.maxArchives, 3)
+    assert.equal(resolved.dataDir, '/tmp/x')
+    assert.equal(resolved.maxArchiveBytes, 200 * 1024 * 1024)
+  })
+
+  it('非法配置响亮失败；enabled:false 直接返回', () => {
+    assert.throws(() => resolveConfig({ confirmVia: 'nope' }), /confirmVia/u)
+    assert.throws(() => resolveConfig({ maxArchives: 0 }), /maxArchives/u)
+    assert.throws(() => resolveConfig({ maxArchives: 1.5 }), /maxArchives/u)
+    assert.throws(() => resolveConfig({ maxArchiveBytes: 10 }), /maxArchiveBytes/u)
+    assert.throws(() => resolveConfig({ dataDir: 42 }), /dataDir/u)
+    assert.throws(() => resolveConfig({ handoffEnabled: 'yes' }), /handoffEnabled/u)
+    assert.throws(() => resolveConfig({ handoffMaxBytes: 10 }), /handoffMaxBytes/u)
+    assert.throws(() => resolveConfig({ handoffAutoOpen: 1 }), /handoffAutoOpen/u)
+    assert.throws(() => resolveConfig({ tidyArchiveAfterDays: 0 }), /tidyArchiveAfterDays/u)
+    assert.throws(() => resolveConfig({ tidyDeleteAfterDays: 2.5 }), /tidyDeleteAfterDays/u)
+    assert.throws(() => resolveConfig({ tidyTrashRetentionDays: 99999 }), /tidyTrashRetentionDays/u)
+    assert.throws(() => resolveConfig({ tidyAutoArchive: 'yes' }), /tidyAutoArchive/u)
+    assert.throws(() => resolveConfig({ tidyAutoDelete: 'no' }), /tidyAutoDelete/u)
+    assert.throws(() => resolveConfig({ tidyCheckIntervalMinutes: 0 }), /tidyCheckIntervalMinutes/u)
+    assert.throws(() => resolveConfig({ goCliPath: 42 }), /goCliPath/u)
+    assert.equal(resolveConfig({ enabled: false }).enabled, false)
+    assert.equal(resolveConfig({ handoffEnabled: false, tidyAutoDelete: true }).handoffEnabled, false)
+  })
+
+  it('validateKtRewindSettings 与 legacy 副本形状一致', () => {
+    assert.doesNotThrow(() => validateKtRewindSettings(plain(ktRewindSettingsSchema({}))))
+    assert.throws(() => validateKtRewindSettings({ enabled: true, confirmVia: 'x', maxArchives: 1, maxArchiveBytes: 1024, dataDir: '' }), /confirmVia/u)
+    assert.equal(typeof ktRewindLegacySettingsSchema, 'function')
+    assert.deepEqual(plain(ktRewindLegacySettingsSchema({})), plain(ktRewindSettingsSchema({})))
+  })
+})

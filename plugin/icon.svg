@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="KT Rewind">
+  <rect width="128" height="128" rx="26" fill="#0f172a"/>
+  <path d="M98 64a34 34 0 1 1-12-26" fill="none" stroke="#a78bfa" stroke-width="7" stroke-linecap="round"/>
+  <path d="M84 24l16 14-20 8z" fill="#a78bfa"/>
+  <text x="64" y="76" fill="#f8fafc" text-anchor="middle" font-family="Helvetica, Arial, sans-serif" font-size="34" font-weight="700" letter-spacing="-1">KT</text>
+</svg>

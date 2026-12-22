@@ -1,0 +1,7 @@
+# dsh-kt-rewind bundle patch: mount the KT Rewind conversation-rewind plugin.
+- insert:
+    - id: kt-rewind
+      name: dsh-kt-rewind
+      config:
+        enabled: true
+        confirmVia: auto
