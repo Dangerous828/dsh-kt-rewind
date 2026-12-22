@@ -14,6 +14,8 @@
 - `lib/compaction.mjs`：压缩交接纯函数（指南/证据提取、压缩规划 `planCompact`、带 seq 记录、证据检索 `searchEvidence`）。
 - `lib/compaction-host.mjs`：读取包内压缩指南 + 追加 `<dataDir>/compaction-preserve.md`；默认模型生成手动交接文档；原生压缩器 `summarize()` 钩子用的指令/路由/SummaryResult 组装。
 - `lib/compaction-engine.mjs`：通过 Cordis registry 枚举各作用域的原生 `BasicCompactionEngine`，包装 `summarize()`（开关 `compactReplaceNative` 控制；关闭/卸载还原）与 `config` 动态 getter（`compactThresholdPercent` 1–99 时调整 `thresholdRatio/headroomTokens/retainRatio/modelPolicies`；0/卸载恢复原描述符）。
+- `lib/preservation.mjs`：引擎级确定性保留（用户点名必须保留消息→附录、旧交接两节原样搬运、工具结果送入压缩模型前裁成 1200+400 字符；不改会话与日志）。
+- `lib/tool-prune.mjs`：引擎级旧工具输出老化（压缩后/pre-step 总量 >300000 时保留最新 20 条，旧且 ≥600 字符的 tool/result 通过 compaction/prune + tool/result replace 写成占位符；原日志不改，kt_recall 可查）。
 - `lib/handoff.mjs`：交接纯函数（对话记录提取、脱敏、`/handoff` 规范摘要提示词、降级节选、首条消息拼装与字节上限、标题）。
 - `lib/handoff-host.mjs`：默认模型摘要（失败降级）、新建同 workspace 会话（create/rename/prompt）、`kt_handoff` 工具执行体、向来源会话追加仅日志插件记录 `plugin:kt-rewind/handoff`。
 - `lib/tidy.mjs` / `lib/tidy-store.mjs` / `lib/go-cli.mjs` / `lib/tidy-host.mjs`：整理策略与计划、状态/审计/回收站落盘、Go CLI 调用与 JS 兜底、官方归档/软删护栏/自动检查。

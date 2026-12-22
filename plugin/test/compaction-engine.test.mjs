@@ -91,12 +91,17 @@ describe('installCompactionOverride（替代原生压缩的摘要提示词）', 
     assert.equal(options.messages.length, 2)
     assert.equal(options.messages[0].content[0].text, '之前的对话')
     const instruction = options.messages[1].content[0].text
-    assert.match(instruction, /^# 上下文压缩交接文档指南/u)
-    assert.match(instruction, /用户自定义保留要求（必须逐条遵守/u)
+    assert.match(instruction, /^# Context Compaction Handoff Guide/u)
+    assert.match(instruction, /User-Defined Preservation Requirements \(follow every item; overrides conflicting guidance above\)/u)
     assert.match(instruction, /MAGIC-777/u)
     assert.match(instruction, /src\/core\.ts/u)
-    assert.match(instruction, /只输出一份中文 Markdown 交接文档/u)
-    assert.match(instruction, /kt_recall 关键词检索/u)
+    assert.match(instruction, /OUTPUT REQUIREMENTS: Output ONLY the Markdown handoff document/u)
+    assert.match(instruction, /kt_recall/u)
+    assert.match(instruction, /Agent Preset & Working Rules \(verbatim\)/u)
+    assert.match(instruction, /User-Pinned Must-Keep Items \(verbatim\)/u)
+    assert.match(instruction, /MUST KEEP — user-stated/u)
+    assert.match(instruction, /non-engineering persona material/u)
+    assert.match(instruction, /Tool calls: compress the process aggressively/u)
     assert.equal(result.llmStreamCall, true)
     assert.equal(result.provider, 'route-p')
     assert.equal(result.model, 'route-m')
@@ -280,6 +285,51 @@ describe('buildThresholdAdjustedConfig / 触发百分比（compactThresholdPerce
     assert.equal(effectiveThresholdPercent('50'), 50)
     assert.equal(effectiveThresholdPercent('abc'), 0)
     assert.equal(effectiveThresholdPercent(undefined), 0)
+  })
+
+  it('原生接管确定性保留：宿主 system 头不复制，前次规则/用户点名项机械追加，长工具结果裁剪后再送压缩模型', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-compact-preserve-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const env = makeEnv()
+    const pinnedText = 'Please remember this: order API path /api/v2/orders must keep'
+    const oldSummary = '<compacted-summary>\n## Agent Preset & Working Rules (verbatim)\n- rule from previous summary\n## User-Pinned Must-Keep Items (verbatim)\n- MUST KEEP — user-stated: PREV-99\n</compacted-summary>'
+    env.input.messages = [
+      { role: 'system', content: [{ type: 'text', text: 'HUGE HOST SYSTEM PROMPT SHOULD NOT BE COPIED' }] },
+      { role: 'developer', content: [{ type: 'text', text: 'Project rule: run tests before push.' }] },
+      { role: 'user', content: [{ type: 'text', text: pinnedText }] },
+      { role: 'user', content: [{ type: 'text', text: oldSummary }] },
+      { role: 'tool', content: [{ type: 'text', text: 'H'.repeat(2000) + 'MIDDLE'.repeat(300) + 'T'.repeat(400) }] },
+    ]
+    const live = { compactReplaceNative: true, compactThresholdPercent: 0 }
+    const handle = installCompactionOverride({ ctx: env.ctx, getLive: () => live, dataDirOf: () => dataDir, warn: () => {} })
+    const result = await env.engine.summarize(env.input, env.agent)
+    const options = env.llm.calls[0]
+    assert.equal(options.messages[0].content[0].text, 'HUGE HOST SYSTEM PROMPT SHOULD NOT BE COPIED')
+    assert.equal(options.messages[1].content[0].text, 'Project rule: run tests before push.')
+    const toolMessage = options.messages[4]
+    assert.match(toolMessage.content[0].text, /tool output trimmed for compaction input: omitted/u)
+    assert.equal(toolMessage.content[0].text.startsWith('H'.repeat(1200)), true)
+    assert.equal(toolMessage.content[0].text.endsWith('T'.repeat(400)), true)
+    assert.equal(toolMessage.content[0].text.includes('MIDDLEMIDDLE'), false)
+    const instruction = options.messages.at(-1).content[0].text
+    assert.match(instruction, /## Deterministically preserved items \(already extracted by the engine; include them verbatim in your handoff\)/u)
+    assert.equal(instruction.includes('Project rule: run tests before push.'), false, 'system/developer 不机械搬运')
+    assert.match(instruction, /rule from previous summary/u)
+    assert.match(instruction, /PREV-99/u)
+    assert.match(instruction, /MUST KEEP — user-stated — message #3/u)
+    assert.equal(instruction.includes(pinnedText), true)
+    assert.equal(instruction.includes('HUGE HOST SYSTEM PROMPT'), false, '宿主 system head 不被复制到附录')
+    const summaryText = result.summary.map(block => block.text).join('\n')
+    assert.match(summaryText, /## Agent Preset & Working Rules \(verbatim\)/u)
+    assert.equal(summaryText.includes('Project rule: run tests before push.'), false)
+    assert.match(summaryText, /rule from previous summary/u)
+    assert.match(summaryText, /## User-Pinned Must-Keep Items \(verbatim\)/u)
+    assert.match(summaryText, /PREV-99/u)
+    assert.match(summaryText, /MUST KEEP — user-stated — message #3/u)
+    assert.equal(summaryText.includes(pinnedText), true, '即使模型没写也由引擎追加')
+    // 原输入未被修改
+    assert.equal(env.input.messages[4].content[0].text, 'H'.repeat(2000) + 'MIDDLE'.repeat(300) + 'T'.repeat(400))
+    handle.dispose()
   })
 
   it('原生接管遵循 modelPolicies 的摘要模型/maxTokens 覆盖，并优先最近助手消息的回答路由', async (t) => {

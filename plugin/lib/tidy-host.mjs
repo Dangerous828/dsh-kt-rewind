@@ -753,8 +753,13 @@ export function createTidyHost(deps) {
       const result = await runSerial(() => batchTrash(deleteIds, inventory, state, 'auto'))
       summary.trashed = result.count
     }
-    const purged = await runSerial(() => purgeExpiredEntries('auto'))
-    summary.purged = purged.ok ? purged.purged.length : 0
+    // 自动删除默认关：没有任一生效策略开启 autoDelete 时，不自动物理清理回收站（手动清理/恢复仍可用）。
+    const anyAutoDelete = state.global?.autoDelete === true
+      || Object.values(state.workspaces ?? {}).some(policy => policy?.autoDelete === true)
+    if (anyAutoDelete) {
+      const purged = await runSerial(() => purgeExpiredEntries('auto'))
+      summary.purged = purged.ok ? purged.purged.length : 0
+    }
     return summary
   }
 

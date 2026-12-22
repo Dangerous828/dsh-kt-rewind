@@ -1,6 +1,6 @@
 // test/compaction.test.mjs — 压缩交接文档（指南/规划/记录/证据检索/投影折叠）纯函数测试。
 
-import { describe, it } from 'node:test'
+import { describe, it, test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   COMPACT_KEEP_TURNS,
@@ -131,8 +131,8 @@ describe('transcriptForCompaction / prompt / replacement', () => {
     assert.match(full, /第二轮：补充约束/u)
     const { system, user } = buildCompactionPrompt({ guide: '# 指南\n必须保留约束', transcript: '〔seq:2〕 用户 你好', focus: '保留所有约束' })
     assert.match(system, /^# 指南/u)
-    assert.match(system, /只输出一份中文 Markdown 交接文档/u)
-    assert.match(user, /## 本次压缩重点\n保留所有约束/u)
+    assert.match(system, /OUTPUT REQUIREMENTS: Output ONLY the Markdown handoff document/u)
+    assert.match(user, /## Focus for this compaction\n保留所有约束/u)
     assert.match(user, /〔seq:2〕 用户 你好/u)
     const replacement = composeCompactReplacement('## 任务与当前目标\n做 X')
     assert.equal(replacement.startsWith(COMPACT_PREAMBLE), true)
@@ -210,4 +210,17 @@ describe('投影折叠：压缩替换事件与回退标记都产生 hidden 区�
       { startSeq: 8, endSeq: 9, markerSeq: 20 },
     ])
   })
+})
+
+test('searchEvidence 按 seq 支持 offset/maxChars 分页取回被清理的长工具输出', () => {
+  const text = Array.from({ length: 3000 }, (_, i) => String.fromCharCode(0x4e00 + (i % 200))).join('')
+  const events = [{ seq: 8, type: 'tool/result', data: { message: { role: 'tool', content: [{ type: 'text', text }] } } }]
+  const page1 = searchEvidence(events, { seq: 8, maxChars: 1000 })
+  const page2 = searchEvidence(events, { seq: 8, offset: 1000, maxChars: 1000 })
+  const page3 = searchEvidence(events, { seq: 8, offset: 2000, maxChars: 1000 })
+  assert.equal(page1.ok, true)
+  assert.equal(page1.hits[0].text.length, 1001, '前 1000 字 + 截断省略号')
+  assert.equal(page2.hits[0].text.startsWith('…'), true)
+  assert.equal(page3.hits[0].text.endsWith('…'), false, '最后一页末尾无省略号')
+  assert.equal(page1.hits[0].text.slice(0, -1) + page2.hits[0].text.slice(1, -1) + page3.hits[0].text.slice(1), text)
 })

@@ -62,7 +62,9 @@
 
 ### Remote 方法
 
-- `handoffSession(sessionId, focus)` → `{ ok: true, sessionId: newSessionId, title, warning? } | { ok: false, error }`
+- `handoffSession(sessionId, focus)` → `{ ok: true, sessionId: newSessionId, title, warning? } | { ok: false, error }`（默认沿用来源会话当前预设/模型/effort/团队状态）
+- `handoffOptions(sessionId)` → `{ ok: true, json }`，json: `{ presets, models:{groups,default}, current:{agentPreset,provider,model,reasoningEffort,teamEnabled}, teamAvailable }`
+- `handoffSessionWithOptions(sessionId, focus, optionsJson)` → 同 handoffResult；optionsJson: `{ agentPreset?, provider?, model?, reasoningEffort?, teamEnabled? }`，显式预设/模型不可用时报错不静默降级；创建后先 `selectModel`、按选择 `agentTeams.setEnabled`（true/false）、rename、再 prompt。
   - 右击路径：读来源会话（冷/热均可）→ 脱敏、截断（`handoffMaxBytes`）→ 默认模型摘要（失败降级对话节选 + warning）→ 同 workspace 新建普通会话 → 自动发送首条消息 → 返回新 id/标题。客户端拿到结果后自行 `uiWorkspace.openSession(newId)`。
   - 首条消息格式：`## 交接\n\n来源会话 ID：<sourceSessionId>\n\n<交接正文>\n\n## 下一步任务\n\n<task>`（无 task 则省略最后一节；仅 task 时仍带 `## 交接` + 来源会话 ID 一节）。来源会话 ID 来自工具/命令/右击的来源会话，始终写在最前，字节截断只裁尾部。
 
@@ -119,4 +121,4 @@
 - 用户保留要求文档：`<dataDir>/compaction-preserve.md`，每轮压缩读取追加在 `docs/compaction-guide.md` 之后。
 - 原生压缩接管：包装各 `BasicCompactionEngine.summarize(input, agent, signal)`；开关打开时走指南摘要（prefix 保持 `input.messages` + `tools` + `toolHistory`，末尾追加指南 user 消息），失败/不可用回退原生 `summarize`；关闭或卸载时还原。
 
-- 触发阈值：配置字段 `compactThresholdPercent`（0–99 整数，0=原生；1–99 时引擎 `config` getter 返回 `thresholdRatio=p/100, headroomTokens=0, retainRatio=min(orig,p/200)`、去 `retainTokens`，`modelPolicies` 同步）。同一 `tidyCall` op `compactSettingsSet` 可带 `thresholdPercent`（也可与 `replaceNative` 同次）；`compactSettingsGet` 返回 `thresholdPercent`。
+- 触发阈值：配置字段 `compactThresholdPercent`（0–99 整数，0=原生；1–99 时引擎 `config` getter 返回 `thresholdRatio=p/100, headroomTokens=12288, maxTokens=min(orig,8192), retainRatio=min(orig,p/200)`、去 `retainTokens`，`modelPolicies` 同步）。同一 `tidyCall` op `compactSettingsSet` 可带 `thresholdPercent`（也可与 `replaceNative` 同次）；`compactSettingsGet` 返回 `thresholdPercent`。

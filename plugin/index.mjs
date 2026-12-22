@@ -62,6 +62,7 @@ import { createHandoffHost } from './lib/handoff-host.mjs'
 import { COMPACT_KEEP_TURNS, COMPACT_MAX_INPUT_CHARS, composeCompactReplacement, planCompact, searchEvidence, transcriptForCompaction } from './lib/compaction.mjs'
 import { COMPACTION_PRESERVE_FILENAME, summarizeForCompaction } from './lib/compaction-host.mjs'
 import { installCompactionOverride } from './lib/compaction-engine.mjs'
+import { collectPreservationFromEvents } from './lib/preservation.mjs'
 import { truncateChars } from './lib/handoff.mjs'
 import { createTidyHost } from './lib/tidy-host.mjs'
 import { checkHostCompatibility, readHostDshVersion } from './lib/compat.mjs'
@@ -968,7 +969,8 @@ export async function apply(ctx, config = {}) {
         text: `kt-rewind compact: 可压缩的历史记录约 ${transcriptChars} 字符，超过手动压缩上限 ${COMPACT_MAX_INPUT_CHARS} 字符；为避免摘要丢失中间内容，未修改会话。可用宿主 /compact，或打开设置「用本插件替代原生压缩」由宿主按上下文窗口自动分批压缩。`,
       }
     }
-    const summary = await summarizeForCompaction({ ctx, dataDir: dataDirOf(), transcript, focus, warn })
+    const preservation = collectPreservationFromEvents(events, plan.shadowedSeqs)
+    const summary = await summarizeForCompaction({ ctx, dataDir: dataDirOf(), transcript, focus, preservation, warn })
     if (!summary.ok) return { kind: 'error', text: `kt-rewind compact: ${summary.error}（未修改会话）` }
     const replacementText = composeCompactReplacement(summary.doc)
     return schedule(async () => {
@@ -1110,6 +1112,8 @@ export async function apply(ctx, config = {}) {
           seq: { type: 'integer', description: 'Exact original event seq, e.g. the N from 〔seq:N〕 in a compaction handoff document.' },
           query: { type: 'string', description: 'Keyword text to search; whitespace-separated terms must all match (case-insensitive).' },
           limit: { type: 'integer', description: 'Max hits for query (1-8, default 3).' },
+          offset: { type: 'integer', description: 'Character offset for paging through one seq hit (>=0, default 0).' },
+          maxChars: { type: 'integer', description: 'Max characters to return per hit (100-8000, default 1400).' },
         },
         output: {
           schema: {
@@ -1136,6 +1140,8 @@ export async function apply(ctx, config = {}) {
           if (Number.isInteger(args?.seq)) query.seq = args.seq
           if (typeof args?.query === 'string' && args.query.trim() !== '') query.query = args.query
           if (Number.isInteger(args?.limit)) query.limit = args.limit
+          if (Number.isInteger(args?.offset) && args.offset >= 0) query.offset = args.offset
+          if (Number.isInteger(args?.maxChars)) query.maxChars = Math.min(8000, Math.max(100, args.maxChars))
           const result = searchEvidence(sessionEvents(session), query)
           if (!result.ok) throw new Error(result.error)
           return { total: result.total, text: renderRecallHits(result) }
@@ -1216,6 +1222,20 @@ export async function apply(ctx, config = {}) {
     },
     async handoffSession(sessionId, focus) {
       return handoffHost.handoffFromSource({ sessionId, focus, notifySource: false })
+    },
+    async handoffOptions(sessionId) {
+      return handoffHost.handoffOptions(sessionId)
+    },
+    async handoffSessionWithOptions(sessionId, focus, optionsJson) {
+      let options
+      try {
+        const parsed = JSON.parse(String(optionsJson ?? ''))
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false, error: '交接选项必须是 JSON 对象' }
+        options = parsed
+      } catch {
+        return { ok: false, error: '交接选项格式错误（需要 JSON 对象）' }
+      }
+      return handoffHost.handoffFromSource({ sessionId, focus, options, notifySource: false })
     },
     async tidyGet() {
       return tidyHost.snapshot()

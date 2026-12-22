@@ -4,7 +4,7 @@ import { TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import { REWIND_SERVICE } from './wire.mjs'
 
 /**
- * ktRewind Remote 服务：listCheckpoints/rewindTo/deleteMessage/deleteTurn/withdrawMessage/undo/handoffSession/tidyGet/tidySavePolicy/tidyCall。
+ * ktRewind Remote 服务：listCheckpoints/rewindTo/deleteMessage/deleteTurn/withdrawMessage/undo/handoffSession/handoffOptions/handoffSessionWithOptions/tidyGet/tidySavePolicy/tidyCall。
  * 依赖放普通数据属性（不放 #private）：Remote 调用经 cordis traceable proxy 时
  * this 是 Proxy，私有品牌检查会抛错。
  */
@@ -51,6 +51,16 @@ export class KtRewindRemoteService extends TypertRemoteService {
   /** @param {string} sessionId @param {string} focus @returns {Promise<any>} */
   async handoffSession(sessionId, focus) {
     return this._deps.handoffSession(sessionId, focus)
+  }
+
+  /** @param {string} sessionId @returns {Promise<any>} */
+  async handoffOptions(sessionId) {
+    return this._deps.handoffOptions(sessionId)
+  }
+
+  /** @param {string} sessionId @param {string} focus @param {string} optionsJson @returns {Promise<any>} */
+  async handoffSessionWithOptions(sessionId, focus, optionsJson) {
+    return this._deps.handoffSessionWithOptions(sessionId, focus, optionsJson)
   }
 
   /** @returns {Promise<any>} */

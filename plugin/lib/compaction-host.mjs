@@ -6,6 +6,11 @@ import { fileURLToPath } from 'node:url'
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { buildCompactionPrompt } from './compaction.mjs'
 import { messageOf } from './errors.mjs'
+import {
+  buildPreservationAppendix,
+  collectPreservationFromMessages,
+  trimToolMessagesForSummarization,
+} from './preservation.mjs'
 
 const SUMMARY_TIMEOUT_MS = 60_000
 const PACKAGED_GUIDE = fileURLToPath(new URL('../docs/compaction-guide.md', import.meta.url))
@@ -34,7 +39,7 @@ export async function readCompactionGuide({ dataDir, warn }) {
     if (/** @type {{code?: string}} */ (error).code !== 'ENOENT') warn?.(`读取自定义保留要求失败，已忽略：${messageOf(error)}`)
   }
   if (notes.trim() === '') return { ok: true, guide: base, source: PACKAGED_GUIDE, preservePath, preserveUsed: false }
-  const extra = `\n\n---\n\n## 用户自定义保留要求（必须逐条遵守；与上文规则冲突时以本节为准）\n\n${notes.trim()}\n`
+  const extra = `\n\n---\n\n## User-Defined Preservation Requirements (follow every item; overrides conflicting guidance above)\n\n${notes.trim()}\n`
   return { ok: true, guide: `${base}${extra}`, source: `${PACKAGED_GUIDE} + ${preservePath}`, preservePath, preserveUsed: true }
 }
 
@@ -43,15 +48,20 @@ export async function readCompactionGuide({ dataDir, warn }) {
  * @param {string} guide - 指南文档（含用户自定义保留要求）。
  * @returns {string} 指令文本。
  */
-export function buildEngineCompactionInstruction(guide) {
-  return [
+export function buildEngineCompactionInstruction(guide, options = {}) {
+  const preserved = typeof options?.preservationAppendix === 'string' ? options.preservationAppendix.trim() : ''
+  const lines = [
     String(guide ?? '').trim(),
     '',
     '---',
     '',
-    '输出要求：只输出一份中文 Markdown 交接文档（严格按指南模板的章节），不要用代码围栏包整篇文档，不要输出任何前言、后语或工具调用。',
-    '如果记录里没有〔seq:N〕编号，请给出可用于 kt_recall 关键词检索的原文短语/标识符（路径、命令、错误码、文件名、数字、用户原话），代替证据编号。',
-  ].join('\n')
+    'OUTPUT REQUIREMENTS: Output ONLY the Markdown handoff document using the exact section headings and order from the guide. Write it in the primary language of the conversation; keep verbatim quotes, working rules, user-pinned items, and identifiers in their original language. Do not wrap the entire document in code fences. Do not call any tool or add commentary.',
+    'If the conversation has no 〔seq:N〕 markers, record searchable verbatim keywords/phrases for kt_recall (file paths, commands, error codes, identifiers, exact numbers, user quotes) in the Evidence Index instead.',
+  ]
+  if (preserved !== '') {
+    lines.push('', '---', '', '## Deterministically preserved items (already extracted by the engine; include them verbatim in your handoff)', '', preserved)
+  }
+  return lines.join('\n')
 }
 
 /**
@@ -166,12 +176,18 @@ export async function summarizeEngineWithGuide({ ctx, engine, input, agent, sign
   const policy = resolveEnginePolicy(ctx, engine, agent)
   if (policy === undefined) return { ok: false, error: '无法确定压缩使用的 provider/model' }
   const route = { provider: policy.provider, model: policy.model }
-  const maxTokens = policy.maxTokens
-  const llm = engine?.ctx?.llm ?? ctx.get('llm')
+  let llm
+  try { llm = engine?.ctx?.get?.('llm') ?? ctx.get('llm') } catch { llm = ctx.get('llm') }
   if (llm === undefined || typeof llm.stream !== 'function') return { ok: false, error: 'LLM stream 不可用' }
+  const rawMessages = Array.isArray(input?.messages) ? input.messages : []
+  const preservation = collectPreservationFromMessages(rawMessages)
+  const promptAppendix = buildPreservationAppendix(preservation)
+  // 给模型输出留出空间：确定性附录会作为摘要内容的一部分保留，模型输出上限相应扣减（最低 1024）。
+  const appendixChars = Array.from(promptAppendix).length
+  const maxTokens = appendixChars === 0 ? policy.maxTokens : Math.max(1024, policy.maxTokens - Math.min(4096, appendixChars))
   const messages = [
-    ...(Array.isArray(input?.messages) ? input.messages : []),
-    { role: 'user', content: [{ type: 'text', text: buildEngineCompactionInstruction(guideResult.guide) }] },
+    ...trimToolMessagesForSummarization(rawMessages),
+    { role: 'user', content: [{ type: 'text', text: buildEngineCompactionInstruction(guideResult.guide, { preservationAppendix: promptAppendix }) }] },
   ]
   const options = {
     provider: route.provider,
@@ -193,6 +209,9 @@ export async function summarizeEngineWithGuide({ ctx, engine, input, agent, sign
   if (rawOutput.some(block => block?.type === 'image')) throw new Error('compaction summary cannot contain image output')
   const summary = rawOutput.filter(block => block?.type === 'text' && typeof block.text === 'string')
   if (!summary.some(block => block.text.trim() !== '')) throw new Error('guided compaction produced no text summary content')
+  // 只在对应受保护节里已逐字出现的项才跳过；模型放错章节或漏写的内容由引擎机械补到附录（根治模型不听话）。
+  const outputAppendix = buildPreservationAppendix(preservation, { existingText: summary.map(block => block.text).join('\n') })
+  if (outputAppendix !== '') summary.push({ type: 'text', text: `\n\n${outputAppendix}\n` })
   return {
     ok: true,
     result: {
@@ -219,7 +238,7 @@ export async function summarizeEngineWithGuide({ ctx, engine, input, agent, sign
  * }} input - 输入。
  * @returns {Promise<{ok: true, doc: string, guideSource: string} | {ok: false, error: string}>} 结果。
  */
-export async function summarizeForCompaction({ ctx, dataDir, transcript, focus, warn, timeoutMs = SUMMARY_TIMEOUT_MS }) {
+export async function summarizeForCompaction({ ctx, dataDir, transcript, focus, preservation, preservationAppendix, warn, timeoutMs = SUMMARY_TIMEOUT_MS }) {
   try {
     if (typeof transcript !== 'string' || transcript.trim() === '') return { ok: false, error: '没有可压缩的对话内容（可压缩范围为空）' }
     const guideResult = await readCompactionGuide({ dataDir, warn })
@@ -234,7 +253,10 @@ export async function summarizeForCompaction({ ctx, dataDir, transcript, focus, 
       || typeof selection.model !== 'string' || selection.model === '') {
       return { ok: false, error: '默认模型未配置（provider/model 为空）' }
     }
-    const { system, user } = buildCompactionPrompt({ guide: guideResult.guide, transcript, focus })
+    const promptAppendix = preservation !== undefined
+      ? buildPreservationAppendix(preservation)
+      : (typeof preservationAppendix === 'string' ? preservationAppendix : '')
+    const { system, user } = buildCompactionPrompt({ guide: guideResult.guide, transcript, focus, preservationAppendix: promptAppendix })
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(new Error('压缩交接文档生成超时')), timeoutMs)
     timer.unref?.()
@@ -266,7 +288,11 @@ export async function summarizeForCompaction({ ctx, dataDir, transcript, focus, 
       if (doc === '') {
         return { ok: false, error: `模型返回空交接文档（finish: ${finish && typeof finish.kind === 'string' ? finish.kind : 'unknown'}）` }
       }
-      return { ok: true, doc, guideSource: guideResult.source }
+      const preserved = preservation !== undefined
+        ? buildPreservationAppendix(preservation, { existingText: doc })
+        : (promptAppendix !== '' && !doc.includes(promptAppendix) ? promptAppendix : '')
+      const finalDoc = preserved === '' ? doc : `${doc}\n\n${preserved}`
+      return { ok: true, doc: finalDoc, guideSource: guideResult.source }
     } finally {
       clearTimeout(timer)
     }

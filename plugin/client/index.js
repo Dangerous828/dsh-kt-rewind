@@ -488,6 +488,7 @@
   var SEQ_PARAM = param('seq', parseSeq)
   var FOCUS_PARAM = param('focus', parseString)
   var POLICY_PARAM = param('policyJson', parseString)
+  var OPTIONS_PARAM = param('optionsJson', parseString)
   var OP_PARAM = param('opJson', parseString)
 
   var REWIND_INVOCATIONS = Object.freeze([
@@ -498,6 +499,8 @@
     descriptor('withdrawMessage', [SESSION_ID_PARAM, SEQ_PARAM], 'RewindResult', parseRewindResult),
     descriptor('undo', [SESSION_ID_PARAM], 'RewindResult', parseRewindResult),
     descriptor('handoffSession', [SESSION_ID_PARAM, FOCUS_PARAM], 'HandoffResult', parseHandoffResult),
+    descriptor('handoffOptions', [SESSION_ID_PARAM], 'JsonResult', parseJsonResult),
+    descriptor('handoffSessionWithOptions', [SESSION_ID_PARAM, FOCUS_PARAM, OPTIONS_PARAM], 'HandoffResult', parseHandoffResult),
     descriptor('tidyGet', [], 'JsonResult', parseJsonResult),
     descriptor('tidySavePolicy', [POLICY_PARAM], 'JsonResult', parseJsonResult),
     descriptor('tidyCall', [OP_PARAM], 'JsonResult', parseJsonResult),
@@ -1282,6 +1285,7 @@
 
       // --- 弹框：交接（来源会话右击 / 命令由 overlay 处理）---
       function HandoffDialog(props) {
+        var state = props.state || {}
         var focusPair = useState('')
         var focus = focusPair[0]
         var setFocus = focusPair[1]
@@ -1291,13 +1295,137 @@
         var errorPair = useState(null)
         var error = errorPair[0]
         var setError = errorPair[1]
-        var state = props.state || {}
+        var optionsPair = useState(null)
+        var options = optionsPair[0]
+        var setOptions = optionsPair[1]
+        var optionsErrorPair = useState(null)
+        var optionsError = optionsErrorPair[0]
+        var setOptionsError = optionsErrorPair[1]
+        var presetPair = useState('')
+        var preset = presetPair[0]
+        var setPreset = presetPair[1]
+        var providerPair = useState('')
+        var provider = providerPair[0]
+        var setProvider = providerPair[1]
+        var modelPair = useState('')
+        var model = modelPair[0]
+        var setModel = modelPair[1]
+        var effortPair = useState('')
+        var effort = effortPair[0]
+        var setEffort = effortPair[1]
+        var teamPair = useState(false)
+        var teamEnabled = teamPair[0]
+        var setTeamEnabled = teamPair[1]
+
+        function groupsOf(data) {
+          var groups = data && data.models && Array.isArray(data.models.groups) ? data.models.groups : []
+          var copy = groups.slice()
+          var found = false
+          for (var index = 0; index < copy.length; index += 1) {
+            var group = copy[index]
+            if (!group || group.id !== provider) continue
+            if (Array.isArray(group.models) && group.models.some(function (entry) { return entry && entry.id === model })) found = true
+          }
+          if (!found && provider !== '' && model !== '') {
+            copy.push({ id: provider, name: provider + '（当前）', models: [{ id: model, name: model + '（当前）' }] })
+          }
+          return copy
+        }
+
+        function findModel(groups, wantedProvider, wantedModel) {
+          for (var gi = 0; gi < groups.length; gi += 1) {
+            var group = groups[gi]
+            if (!group || group.id !== wantedProvider) continue
+            if (!Array.isArray(group.models)) continue
+            for (var mi = 0; mi < group.models.length; mi += 1) {
+              if (group.models[mi] && group.models[mi].id === wantedModel) return group.models[mi]
+            }
+          }
+          return null
+        }
+
+        useEffect(function () {
+          var cancelled = false
+          if (typeof state.sessionId !== 'string' || state.sessionId === '') return undefined
+          callTidy('handoffOptions', [state.sessionId]).then(function (raw) {
+            if (cancelled) return
+            var out = parseTidyInner(raw)
+            if (!out.ok) { setOptionsError(out.error || '读取交接选项失败'); return }
+            var data = out.data || {}
+            var current = data.current || {}
+            var groups = data.models && Array.isArray(data.models.groups) ? data.models.groups.slice() : []
+            var wantedProvider = current.provider || (data.models && data.models.default && data.models.default.provider) || ''
+            var wantedModel = current.model || (data.models && data.models.default && data.models.default.model) || ''
+            var found = false
+            for (var gi = 0; gi < groups.length; gi += 1) {
+              var group = groups[gi]
+              if (!group || group.id !== wantedProvider || !Array.isArray(group.models)) continue
+              if (group.models.some(function (entry) { return entry && entry.id === wantedModel })) found = true
+            }
+            if (!found && wantedProvider !== '' && wantedModel !== '') {
+              groups.push({ id: wantedProvider, name: wantedProvider + '（当前）', models: [{ id: wantedModel, name: wantedModel + '（当前）' }] })
+            }
+            var meta = findModel(groups, wantedProvider, wantedModel)
+            var efforts = meta && meta.reasoning && Array.isArray(meta.reasoning.efforts) ? meta.reasoning.efforts : []
+            var wantedEffort = current.reasoningEffort || (meta && meta.reasoning && meta.reasoning.defaultEffort) || ''
+            if (wantedEffort !== '' && !efforts.some(function (entry) { return entry && entry.id === wantedEffort })) {
+              efforts = efforts.concat([{ id: wantedEffort, name: wantedEffort + '（当前）' }])
+            }
+            var presets = Array.isArray(data.presets) ? data.presets.slice() : []
+            var wantedPreset = current.agentPreset || ''
+            if (wantedPreset === '') {
+              var defaultPreset = presets.find(function (entry) { return entry && entry.isDefault === true })
+              if (defaultPreset) wantedPreset = defaultPreset.id
+            }
+            if (wantedPreset !== '' && !presets.some(function (entry) { return entry && entry.id === wantedPreset })) {
+              presets.push({ id: wantedPreset, name: wantedPreset + '（当前）' })
+            }
+            setOptions({ presets: presets, groups: groups, teamAvailable: data.teamAvailable !== false, current: current })
+            setProvider(wantedProvider)
+            setModel(wantedModel)
+            setEffort(wantedEffort)
+            setPreset(wantedPreset)
+            setTeamEnabled(current.teamEnabled === true && data.teamAvailable !== false)
+          }, function (caught) { if (!cancelled) setOptionsError(formatRemoteError(caught)) })
+          return function () { cancelled = true }
+        }, [state.sessionId])
+
+        function chooseModel(encoded) {
+          var pair
+          try { pair = JSON.parse(encoded) } catch { pair = null }
+          if (!Array.isArray(pair) || pair.length !== 2) return
+          var nextProvider = String(pair[0] || '')
+          var nextModel = String(pair[1] || '')
+          setProvider(nextProvider)
+          setModel(nextModel)
+          var groups = options ? groupsOf(options) : []
+          var meta = findModel(groups, nextProvider, nextModel)
+          var efforts = meta && meta.reasoning && Array.isArray(meta.reasoning.efforts) ? meta.reasoning.efforts : []
+          var nextEffort = meta && meta.reasoning && meta.reasoning.defaultEffort ? meta.reasoning.defaultEffort : (efforts[0] && efforts[0].id ? efforts[0].id : '')
+          setEffort(nextEffort)
+        }
 
         function submit() {
           if (pending) return
           setPending(true)
           setError(null)
-          callTidy('handoffSession', [state.sessionId, focus.trim()]).then(function (raw) {
+          var request
+          if (!options) {
+            request = callTidy('handoffSession', [state.sessionId, focus.trim()])
+          } else {
+            var groups = groupsOf(options)
+            var meta = findModel(groups, provider, model)
+            var efforts = meta && meta.reasoning && Array.isArray(meta.reasoning.efforts) ? meta.reasoning.efforts : []
+            var payload = { teamEnabled: options.teamAvailable === false ? false : !!teamEnabled }
+            if (preset !== '') payload.agentPreset = preset
+            if (provider !== '' && model !== '') {
+              payload.provider = provider
+              payload.model = model
+              if (efforts.length > 0 && effort !== '') payload.reasoningEffort = effort
+            }
+            request = callTidy('handoffSessionWithOptions', [state.sessionId, focus.trim(), JSON.stringify(payload)])
+          }
+          request.then(function (raw) {
             var outcome = normalizeRemoteOutcome(raw)
             setPending(false)
             if (!outcome.ok) { setError(outcome.error); return }
@@ -1313,6 +1441,29 @@
           })
         }
 
+        var loading = !options && !optionsError
+        var fieldStyle = { marginBottom: '10px' }
+        var currentGroups = options ? groupsOf(options) : []
+        var currentMeta = options ? findModel(currentGroups, provider, model) : null
+        var efforts = currentMeta && currentMeta.reasoning && Array.isArray(currentMeta.reasoning.efforts) ? currentMeta.reasoning.efforts : []
+        if (options && effort !== '' && !efforts.some(function (entry) { return entry && entry.id === effort })) efforts = efforts.concat([{ id: effort, name: effort + '（当前）' }])
+
+        var presetNodes = (options ? options.presets : []).map(function (entry) {
+          return createElement('option', { key: 'preset-' + entry.id, value: entry.id, disabled: entry.broken === true }, (entry.name ? entry.name + ' · ' : '') + entry.id)
+        })
+        if (preset === '') presetNodes.unshift(createElement('option', { key: 'preset-default', value: '' }, '默认预设'))
+        var modelNodes = currentGroups.map(function (group) {
+          var optionNodes = (Array.isArray(group.models) ? group.models : []).map(function (entry) {
+            return createElement('option', { key: 'model-' + group.id + '/' + entry.id, value: JSON.stringify([group.id, entry.id]) }, entry.name && entry.name !== entry.id ? entry.name + ' · ' + entry.id : entry.id)
+          })
+          return createElement('optgroup', { key: 'group-' + group.id, label: group.name || group.id }, optionNodes)
+        })
+        if (provider === '' || model === '') modelNodes.unshift(createElement('option', { key: 'model-default', value: JSON.stringify([provider, model]) }, '默认模型'))
+        var effortNodes = efforts.map(function (entry) {
+          return createElement('option', { key: 'effort-' + entry.id, value: entry.id }, entry.name ? entry.name + ' · ' + entry.id : entry.id)
+        })
+        if (efforts.length === 0) effortNodes.push(createElement('option', { key: 'effort-none', value: '' }, '该模型没有可选的推理等级'))
+
         return createElement(DialogShell, {
           kind: 'handoff',
           title: '交接为新对话',
@@ -1321,7 +1472,45 @@
         },
           createElement('h3', { className: 'kt-rewind-modal-title' }, '交接为新对话'),
           createElement('p', { className: 'kt-rewind-modal-text' }, (state.displayTitle || shortIdText(state.sessionId)) + ' 将生成交接摘要，并新建一个同工作区的对话、自动发送首条消息。'),
-          createElement('label', { className: 'kt-rewind-tidy-field', style: { marginBottom: '10px' } },
+          loading ? createElement('p', { className: 'kt-rewind-tidy-meta' }, '加载预设/模型选项…') : null,
+          optionsError ? createElement('p', { className: 'kt-rewind-tidy-meta' }, '读取预设/模型选项失败（' + optionsError + '）；仍可按来源会话默认选择交接。') : null,
+          createElement('label', { className: 'kt-rewind-tidy-field', style: fieldStyle },
+            createElement('span', null, '新对话的 Agent 预设'),
+            createElement('select', {
+              className: 'kt-rewind-tidy-input',
+              'data-kt-rewind-handoff-preset': '',
+              value: preset,
+              disabled: pending || loading,
+              onChange: function (event) { setPreset(String(event.target.value || '')) },
+            }, presetNodes)),
+          createElement('label', { className: 'kt-rewind-tidy-field', style: fieldStyle },
+            createElement('span', null, '模型'),
+            createElement('select', {
+              className: 'kt-rewind-tidy-input',
+              'data-kt-rewind-handoff-model': '',
+              value: JSON.stringify([provider, model]),
+              disabled: pending || loading,
+              onChange: function (event) { chooseModel(String(event.target.value || '[]')) },
+            }, modelNodes)),
+          createElement('label', { className: 'kt-rewind-tidy-field', style: fieldStyle },
+            createElement('span', null, '推理等级（effort）'),
+            createElement('select', {
+              className: 'kt-rewind-tidy-input',
+              'data-kt-rewind-handoff-effort': '',
+              value: effort,
+              disabled: pending || loading || efforts.length === 0,
+              onChange: function (event) { setEffort(String(event.target.value || '')) },
+            }, effortNodes)),
+          createElement('label', { className: 'kt-rewind-tidy-field', style: fieldStyle },
+            createElement('input', {
+              type: 'checkbox',
+              'data-kt-rewind-handoff-team': '',
+              checked: teamEnabled,
+              disabled: pending || loading || (options && options.teamAvailable === false),
+              onChange: function (event) { setTeamEnabled(!!(event.target && event.target.checked)) },
+            }),
+            createElement('span', null, '为新对话开启团队协作（Agent Teams）' + (options && options.teamAvailable === false ? '（当前部署不支持）' : ''))),
+          createElement('label', { className: 'kt-rewind-tidy-field', style: fieldStyle },
             createElement('span', null, '下一段重点（可选）'),
             createElement('textarea', {
               className: 'kt-rewind-modal-textarea',
@@ -1330,7 +1519,6 @@
               placeholder: '例如：继续完成对话框清理并跑测试',
               value: focus,
               disabled: pending,
-              autoFocus: true,
               onChange: function (event) { setFocus(event.target.value) },
             })),
           error ? createElement('p', { className: 'kt-rewind-modal-error', role: 'alert' }, error) : null,
@@ -1346,7 +1534,7 @@
               type: 'button',
               className: 'kt-rewind-btn kt-rewind-btn-primary',
               'data-kt-rewind-handoff-confirm': '',
-              disabled: pending,
+              disabled: pending || loading,
               onClick: submit,
             }, pending ? '生成中…' : '生成并打开')))
       }

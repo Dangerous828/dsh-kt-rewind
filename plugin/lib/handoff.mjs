@@ -104,6 +104,33 @@ function assistantTextOf(event) {
 }
 
 /**
+ * 从事件日志的 surfaceOp 折叠出当前 surface 节点 seq 列表（回退/删除/压缩遮蔽的节点不在其中）。
+ * @param {readonly any[]} events - 会话事件。
+ * @returns {number[]} 当前 surface 的 seq 列表（按 surface 顺序）。
+ */
+export function currentSurfaceSeqs(events) {
+  const nodes = []
+  for (const event of Array.isArray(events) ? events : []) {
+    if (!event || typeof event !== 'object' || !Number.isInteger(event.seq) || event.surfaceOp === undefined) continue
+    if (event.surfaceOp === 'append') { nodes.push(event.seq); continue }
+    if (event.surfaceOp !== null && typeof event.surfaceOp === 'object' && event.surfaceOp.op === 'replace') {
+      const start = event.surfaceOp.startSeq
+      const end = event.surfaceOp.endSeq
+      if (!Number.isInteger(start) || !Number.isInteger(end)) continue
+      const startIndex = nodes.findIndex(seq => seq === start || (seq >= start && seq <= end))
+      if (startIndex < 0) continue
+      let endIndex = startIndex
+      for (let index = startIndex; index < nodes.length; index += 1) {
+        if (nodes[index] > end) break
+        endIndex = index
+      }
+      nodes.splice(startIndex, endIndex - startIndex + 1, event.seq)
+    }
+  }
+  return nodes
+}
+
+/**
  * 从会话事件提取对话记录（供摘要模型输入或降级节选）。
  * @param {readonly any[]} events - 会话事件（按 seq 升序）。
  * @param {{ maxChars?: number, maxMessageChars?: number }} [options] - 限制。
@@ -112,9 +139,11 @@ function assistantTextOf(event) {
 export function transcriptFromEvents(events, options = {}) {
   const maxChars = Number.isFinite(options.maxChars) ? options.maxChars : HANDOFF_MAX_INPUT_CHARS
   const maxMessageChars = Number.isFinite(options.maxMessageChars) ? options.maxMessageChars : HANDOFF_MAX_MESSAGE_CHARS
+  const surfaceSet = Array.isArray(options.surfaceSeqs) ? new Set(options.surfaceSeqs) : undefined
   const lines = []
   for (const event of Array.isArray(events) ? events : []) {
     if (event === null || typeof event !== 'object' || event.ignorable === true) continue
+    if (surfaceSet !== undefined && !surfaceSet.has(event.seq)) continue
     if (event.type === 'user/message') {
       if (event.data?.source?.kind !== 'user' || event.data?.role === 'system') continue
       if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') continue
@@ -146,6 +175,7 @@ export function transcriptFromEvents(events, options = {}) {
  * @returns {{ system: string, user: string }} 提示词。
  */
 export function buildHandoffSummaryPrompt(input) {
+  const preserved = typeof input?.preservationAppendix === 'string' ? input.preservationAppendix.trim() : ''
   const system = [
     '你是编码助手会话的交接摘要撰写者。把给定对话压缩成一份交接文档，让一个全新会话里的 agent 能直接接手继续工作。',
     '',
@@ -159,6 +189,8 @@ export function buildHandoffSummaryPrompt(input) {
     '',
     '规则：',
     '- 只写对话里出现的事实、决定与未决点，不编造。',
+    '- 必须保留「Deterministically preserved items」里的全部规则/用户点名项（逐字，不翻译、不删改）。',
+    '- 工程化优先：只保留影响干活的 agent 预设/工作规则；非工程人设（性别/外观/身世/灵魂/角色扮演）不重点保留；工具调用过程只写紧凑结论，不抄原始输出。',
     '- 已经落盘到文档、代码、提交或票据里的细节只写路径/引用，不要复述内容。',
     '- 「关键文件与资料」写路径或 URL；「建议技能」写下一个会话应当加载的技能名（没有就写「无」）。',
     '- 不要写入 API key、密码、令牌或其他敏感信息；必须提到时写 [已脱敏]。',
@@ -170,6 +202,7 @@ export function buildHandoffSummaryPrompt(input) {
     title !== '' ? `原标题：${title}` : '原标题：（无）',
     focus !== '' ? `下一段对话的重点：${focus}` : '',
     '',
+    preserved !== '' ? `## Deterministically preserved items（必须逐字保留）\n${preserved}\n` : '',
     '对话记录：',
     String(input?.transcript ?? ''),
   ].filter(line => line !== undefined).join('\n')
@@ -185,12 +218,14 @@ export function buildFallbackHandoff(input) {
   const maxChars = Number.isFinite(input?.maxChars) ? input.maxChars : 8_000
   const title = typeof input?.title === 'string' && input.title.trim() !== '' ? input.title.trim() : '（无）'
   const focus = typeof input?.focus === 'string' ? input.focus.trim() : ''
+  const preserved = typeof input?.preservationAppendix === 'string' ? input.preservationAppendix.trim() : ''
   const lines = [
     '# 交接（自动摘要不可用，以下为最近对话节选）',
     '',
     `原标题：${title}`,
   ]
   if (focus !== '') lines.push(`下一段对话的重点：${focus}`)
+  if (preserved !== '') lines.push('', preserved)
   lines.push('', '## 最近对话节选', '', tailChars(input?.transcript ?? '', maxChars))
   return lines.join('\n')
 }

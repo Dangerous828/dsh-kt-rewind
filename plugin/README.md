@@ -9,7 +9,7 @@ DeepSeek Harness（DSH）的纯插件对话上下文工具，一个包、一套�
 - **回退到此**：消息行入口，保留选中的那条消息（用户或助手），只移除它之后的对话。命令 `/kt-rewind <短号>` 仍是回退到该用户消息之前。
 - **撤销**：`/kt-rewind undo` 把最近一次回退/删除/撤回的归档事件结构化重放进新 turn；归档有上限并可清空。
 - **上下文压缩（交接文档）**：设置页可开启「用本插件替代原生压缩」并自填触发百分比；手动 `/kt-rewind compact [重点]` 用内置压缩指南文档 `docs/compaction-guide.md` + 用户保留要求 `compaction-preserve.md` 生成结构化语义状态文档，替换较早历史并保留最近 2 轮原文；旧消息归档可 undo（撤销时同时移出交接文档）。状态文档里的 `〔seq:N〕` 可用工具 `kt_recall` 或 `/kt-rewind recall <seq|关键词>` 按需取回原始证据（含被隐藏的消息/工具结果），对应 SCH 的「状态–证据分离」与 ACON 的「压缩指南」思路。
-- **对话交接**：`/kt-rewind handoff [重点]`（别名 `/kt-handoff`）、LLM 工具 `kt_handoff`、侧栏右键「交接…」——生成 `/handoff` 规范的交接摘要，新建同工作区会话并自动发送首条消息、界面跳转；首条消息的 `## 交接` 开头固定写一行 `来源会话 ID：<来源 session id>`（字节截断也不会裁掉），方便新会话回去查原对话。
+- **对话交接**：`/kt-rewind handoff [重点]`（别名 `/kt-handoff`）、LLM 工具 `kt_handoff`、侧栏右键「交接…」——生成 `/handoff` 规范的交接摘要，新建同工作区会话并自动发送首条消息、界面跳转；首条消息的 `## 交接` 开头固定写一行 `来源会话 ID：<来源 session id>`（字节截断也不会裁掉），方便新会话回去查原对话。**交接弹窗可带入并选择新对话的 Agent 预设、模型、推理等级（effort）和是否开启团队协作（Agent Teams）**：弹窗先用当前会话的选择预填；默认交接（命令/工具）也沿用当前选择；新会话先设模型/effort/团队开关，再发送首条消息。交接摘要只读当前 surface（被回退/删除/压缩隐藏的消息不会复活），并机械保留旧规则与用户点名项。
 - **老对话整理**：设置页「对话整理」+ 侧栏右键「保护对话 / 立即归档 / 移入回收站」+ `/kt-rewind tidy …`；归档用 DSH 官方归档，删除先移入插件回收站（可恢复、到期物理清理），带确认护栏与审计；可选自动归档/自动删除（默认：自动归档开、自动删除关）。
 - **兼容自检**：`/kt-rewind selfcheck`。
 
@@ -49,7 +49,7 @@ dsh plugin --profile desktop add dsh-kt-rewind@0.2.0   # 桌面端 profile；Web
 | `/kt-rewind selfcheck` | 兼容自检（DSH 包版本、宿主版本、session API、存储域、投影、命令、Remote、归档目录） |
 | 工具 `kt_handoff` | 参数 `handoff`/`task`/`title`（至少一个非空）：LLM 自带交接正文直接发起新对话 |
 | 工具 `kt_recall` | 参数 `seq` / `query` / `limit`（至少一个）：按需取回原始证据，供压缩后核对细节 |
-| Remote `ktRewind` | `listCheckpoints/rewindTo/deleteMessage/deleteTurn/withdrawMessage/undo/handoffSession/tidyGet/tidySavePolicy/tidyCall` |
+| Remote `ktRewind` | `listCheckpoints/rewindTo/deleteMessage/deleteTurn/withdrawMessage/undo/handoffSession/handoffOptions/handoffSessionWithOptions/tidyGet/tidySavePolicy/tidyCall`（12 个） |
 
 ## 上下文压缩（设置开关：用本插件替代原生压缩）
 
@@ -59,6 +59,15 @@ DSH 原生 `dsh-compaction-basic` 已有固定提示词的交接摘要压缩；�
 
 - **ACON**（arXiv:2510.00615，ICML 2026）：压缩器遵守一份独立的**压缩指南文档**（由失败案例自动优化），明确保留任务状态与未来约束。
 - **Semantic Context Handoff / SCH**（arXiv:2611.24357）：**状态–证据分离**——上下文只留紧凑语义状态文档（约束、事实、工作/阶段、带证据编号），原始证据归档并按需取回，避免「结论留下了、支撑它的原始证据被永久删掉」。
+- **Claude Code 当前做法**（公开逆向资料/官方文档）：全量压缩用固定 9 节结构——Primary Request and Intent、Key Technical Concepts、Files and Code Sections（含完整代码片段）、Errors and fixes、Problem Solving、**All user messages**、Pending Tasks、Current Work、Optional Next Step；另有 MicroCompact 专门清旧工具结果、压缩后重新注入最近读过的文件/计划等。本插件借鉴：**Agent 预设/工作规则逐字保留（不收非工程人设）、所有真实用户消息及反馈、文件与产物、错误与修复、当前工作与下一步、工具过程强压缩**。
+- **Alma 之前用的做法**（本机历史记录）：人格/系统提示词作为固定 system prompt 每轮重发，不放进被摘要的历史；压缩前会把保留消息里超过 600 字符的旧工具输出清成 `[Output cleared to save context: N chars]`，原文留在日志/溢出文件。你当时在 Alma 提的 issue 指出根因是「调用次数 × 每份输出都完整留痕」：300 多次工具调用累积 55 万字符，单条都没超限却把上下文吃爆；建议压缩时/之前把旧工具输出降级成磁盘引用、保留最新约 20 条完整。Alma 0.4.1551 原生实现为：压缩前把保留消息里 >600 字符的旧工具输出清成 `[Output cleared to save context: N chars]`（`toolOutputsClearedThrough` 持久化），单字段上限提高到 50K 字符并落盘 `tool-overflow`。本插件按这个思路实现了引擎级工具老化（见下）。
+- **DSH 社区压缩插件**：`dsh-compaction-instant`（确定性、近无损、工具结果用 seq 指针）、`fan56/dsh-dcp`（无 LLM 确定性压缩）、`yoza10635/dsh-argp`（按实体标签修剪过期工具结果、原文可回查）、`ljsysfurryace/dsh-compaction`（语义+物理双轨 KV 压缩）、`YaoQC-Ai/dsh-compaction-manager`（`compaction-basic` 配置设置页）。共同思路是**工具结果用指针/引用而不是原文留在上下文里**；本插件保留官方引擎+指南模式，用证据序号/关键词 + `kt_recall` 实现按需回查。
+- **Codex CLI（OpenAI 开源、用户量大，值得看）**：本地路径压缩会把最近的用户消息逐字保留（约 20k token 预算；OpenAI 远程路径最多约 64k），并且**压缩后重新加载 developer instructions、`AGENTS.md`、环境与权限上下文、技能目录**，不靠摘要记这些；自动触发约 90%。值得学的是「硬指令/用户消息原文保留，别让摘要承担重新下发规则的责任」。
+- **Gemini CLI**：压缩时保留最近约 30% 轮次原文，摘要用固定结构化字段：`overall_goal`、`key_knowledge`、`file_system_state`、`recent_actions`、`current_plan`。值得学的是**显式的文件/运行状态与当前计划**；我们改成了 Markdown 的 `Workspace & Runtime State` 和 `Task Checklist, Verification & Next Step`，没照抄 XML schema。
+- **Cline**：Auto Compact 摘要保留初始需求、改动文件、架构决策、检查清单和下一步，并支持从检查点回滚。值得学的是**任务清单 + 文件/决策**；已并入工程状态与 Task Checklist。
+- **OpenCode**：两阶段——先从后往前清理旧工具输出（默认保护最近约 40k token 的工具输出、保护最近 2 个用户轮次、`skill` 等特定工具不清理），还不够再让 LLM 摘要；原文仍在存储里。值得学的是「工具输出优先清旧、保留近期、原文可查」；我们按 Alma issue 的思路实现：接管开关打开时，压缩后/pre-step 工具输出总量 >300000 字符时，保留最新 20 条完整，更旧的只要替换后更短就清成占位符（不设 600 下限，500 字小输出累积也能清）。
+- **不照抄的东西**：DSH 社区里刷 star/评分的 KV 双轨、无 LLM「近无损」、纯确定性压缩插件，理念可以（工具结果用指针/引用、原文可查），但没有足够证据说明它们比语义交接更能保住约束和工程细节；不把 star 数当质量依据。
+- **当前压缩提示词是英文**（`docs/compaction-guide.md` 与最终输出要求都是英文）；只要求摘要正文按对话主语言书写，verbatim 引文/工作规则/标识符保持原语言；中文对话的交接文档仍用中文。
 
 ### 开关（设置页）
 
@@ -69,6 +78,23 @@ DSH 原生 `dsh-compaction-basic` 已有固定提示词的交接摘要压缩；�
 - 对应插件配置 `compactReplaceNative`（默认 **关**）；通过 DSH Settings 写入当前 profile 配置，**即时生效**，无需重启（首次安装/升级插件后仍需重启 DSH App 加载新代码）。
 - **开启后**：DSH 的自动压缩（token 压力/模型切换）、上下文溢出恢复、手动 `/compact` 都仍由宿主原生引擎决定时机、保留近期尾部、surface replace 与锁；唯一变化是摘要请求改用本插件的**指南文档**生成结构化交接文档（替代原生固定提示词）。原生引擎的 `summarize()` 钩子被插件包装；关闭开关立即恢复原生 `summarize()`；禁用/卸载插件时还原。
 - **关闭时**：完全走 DSH 原生压缩提示词，本插件不干预（手动 `/kt-rewind compact` 仍可单独使用）。
+- **工程化优先：Agent 预设/工作规则逐字保留，人设娱乐内容不重点保留**：宿主 system prompt 本身不在被压缩范围内（每轮由宿主重新下发）；会话历史/开场上下文/旧交接文档里出现的 **agent 预设中会影响干活的指令**（职责边界、工具使用/权限/审批/安全规则、输出格式、技能强制规则）、`AGENTS.md`/`CLAUDE.md` 等项目规则、用户固定工作约束，逐字抄进第一节 `## Agent Preset & Working Rules (verbatim)`。**性别、年龄、外观、虚拟身世、灵魂/世界观、人际关系、口癖、娱乐性角色扮演设定不保留**（最多在不影响任务时一句话带过，绝不能挤掉工程信息）。手动 `/kt-rewind compact` 也会原样保留第一条真实用户消息之前的所有前导上下文。
+- **用户点名必须保留的单独置顶**：只要用户在对话里说过“这个很重要 / 必须保留 / 千万别忘 / 记住这个 / 关键约束 / 绝对不能改 / 以后都按这个来”之类，摘要模型必须把用户原话和被点名的内容逐字写进第二节 `## User-Pinned Must-Keep Items (verbatim)`，标 `MUST KEEP — user-stated`；后续每次压缩继续原样带过去，不许概括或丢掉（如果用户后来明确改口，保留新要求并把旧项标注 superseded）。长期固定要留的也可以写进 `compaction-preserve.md`。
+- **工具调用过程尽量压缩**：指南要求不逐条复述工具调用、工具结果、日志或文件转储，只在 `## Tool Activity (compressed)` 里按目标写紧凑结论（工具名 → 目的 → 关键结果/路径/错误码/验证结论）；原始工具输出仍留在追加日志，可用 `kt_recall` 按序号/关键词回查。
+- **旧工具输出老化（Alma issue 方案，`lib/tool-prune.mjs`）**：不只裁剪“送给摘要模型的输入”，还会真正清理留在当前上下文里的旧工具输出——这是你当时 issue 的核心（几百次小输出累积、压缩后保留区仍然很胀）。
+  - **开关打开时才生效**：原生接管/普通步骤的清理都以 `compactReplaceNative=true` 为前提；关闭时完全不改 surface（手动 `/kt-rewind compact` 是显式插件命令，保留最近 2 轮不被老化，undo 可完整恢复）。
+  - 压缩后（原生 `compactRegion`/`compactNow` 成功、手动 `/kt-rewind compact` 应用后）强制清理；普通步骤进入模型前，如果当前 surface 上全部工具输出文本总字符 **>300000**，也触发清理。
+  - 仅在「替代原生压缩」开关打开时生效（关闭时不动 surface）；手动 `/kt-rewind compact` 不清理保留的最近 2 轮（保证 undo 能完整还原）。
+  - 始终保留**最新 20 条**工具输出完整；更旧且替换后确实更短的 `tool/result`（不设 600 字符下限，500 字小输出也会清）替换为一行占位符 `[tool output cleared to save context: N chars; original at 〔seq:S〕; use kt_recall to inspect]`（图片等非文本块保留，不拆工具调用配对）。
+  - 走 DSH 的 shadow-price 协议：紧邻追加 `compaction/prune` 影子价格事件 + `tool/result` surface replace（`sourceEventSeqs:[原seq]`）；**原始事件一条不删、日志不改**，用户/助手消息不动，原文用 `kt_recall <seq>` 查。
+  - 送入摘要/压缩模型的输入侧仍然做头 1200 + 尾 400 的裁剪，减少一次性大输出占用。
+- **引擎级确定性兜底（不只靠模型自觉）**：`lib/preservation.mjs` 在原生接管和手动压缩两条路径上机械执行（只复制用户点名项和旧交接里的受保护两节；宿主 system/developer 消息不机械复制，由宿主每轮重发/指南按需保留）：
+  - 扫描被压缩范围内的真实用户消息，只要命中“很重要/必须保留/千万别忘/记住这个/关键约束/绝对不能改/must keep/remember this/don't forget…”等表达，就把用户原话逐字追加到交接文档的 `## User-Pinned Must-Keep Items (verbatim)`，标 `MUST KEEP — user-stated` 和来源（手动有 `〔seq:N〕`，原生按消息序号）；
+  - 从旧交接文档/旧 `<compacted-summary>` 里原样搬运 `Agent Preset & Working Rules` 与 `User-Pinned Must-Keep Items` 两节；宿主 system head 不复制（它本来就不在压缩范围）；
+  - 送进压缩模型前，把 `role=tool` 的工具结果文本裁成**开头 1200 + 结尾 400 字符**（超出部分标 `tool output trimmed for compaction input` 并注明可用 `kt_recall` 查原文）；手动 transcript 里的 `tool/result` 同样裁剪。只影响压缩模型的输入，不改会话/原始日志。
+  - 保留附录总预算 **3000 字符**，优先最新工作规则/最新点名项；超出时截断并留 `kt_recall` / 原文位置提示，不会把摘要或压缩请求撑爆。
+  - 去重只在对应受保护节内判断：模型把点名内容写进普通章节不算已保留，引擎仍会补进 `User-Pinned Must-Keep Items`；模型漏写部分条目也只补缺失项。
+- **新增工程状态章节**：`## Workspace & Runtime State`（当前目录、分支、改动/未跟踪文件、运行服务/端口、环境约束；密钥只写名称/位置不抄值）与 `## Task Checklist, Verification & Next Step`（`[done]/[in progress]/[pending]` 清单、验证结果、当前工作与下一步）。
 - **触发压缩的上下文占比（%）**：同一区块的数字输入框（`compactThresholdPercent`，默认空/0）。填 `1–99` 即由插件控制原生压缩的触发点，**用户自己填**（例如 40、50、67、10）；留空或 0 = 使用宿主原生阈值。
   - 实际触发阈值按宿主公式 `floor(min(窗口 × p%, 窗口 − 输出预留 − 12288))` 计算：插件把该引擎的 `headroomTokens` 调成安全余量 `12288`（比宿主默认 65536 小，不把阈值过早压低），同时把摘要输出上限 `maxTokens` 压到 `min(原值, 8192)`，给摘要调用留出「输出 ≤8192 + 指南/指令约 4096」的空间，避免调高百分比后摘要请求自己撑爆窗口。若填的值高于 `(窗口 − 输出预留 − 12288) / 窗口` 的安全上限，会先顶到上限（例如 128k 窗口、主请求预留 8k 时最高约 84%）。
   - 同时把保留尾部的比例降到 `min(原保留比例, p% / 2)`（例如填 10% → 保留最近约 5%），保证「保留 < 阈值」；所以填很小（如 10%）会压缩得很频繁。
@@ -90,7 +116,7 @@ DSH 原生 `dsh-compaction-basic` 已有固定提示词的交接摘要压缩；�
   - 必须记住：接口版本 v2、超时 30 秒、配置文件 config/prod.yaml。
   ```
 
-- 怎么生效：每次压缩时，插件把这份文件内容追加在内置指南 `docs/compaction-guide.md` 的末尾，作为「**用户自定义保留要求（必须逐条遵守）**」交给压缩模型；开源内置指南的模板/字段规则保持不变。文件不存在或为空时只用内置指南；每次压缩都会重新读取最新内容，改完即用，无需重启。它同时作用于「原生压缩接管」和手动 `/kt-rewind compact`。
+- 怎么生效：每次压缩时，插件把这份文件内容追加在内置指南 `docs/compaction-guide.md` 的末尾，作为 `## User-Defined Preservation Requirements (follow every item; overrides conflicting guidance above)` 交给压缩模型（中英文都可以写）；内置指南的英文规则/模板保持不变。文件不存在或为空时只用内置指南；每次压缩都会重新读取最新内容，改完即用，无需重启。它同时作用于「原生压缩接管」和手动 `/kt-rewind compact`。
 - 注意事项：
   - 这里写的是给压缩模型的**保留要求/注意事项**，不是要原样回放的聊天记录；不要把密钥、口令、Token 写进去（内容会作为压缩请求的一部分发给当前默认模型）。
   - 想改整体压缩模板/字段规则，请改插件包里的 `docs/compaction-guide.md`（或复制一份自行构建），不要改 `compaction-preserve.md` 的结构——后者只是追加要求。
@@ -98,7 +124,7 @@ DSH 原生 `dsh-compaction-basic` 已有固定提示词的交接摘要压缩；�
 
 ### 手动命令（与开关独立）
 
-- `/kt-rewind compact [重点]`：保留 system 与最近 2 轮用户对话原文，压缩更早的连续区间（不切开工具调用/结果组，旧压缩交接文档一并合并）；读取同一份指南+自定义保留要求生成结构化交接文档，旧消息归档（`archive` 记录 `kind: 'compact'`）后用官方 surface `replace` 写入文档；文档在聊天界面显示为可折叠的「上下文压缩交接文档」卡片。`/kt-rewind undo` 撤销时先重放归档原文，再把当前交接文档替换成「已撤销压缩」标记（旧摘要不再留在模型上下文里）。失败关闭：会话忙、轮次不足、模型结束状态异常（error/aborted/max-tokens，即使已有部分文字）、模型返回空、可压缩记录超过 60000 字符、生成期间有新消息，都不修改会话。
+- `/kt-rewind compact [重点]`：保留 system 与最近 2 轮用户对话原文，压缩更早的连续区间（不切开工具调用/结果组，旧压缩交接文档一并合并）；读取同一份指南+自定义保留要求生成结构化交接文档，旧消息归档（`archive` 记录 `kind: 'compact'`）后用官方 surface `replace` 写入文档；文档在聊天界面显示为可折叠的「上下文压缩交接文档」卡片。`/kt-rewind undo` 撤销时先重放归档原文，再把当前交接文档替换成「已撤销压缩」标记（旧摘要不再留在模型上下文里）。失败关闭：会话忙、轮次不足、模型结束状态异常（error/aborted/max-tokens，即使已有部分文字）、模型返回空、**送入压缩模型的记录（用户/助手原文不截断，工具结果按头 1200 + 尾 400 裁剪后）超过 60000 字符**、生成期间有新消息，都不修改会话。
 - 证据按需取回：工具 `kt_recall`（参数 `seq` / `query` / `limit` 1–8）与命令 `/kt-rewind recall <seq|关键词>` 查本会话完整追加日志（含被压缩/回退隐藏的用户/助手消息、工具调用与结果），返回脱敏截断片段并标注是否在当前上下文。手动压缩会写 `〔seq:N〕` 引用；原生压缩模式下模型输入没有 seq 编号，指南要求它保留可检索的关键词/短语（路径、命令、错误码、数字、用户原话），`kt_recall` 按关键词同样能取回。
 - 原生引擎接管依赖 `@deepseek-ai/dsh-compaction-basic` 的 `summarize()` 定制钩子（本插件验证宿主 0.3.0-rc.4；不支持时不会破坏原生压缩，会自动回退）；压缩模型失败时插件记录警告并回退原生摘要。
 

@@ -187,7 +187,7 @@ test('remote descriptors expose the ktRewind service methods', () => {
   const names = core.REWIND_INVOCATIONS.map((item) => item.method)
   assert.deepEqual(names, [
     'listCheckpoints', 'rewindTo', 'deleteMessage', 'deleteTurn', 'withdrawMessage', 'undo',
-    'handoffSession', 'tidyGet', 'tidySavePolicy', 'tidyCall',
+    'handoffSession', 'handoffOptions', 'handoffSessionWithOptions', 'tidyGet', 'tidySavePolicy', 'tidyCall',
   ])
   for (const item of core.REWIND_INVOCATIONS) {
     assert.equal(item.service, 'ktRewind')

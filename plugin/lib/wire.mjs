@@ -2,10 +2,12 @@
 // REWIND_INVOCATIONS 描述符同形；host ./typert 清单与 client Remote 共用）。
 //
 // service/namespace: 'ktRewind'
-// 10 个描述符：
+// 12 个描述符：
 //   listCheckpoints(sessionId)、rewindTo(sessionId, seq)、deleteMessage(sessionId, seq)、
 //   deleteTurn(sessionId, seq)、withdrawMessage(sessionId, seq)、undo(sessionId)、
-//   handoffSession(sessionId, focus)、tidyGet()、tidySavePolicy(policyJson)、tidyCall(opJson)
+//   handoffSession(sessionId, focus)、handoffOptions(sessionId)、
+//   handoffSessionWithOptions(sessionId, focus, optionsJson)、
+//   tidyGet()、tidySavePolicy(policyJson)、tidyCall(opJson)
 // strict codec（mode:'strict' + create() 工厂）；方法按位置参数调用。
 // 内层返回 {ok:true, affected, text?} 或 {ok:false, error:string}；withdrawMessage
 // 成功必带 text（原文）。交接/整理方法见 docs/CONTRACT-host-client.md。
@@ -119,6 +121,7 @@ const SESSION_ID_PARAM = param('sessionId', sessionIdSchema)
 const SEQ_PARAM = param('seq', seqSchema)
 const FOCUS_PARAM = param('focus', stringSchema)
 const JSON_PARAM = param('policyJson', stringSchema)
+const OPTIONS_PARAM = param('optionsJson', stringSchema)
 const OP_PARAM = param('opJson', stringSchema)
 
 export const LIST_CHECKPOINTS_DESCRIPTOR = descriptor('listCheckpoints', [SESSION_ID_PARAM], 'CheckpointList', checkpointListSchema)
@@ -128,6 +131,8 @@ export const DELETE_TURN_DESCRIPTOR = descriptor('deleteTurn', [SESSION_ID_PARAM
 export const WITHDRAW_MESSAGE_DESCRIPTOR = descriptor('withdrawMessage', [SESSION_ID_PARAM, SEQ_PARAM], 'RewindResult', rewindResultSchema)
 export const UNDO_DESCRIPTOR = descriptor('undo', [SESSION_ID_PARAM], 'RewindResult', rewindResultSchema)
 export const HANDOFF_SESSION_DESCRIPTOR = descriptor('handoffSession', [SESSION_ID_PARAM, FOCUS_PARAM], 'HandoffResult', handoffResultSchema)
+export const HANDOFF_OPTIONS_DESCRIPTOR = descriptor('handoffOptions', [SESSION_ID_PARAM], 'JsonResult', jsonResultSchema)
+export const HANDOFF_SESSION_WITH_OPTIONS_DESCRIPTOR = descriptor('handoffSessionWithOptions', [SESSION_ID_PARAM, FOCUS_PARAM, OPTIONS_PARAM], 'HandoffResult', handoffResultSchema)
 export const TIDY_GET_DESCRIPTOR = descriptor('tidyGet', [], 'JsonResult', jsonResultSchema)
 export const TIDY_SAVE_POLICY_DESCRIPTOR = descriptor('tidySavePolicy', [JSON_PARAM], 'JsonResult', jsonResultSchema)
 export const TIDY_CALL_DESCRIPTOR = descriptor('tidyCall', [OP_PARAM], 'JsonResult', jsonResultSchema)
@@ -141,6 +146,8 @@ export const REWIND_INVOCATIONS = Object.freeze([
   WITHDRAW_MESSAGE_DESCRIPTOR,
   UNDO_DESCRIPTOR,
   HANDOFF_SESSION_DESCRIPTOR,
+  HANDOFF_OPTIONS_DESCRIPTOR,
+  HANDOFF_SESSION_WITH_OPTIONS_DESCRIPTOR,
   TIDY_GET_DESCRIPTOR,
   TIDY_SAVE_POLICY_DESCRIPTOR,
   TIDY_CALL_DESCRIPTOR,

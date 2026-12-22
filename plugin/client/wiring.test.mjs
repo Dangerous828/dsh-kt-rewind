@@ -90,6 +90,8 @@ test('client plugin registers marker node, overlay, actions and mounts ktRewind 
       'ktRewind/withdrawMessage',
       'ktRewind/undo',
       'ktRewind/handoffSession',
+      'ktRewind/handoffOptions',
+      'ktRewind/handoffSessionWithOptions',
       'ktRewind/tidyGet',
       'ktRewind/tidySavePolicy',
       'ktRewind/tidyCall',

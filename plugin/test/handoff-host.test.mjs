@@ -46,6 +46,10 @@ async function makeHarness(t, options = {}) {
       this.count += 1
       return { sessionId: `session-new-${this.count}`, ...(request.agentPreset === undefined ? {} : { agentPreset: request.agentPreset }) }
     },
+    async selectModel(request) {
+      this.calls.push({ kind: 'selectModel', request })
+      return { selected: { provider: request.provider, model: request.model, ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }) } }
+    },
     async rename(request) {
       this.calls.push({ kind: 'rename', request })
       return { title: request.title, seq: 1 }
@@ -111,7 +115,7 @@ async function makeHarness(t, options = {}) {
   const config = { ...options.config }
   const app = await mountPlugin({
     config: { ...config, dataDir },
-    services: { sessionController, llm, agentDefaultModel, tools, sessionQuery, workspaceRegistry },
+    services: { sessionController, llm, agentDefaultModel, tools, sessionQuery, workspaceRegistry, ...(options.extraServices) },
   })
   holder.app = app
   t.after(() => app.dispose())
@@ -135,8 +139,11 @@ describe('handoffSession（右击冷会话）', () => {
     const calls = h.sessionController.calls
     assert.equal(calls[0].kind, 'create')
     assert.deepEqual(calls[0].request, { workspaceId: 'ws-1', agentPreset: 'engineer' })
-    assert.deepEqual(calls[1], { kind: 'rename', request: { sessionId: 'session-new-1', title: '交接 · 老对话标题' } })
-    const prompt = calls[2].request
+    assert.deepEqual(calls[1].kind, 'selectModel')
+    assert.equal(calls[1].request.provider, 'test-provider')
+    assert.equal(calls[1].request.model, 'test-model')
+    assert.deepEqual(calls[2], { kind: 'rename', request: { sessionId: 'session-new-1', title: '交接 · 老对话标题' } })
+    const prompt = calls[3].request
     assert.equal(prompt.sessionId, 'session-new-1')
     assert.equal(prompt.mode, 'queue')
     assert.equal(typeof prompt.requestId, 'string')
@@ -233,8 +240,9 @@ describe('kt_handoff 工具', () => {
     assert.deepEqual(value, { session_id: 'session-new-1', title: '自定义交接', started: true })
     const calls = h.sessionController.calls
     assert.deepEqual(calls[0], { kind: 'create', request: { workspaceId: 'ws-1' } })
-    assert.equal(calls[1].request.title, '自定义交接')
-    const text = calls[2].request.content[0].text
+    assert.equal(calls[1].kind, 'selectModel')
+    assert.equal(calls[2].request.title, '自定义交接')
+    const text = calls[3].request.content[0].text
     assert.match(text, /^## 交接\n\n来源会话 ID：session-under-test\n\n## 目标\n完成交接/u)
     assert.match(text, /## 下一步任务\n\n接着写测试/u)
     assert.equal(h.llm.calls.length, 0, 'tool path 不调用默认模型')
@@ -320,5 +328,81 @@ describe('/kt-rewind handoff 子命令（与 /kt-handoff 同入口）', () => {
     // 原命令列表仍包含 handoff 子命令
     const preview = await executeCommand(h.app.root, h.app.agent, '/kt-rewind list')
     assert.equal(preview.kind, 'success')
+  })
+
+  it('handoffOptions 返回预设/模型/推理等级/团队协作及来源会话当前选择；WithOptions 按选择创建并设置', async (t) => {
+    const createdAgents = new Map()
+    const agentPresets = {
+      defaultId: 'engineer',
+      async list() { return [{ id: 'engineer', name: 'Engineer' }, { id: 'reviewer', name: 'Reviewer' }] },
+      presetForSession(session) { return session?.header?.agentPreset === 'engineer' ? 'engineer' : null },
+    }
+    const modelController = {
+      async catalog() {
+        return {
+          default: { provider: 'test-provider', model: 'test-model', reasoningEffort: 'medium' },
+          routableProviders: ['test-provider'],
+          groups: [{
+            id: 'test-provider', name: 'Test Provider',
+            models: [
+              { id: 'test-model', name: 'Test Model', reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }], defaultEffort: 'medium' } },
+              { id: 'other-model', name: 'Other Model', reasoning: { efforts: [{ id: 'high', name: 'High' }], defaultEffort: 'high' } },
+            ],
+          }],
+          failures: [],
+        }
+      },
+    }
+    const agentTeams = {
+      enabledCalls: [],
+      isEnabled() { return false },
+      async setEnabled(agent, enabled) { this.enabledCalls.push({ id: agent.id, enabled }) },
+    }
+    const agents = { get(id) { return createdAgents.get(id) } }
+    const h = await makeHarness(t, { extraServices: { agentPresets, modelController, agentTeams, agents } })
+    const originalCreate = h.sessionController.create.bind(h.sessionController)
+    h.sessionController.create = async function (request) {
+      const result = await originalCreate(request)
+      createdAgents.set(result.sessionId, { id: result.sessionId, session: { header: {} } })
+      return result
+    }
+    const remote = h.app.root.get('ktRewind')
+
+    const optionsResult = await remote.handoffOptions('session-cold')
+    assert.equal(optionsResult.ok, true, optionsResult.error)
+    const info = JSON.parse(optionsResult.json)
+    assert.deepEqual(info.presets.map(p => p.id), ['engineer', 'reviewer'])
+    assert.equal(info.current.agentPreset, 'engineer')
+    assert.equal(info.current.provider, 'test-provider')
+    assert.equal(info.current.model, 'test-model')
+    assert.equal(info.models.groups[0].models[0].reasoning.defaultEffort, 'medium')
+    assert.equal(info.current.teamEnabled, false)
+    assert.equal(info.teamAvailable, true)
+
+    // 默认交接（不传 options）也要带入来源会话的预设/模型/当前团队状态
+    const defaults = await remote.handoffSession('session-cold', '继续')
+    assert.equal(defaults.ok, true, defaults.error)
+    let calls = h.sessionController.calls
+    assert.deepEqual(calls[0], { kind: 'create', request: { workspaceId: 'ws-1', agentPreset: 'engineer' } })
+    assert.equal(calls[1].kind, 'selectModel')
+    assert.equal(calls[1].request.provider, 'test-provider')
+    assert.equal(calls[1].request.model, 'test-model')
+    assert.deepEqual(agentTeams.enabledCalls[0], { id: 'session-new-1', enabled: false })
+
+    // 显式选择预设/模型/effort/团队协作
+    const chosen = await remote.handoffSessionWithOptions('session-cold', '', JSON.stringify({
+      agentPreset: 'reviewer', provider: 'test-provider', model: 'other-model', reasoningEffort: 'high', teamEnabled: true,
+    }))
+    assert.equal(chosen.ok, true, chosen.error)
+    calls = h.sessionController.calls
+    const createCall = calls.find(call => call.kind === 'create' && call.request.agentPreset === 'reviewer')
+    assert.ok(createCall, 'create 使用选择的 preset')
+    const selectCall = calls.filter(call => call.kind === 'selectModel').at(-1)
+    assert.deepEqual(selectCall.request, { sessionId: 'session-new-2', provider: 'test-provider', model: 'other-model', reasoningEffort: 'high' })
+    assert.deepEqual(agentTeams.enabledCalls.at(-1), { id: 'session-new-2', enabled: true })
+
+    const bad = await remote.handoffSessionWithOptions('session-cold', '', '{bad json')
+    assert.equal(bad.ok, false)
+    assert.match(bad.error, /交接选项格式错误/u)
   })
 })

@@ -19,7 +19,9 @@ import {
   redactSecrets,
   transcriptFromEvents,
   truncateChars,
+  currentSurfaceSeqs,
 } from './handoff.mjs'
+import { buildPreservationAppendix, collectPreservationFromEvents } from './preservation.mjs'
 
 const SUMMARY_TIMEOUT_MS = 60_000
 const MAX_FOCUS_CHARS = 2_000
@@ -52,6 +54,161 @@ export function createHandoffHost(deps) {
       return ctx.get?.('sessions')?.get?.(id)
     } catch {
       return undefined
+    }
+  }
+
+  /** 取会话对应的 live Agent（不存在返回 undefined）。 */
+  const liveAgentOf = (id) => {
+    try { return ctx.get?.('agents')?.get?.(id) } catch { return undefined }
+  }
+
+  /** 取 agentPresets 服务（不可用返回 undefined）。 */
+  const presetServiceOf = () => {
+    try { return ctx.get?.('agentPresets') } catch { return undefined }
+  }
+
+  /** 取 agentTeams 服务（不可用返回 undefined）。 */
+  const teamServiceOf = () => {
+    try { return ctx.get?.('agentTeams') } catch { return undefined }
+  }
+
+  /** 当前会话的 agent 预设（live 记录 → header → 日志里的 agent-preset/selected）。 */
+  function currentPresetOf({ session, header, events }) {
+    const service = presetServiceOf()
+    if (session && service && typeof service.presetForSession === 'function') {
+      try {
+        const preset = service.presetForSession(session)
+        if (typeof preset === 'string' && preset !== '') return preset
+      } catch { /* fallthrough */ }
+    }
+    if (typeof header?.agentPreset === 'string' && header.agentPreset !== '') return header.agentPreset
+    for (let index = (events?.length ?? 0) - 1; index >= 0; index -= 1) {
+      const event = events[index]
+      if (event?.type === 'agent-preset/selected' && typeof event.data?.agentPreset === 'string' && event.data.agentPreset !== '') return event.data.agentPreset
+    }
+    return undefined
+  }
+
+  /** 当前会话的模型/推理等级（live Agent → 日志 model/selection → 默认模型）。 */
+  function currentModelOf({ agent, events }) {
+    try {
+      const selected = agent?.model?.current?.()
+      if (selected && typeof selected.provider === 'string' && typeof selected.model === 'string') {
+        return { provider: selected.provider, model: selected.model, ...(typeof selected.reasoningEffort === 'string' && selected.reasoningEffort !== '' ? { reasoningEffort: selected.reasoningEffort } : {}) }
+      }
+    } catch { /* fallthrough */ }
+    for (let index = (events?.length ?? 0) - 1; index >= 0; index -= 1) {
+      const event = events[index]
+      if (event?.type === 'model/selection' && typeof event.data?.provider === 'string' && typeof event.data?.model === 'string') {
+        return { provider: event.data.provider, model: event.data.model, ...(typeof event.data.reasoningEffort === 'string' && event.data.reasoningEffort !== '' ? { reasoningEffort: event.data.reasoningEffort } : {}) }
+      }
+      if (event?.type === 'assistant/message') {
+        const source = event.data?.message?.source
+        if (typeof source?.provider === 'string' && typeof source?.model === 'string') {
+          return { provider: source.provider, model: source.model }
+        }
+      }
+    }
+    try {
+      const fallback = ctx.get?.('agentDefaultModel')?.currentSelection?.()
+      if (fallback && typeof fallback.provider === 'string' && typeof fallback.model === 'string') {
+        return { provider: fallback.provider, model: fallback.model, ...(typeof fallback.reasoningEffort === 'string' && fallback.reasoningEffort !== '' ? { reasoningEffort: fallback.reasoningEffort } : {}) }
+      }
+    } catch { /* 无默认模型 */ }
+    return undefined
+  }
+
+  /** 当前会话是否开启团队协作（live agentTeams 投影 → 日志里最后的 team/mode）。 */
+  function currentTeamOf({ agent, events }) {
+    const service = teamServiceOf()
+    if (agent && service && typeof service.isEnabled === 'function') {
+      try { return service.isEnabled(agent) === true } catch { /* fallthrough */ }
+    }
+    for (let index = (events?.length ?? 0) - 1; index >= 0; index -= 1) {
+      const event = events[index]
+      if (event?.type === 'team/mode') return event.data?.enabled === true
+    }
+    return false
+  }
+
+  /** 模型目录（优先 modelController.catalog；退化为 llm 的 provider/model 列表）。 */
+  async function modelCatalogOf() {
+    try {
+      const controller = ctx.get?.('modelController')
+      if (controller && typeof controller.catalog === 'function') return await controller.catalog()
+    } catch { /* fallthrough */ }
+    const llm = ctx.get?.('llm')
+    const groups = []
+    if (llm && typeof llm.listProviders === 'function') {
+      for (const provider of llm.listProviders()) {
+        try {
+          const models = typeof llm.listModels === 'function' ? await llm.listModels(provider.id) : []
+          groups.push({
+            id: provider.id,
+            name: provider.name ?? provider.id,
+            models: models.map(model => ({
+              id: model.id,
+              name: model.name ?? model.id,
+              ...(typeof model.description === 'string' ? { description: model.description } : {}),
+              ...(model.reasoning !== undefined ? { reasoning: model.reasoning } : {}),
+            })),
+          })
+        } catch { /* 跳过加载失败的 provider */ }
+      }
+    }
+    return { groups, default: undefined }
+  }
+
+  /** agent 预设列表（不可用时为空）。 */
+  async function presetListOf() {
+    const service = presetServiceOf()
+    if (!service || typeof service.list !== 'function') return []
+    try {
+      const rows = await service.list()
+      const defaultId = typeof service.defaultId === 'string' ? service.defaultId : undefined
+      return rows.map(row => ({
+        id: row.id,
+        ...(typeof row.name === 'string' && row.name !== '' ? { name: row.name } : {}),
+        ...(typeof row.description === 'string' && row.description !== '' ? { description: row.description } : {}),
+        ...(defaultId !== undefined && row.id === defaultId ? { isDefault: true } : {}),
+        ...(row.broken !== undefined ? { broken: true } : {}),
+      }))
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * 解析本次交接新会话的目标配置：用户选择的字段优先，未选的从来源会话当前选择带入。
+   * @param {{options?: any, session?: any, header?: any, events?: any[], agent?: any}} input - 输入。
+   * @returns {{agentPreset?: string, provider?: string, model?: string, reasoningEffort?: string, teamEnabled: boolean, explicitPreset: boolean}} 目标配置。
+   */
+  function resolveTargetOptions({ options, session, header, events, agent }) {
+    const requested = options !== null && typeof options === 'object' ? options : {}
+    const presets = presetServiceOf()
+    let defaultPreset = currentPresetOf({ session, header, events })
+    if (defaultPreset === undefined && presets && typeof presets.defaultId === 'string') defaultPreset = presets.defaultId
+    const defaultModel = currentModelOf({ agent, events })
+    const requestedPreset = typeof requested.agentPreset === 'string' && requested.agentPreset.trim() !== '' ? requested.agentPreset.trim() : undefined
+    const requestedProvider = typeof requested.provider === 'string' && requested.provider !== '' ? requested.provider : undefined
+    const requestedModel = typeof requested.model === 'string' && requested.model !== '' ? requested.model : undefined
+    const provider = requestedProvider ?? defaultModel?.provider
+    const model = requestedModel ?? defaultModel?.model
+    let reasoningEffort
+    if (requestedProvider !== undefined || requestedModel !== undefined) {
+      if (typeof requested.reasoningEffort === 'string' && requested.reasoningEffort !== '') reasoningEffort = requested.reasoningEffort
+    } else if (typeof requested.reasoningEffort === 'string' && requested.reasoningEffort !== '') {
+      reasoningEffort = requested.reasoningEffort
+    } else if (defaultModel?.reasoningEffort !== undefined) {
+      reasoningEffort = defaultModel.reasoningEffort
+    }
+    const teamEnabled = typeof requested.teamEnabled === 'boolean' ? requested.teamEnabled : currentTeamOf({ agent, events })
+    return {
+      ...(requestedPreset !== undefined ? { agentPreset: requestedPreset } : defaultPreset !== undefined ? { agentPreset: defaultPreset } : {}),
+      ...(provider !== undefined && model !== undefined ? { provider, model } : {}),
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      teamEnabled,
+      explicitPreset: requestedPreset !== undefined,
     }
   }
 
@@ -97,7 +254,7 @@ export function createHandoffHost(deps) {
   }
 
   /** 默认模型单次调用生成交接摘要。 */
-  async function summarize({ title, transcript, focus, timeoutMs = SUMMARY_TIMEOUT_MS }) {
+  async function summarize({ title, transcript, focus, preservationAppendix, timeoutMs = SUMMARY_TIMEOUT_MS }) {
     const llm = ctx.get('llm')
     const defaults = ctx.get('agentDefaultModel')
     if (llm === undefined || typeof llm.prepareCall !== 'function') throw new Error('LLM 服务不可用')
@@ -108,7 +265,7 @@ export function createHandoffHost(deps) {
       || typeof selection.model !== 'string' || selection.model === '') {
       throw new Error('默认模型未配置（provider/model 为空）')
     }
-    const { system, user } = buildHandoffSummaryPrompt({ title, transcript, focus })
+    const { system, user } = buildHandoffSummaryPrompt({ title, transcript, focus, preservationAppendix })
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(new Error('交接摘要超时')), timeoutMs)
     timer.unref?.()
@@ -135,16 +292,14 @@ export function createHandoffHost(deps) {
         .map(block => block.text)
         .join('')
         .trim()
-      if (text === '') {
-        if (finish && (finish.kind === 'error' || finish.kind === 'aborted')) {
-          const failure = finish.failure ?? {}
-          const detail = [typeof failure.code === 'string' ? failure.code : '', typeof failure.message === 'string' ? failure.message : '']
-            .filter(part => part !== '')
-            .join(' — ')
-          throw new Error(`模型调用失败（${finish.kind}${detail !== '' ? `：${detail}` : ''}）`)
-        }
-        throw new Error(`模型返回空摘要（finish: ${finish && typeof finish.kind === 'string' ? finish.kind : 'unknown'}）`)
+      if (finish && (finish.kind === 'error' || finish.kind === 'aborted' || finish.kind === 'max-tokens')) {
+        const failure = finish.failure ?? {}
+        const detail = [typeof failure.code === 'string' ? failure.code : '', typeof failure.message === 'string' ? failure.message : '']
+          .filter(part => part !== '')
+          .join(' — ')
+        throw new Error(`模型调用失败（${finish.kind}${detail !== '' ? `：${detail}` : ''}）`)
       }
+      if (text === '') throw new Error(`模型返回空摘要（finish: ${finish && typeof finish.kind === 'string' ? finish.kind : 'unknown'}）`)
       return text
     } finally {
       clearTimeout(timer)
@@ -152,7 +307,7 @@ export function createHandoffHost(deps) {
   }
 
   /** 在来源会话所在 workspace 新建普通会话并发送首条消息。 */
-  async function createHandoffSession({ sourceHeader, sourceSessionId, title, firstMessage }) {
+  async function createHandoffSession({ sourceHeader, sourceSessionId, title, firstMessage, options }) {
     const controller = ctx.get('sessionController')
     if (controller === undefined || typeof controller.create !== 'function') {
       throw new Error('sessionController 服务不可用，无法创建新会话')
@@ -171,23 +326,76 @@ export function createHandoffHost(deps) {
     const request = {}
     if (workspaceId !== undefined) request.workspaceId = workspaceId
     else if (typeof sourceHeader?.cwd === 'string' && sourceHeader.cwd !== '') request.cwd = sourceHeader.cwd
-    const preset = typeof sourceHeader?.agentPreset === 'string' && sourceHeader.agentPreset !== '' ? sourceHeader.agentPreset : undefined
+    const preset = typeof options?.agentPreset === 'string' && options.agentPreset !== ''
+      ? options.agentPreset
+      : (typeof sourceHeader?.agentPreset === 'string' && sourceHeader.agentPreset !== '' ? sourceHeader.agentPreset : undefined)
+    // 先校验模型/推理等级（不创建空白会话）：provider/model 必须可解析，effort 必须被模型支持。
+    if (options?.provider !== undefined && options?.model !== undefined) {
+      const llm = ctx.get('llm')
+      if (llm && typeof llm.resolveCallConfig === 'function') {
+        try {
+          await llm.resolveCallConfig({
+            provider: options.provider,
+            model: options.model,
+            ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
+          })
+        } catch (error) {
+          throw new Error(`模型/推理等级不可用：${messageOf(error)}`)
+        }
+      }
+    }
     let created
+    let presetFallback = false
     try {
       created = await controller.create(preset === undefined ? request : { ...request, agentPreset: preset })
     } catch (error) {
-      if (preset === undefined) throw error
-      // 预设可能已失效：按默认预设重试一次
+      if (preset === undefined || options?.explicitPreset === true) {
+        throw new Error(`创建新会话失败${preset !== undefined ? `（agent 预设 ${preset}）` : ''}：${messageOf(error)}`)
+      }
+      // 继承来的预设可能已失效：按默认预设重试一次
       created = await controller.create(request)
+      presetFallback = true
     }
     const newId = String(created?.sessionId ?? '')
     if (newId === '') throw new Error('sessionController.create 未返回 sessionId')
     let warning = ''
+    if (presetFallback) warning = `原会话的 agent 预设「${preset}」不可用，已使用默认预设`
+    if (preset !== undefined && presetFallback === false && typeof created?.agentPreset === 'string' && created.agentPreset !== preset) {
+      warning = `新会话实际使用的 agent 预设为「${created.agentPreset}」，与选择的「${preset}」不同`
+    }
+    // 选定模型与推理等级（在首条消息发送之前生效；失败则中止，不把消息发给错误模型）。
+    if (options?.provider !== undefined && options?.model !== undefined) {
+      if (typeof controller.selectModel !== 'function') throw new Error('sessionController.selectModel 不可用，无法设置模型')
+      try {
+        await controller.selectModel({
+          sessionId: newId,
+          provider: options.provider,
+          model: options.model,
+          ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
+        })
+      } catch (error) {
+        throw new Error(`设置新会话模型/推理等级失败：${messageOf(error)}`)
+      }
+    }
+    // 团队协作开关（新会话默认关闭；在首条消息前按选择显式设置 true/false）。
+    if (typeof options?.teamEnabled === 'boolean') {
+      const teamService = teamServiceOf()
+      const createdAgent = liveAgentOf(newId)
+      if (teamService && typeof teamService.setEnabled === 'function' && createdAgent !== undefined) {
+        try {
+          await teamService.setEnabled(createdAgent, options.teamEnabled)
+        } catch (error) {
+          throw new Error(`设置新会话团队协作失败：${messageOf(error)}`)
+        }
+      } else if (options.teamEnabled === true) {
+        throw new Error('团队协作服务不可用，无法开启团队协作')
+      }
+    }
     if (typeof controller.rename === 'function') {
       try {
         await controller.rename({ sessionId: newId, title })
       } catch (error) {
-        warning = `新会话标题写入失败（${messageOf(error)}），会话已创建`
+        warning = `${warning !== '' ? `${warning}；` : ''}新会话标题写入失败（${messageOf(error)}），会话已创建`
       }
     }
     const signal = new AbortController().signal
@@ -198,6 +406,39 @@ export function createHandoffHost(deps) {
       content: [{ type: 'text', text: firstMessage }],
     }, signal)
     return { sessionId: newId, title, warning }
+  }
+
+  /** 读取交接对话框所需选项 + 来源会话当前选择（预设/模型/推理等级/团队协作）。 */
+  async function handoffOptions(sessionId) {
+    try {
+      const source = await resolveSource(sessionId)
+      const originCheck = checkHandoffSourceHeader(source.header)
+      if (!originCheck.ok) return { ok: false, error: originCheck.error }
+      const live = liveSessionOf(String(sessionId))
+      const agent = liveAgentOf(String(sessionId))
+      const [presets, catalog] = await Promise.all([presetListOf(), modelCatalogOf()])
+      const currentModel = currentModelOf({ agent, events: source.events }) ?? (catalog.default && typeof catalog.default.provider === 'string' ? catalog.default : undefined)
+      let currentPreset = currentPresetOf({ session: live, header: source.header, events: source.events })
+      if (currentPreset === undefined) currentPreset = presets.find(preset => preset.isDefault === true)?.id
+      const teamService = teamServiceOf()
+      return {
+        ok: true,
+        json: JSON.stringify({
+          presets,
+          models: { groups: Array.isArray(catalog.groups) ? catalog.groups : [], default: catalog.default ?? null },
+          current: {
+            ...(currentPreset === undefined ? {} : { agentPreset: currentPreset }),
+            ...(currentModel?.provider !== undefined ? { provider: currentModel.provider } : {}),
+            ...(currentModel?.model !== undefined ? { model: currentModel.model } : {}),
+            ...(currentModel?.reasoningEffort !== undefined ? { reasoningEffort: currentModel.reasoningEffort } : {}),
+            teamEnabled: currentTeamOf({ agent, events: source.events }) === true,
+          },
+          teamAvailable: !!(teamService && typeof teamService.setEnabled === 'function'),
+        }),
+      }
+    } catch (error) {
+      return { ok: false, error: messageOf(error) }
+    }
   }
 
   /** 向来源会话追加仅日志的自动打开提示（失败只警告，不影响已创建的会话）。 */
@@ -236,11 +477,25 @@ export function createHandoffHost(deps) {
     }
     const title = normalizeRequestedTitle(input?.requestedTitle) ?? composeHandoffTitle(sourceTitle, Date.now())
     try {
+      const sourceSessionIdForOptions = String(input?.sourceSessionId ?? '')
+      const liveForOptions = liveSessionOf(sourceSessionIdForOptions)
+      const liveAgentForOptions = liveAgentOf(sourceSessionIdForOptions)
+      const optionEvents = liveForOptions !== undefined
+        ? eventsOf(liveForOptions)
+        : (input?.sourceSession !== undefined && input?.sourceSession !== null ? eventsOf(input.sourceSession) : [])
+      const targetOptions = resolveTargetOptions({
+        options: input?.options,
+        session: liveForOptions ?? input?.sourceSession,
+        header: input?.sourceHeader ?? liveForOptions?.header ?? input?.sourceSession?.header,
+        events: optionEvents,
+        agent: liveAgentForOptions,
+      })
       const created = await createHandoffSession({
         sourceHeader: input?.sourceHeader,
-        sourceSessionId: String(input?.sourceSessionId ?? ''),
+        sourceSessionId: sourceSessionIdForOptions,
         title,
         firstMessage: composed.text,
+        options: targetOptions,
       })
       const warningParts = []
       if (composed.truncated) warningParts.push(`交接正文超过上限（${live.handoffMaxBytes} 字节），已截断`)
@@ -285,18 +540,33 @@ export function createHandoffHost(deps) {
       const source = await resolveSource(sessionId)
       const originCheck = checkHandoffSourceHeader(source.header)
       if (!originCheck.ok) return { ok: false, error: originCheck.error }
-      const transcript = transcriptFromEvents(source.events, { maxChars: HANDOFF_MAX_INPUT_CHARS })
+      const sourceLiveForOptions = liveSessionOf(sessionId)
+      const sourceAgentForOptions = liveAgentOf(sessionId)
+      const targetOptions = resolveTargetOptions({
+        options: input?.options,
+        session: sourceLiveForOptions,
+        header: source.header,
+        events: source.events,
+        agent: sourceAgentForOptions,
+      })
+      const surfaceSeqs = currentSurfaceSeqs(source.events)
+      const transcript = transcriptFromEvents(source.events, { maxChars: HANDOFF_MAX_INPUT_CHARS, surfaceSeqs })
       if (transcript.trim() === '') return { ok: false, error: '来源会话没有可交接的对话内容' }
+      const preservation = collectPreservationFromEvents(source.events, surfaceSeqs)
+      const preservationAppendix = buildPreservationAppendix(preservation)
       const sourceTitle = source.title
       let handoffText
       let warning = ''
       try {
-        const summary = await summarize({ title: sourceTitle, transcript, focus })
+        const summary = await summarize({ title: sourceTitle, transcript, focus, preservationAppendix })
         handoffText = redactSecrets(summary)
       } catch (error) {
         warning = `自动摘要失败，已降级为最近对话节选（${messageOf(error)}）`
-        handoffText = redactSecrets(buildFallbackHandoff({ title: sourceTitle, transcript, focus, maxChars: 6_000 }))
+        handoffText = redactSecrets(buildFallbackHandoff({ title: sourceTitle, transcript, focus, maxChars: 6_000, preservationAppendix }))
       }
+      // 引擎兜底：模型漏写的确定性保留项（规则/用户点名项）补在最前面，防止被字节截断从尾部裁掉。
+      const missingPreservation = buildPreservationAppendix(preservation, { existingText: handoffText })
+      if (missingPreservation !== '') handoffText = `${missingPreservation}\n\n${handoffText}`
       const sourceLive = liveSessionOf(sessionId)
       const result = await handoffWithContent({
         handoff: handoffText,
@@ -305,6 +575,7 @@ export function createHandoffHost(deps) {
         sourceHeader: source.header,
         sourceSessionId: sessionId,
         requestedTitle: composeHandoffTitle(sourceTitle, Date.now()),
+        options: targetOptions,
         notifySourceSession: input?.notifySource === true ? sourceLive : undefined,
       })
       if (!result.ok) return result
@@ -352,5 +623,5 @@ export function createHandoffHost(deps) {
     }
   }
 
-  return { resolveSource, summarize, createHandoffSession, handoffWithContent, handoffFromSource, toolHandoff, notifySource }
+  return { resolveSource, summarize, createHandoffSession, handoffWithContent, handoffFromSource, handoffOptions, toolHandoff, notifySource }
 }

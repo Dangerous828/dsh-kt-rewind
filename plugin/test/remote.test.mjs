@@ -21,10 +21,10 @@ import {
 const SESSION_ID = 'session-under-test'
 
 describe('lib/wire.mjs 与 typert.host.mjs 契约', () => {
-  it('10 个描述符 id/service/namespace/参数 wire 名/strict codec 符合契约', () => {
+  it('12 个描述符 id/service/namespace/参数 wire 名/strict codec 符合契约', () => {
     assert.deepEqual(REWIND_INVOCATIONS.map(item => item.method), [
       'listCheckpoints', 'rewindTo', 'deleteMessage', 'deleteTurn', 'withdrawMessage', 'undo',
-      'handoffSession', 'tidyGet', 'tidySavePolicy', 'tidyCall',
+      'handoffSession', 'handoffOptions', 'handoffSessionWithOptions', 'tidyGet', 'tidySavePolicy', 'tidyCall',
     ])
     for (const item of REWIND_INVOCATIONS) {
       assert.equal(item.service, 'ktRewind')

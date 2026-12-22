@@ -1,8 +1,9 @@
 // test/handoff.test.mjs — lib/handoff.mjs 纯函数。
 
-import { describe, it } from 'node:test'
+import { describe, it, test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  currentSurfaceSeqs,
   HANDOFF_DEFAULT_MAX_BYTES,
   buildFallbackHandoff,
   buildHandoffSummaryPrompt,
@@ -147,4 +148,19 @@ describe('prompt / fallback / first message / title', () => {
     assert.equal(checkHandoffSourceHeader({ origin: 'side' }).ok, false)
     assert.equal(checkHandoffSourceHeader({ origin: 'subagent' }).ok, false)
   })
+})
+
+test('currentSurfaceSeqs + surfaceSeqs 过滤：被回退/删除隐藏的消息不进入交接摘要', () => {
+  const events = [
+    { type: 'user/message', seq: 1, surfaceOp: 'append', data: { role: 'user', content: [{ type: 'text', text: '被删掉的内容' }], source: { kind: 'user' } } },
+    { type: 'assistant/message', seq: 2, surfaceOp: 'append', data: { message: { content: [{ type: 'text', text: '被删掉的回复' }] } } },
+    { type: 'user/message', seq: 3, surfaceOp: 'append', data: { role: 'user', content: [{ type: 'text', text: '保留的问题' }], source: { kind: 'user' } } },
+    { type: 'user/message', seq: 4, surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 }, data: { role: 'user', content: [{ type: 'text', text: '已回退' }], source: { kind: 'plugin:kt-rewind' } } },
+  ]
+  const surfaceSeqs = currentSurfaceSeqs(events)
+  assert.deepEqual(surfaceSeqs, [4, 3])
+  const transcript = transcriptFromEvents(events, { surfaceSeqs })
+  assert.equal(transcript.includes('保留的问题'), true)
+  assert.equal(transcript.includes('被删掉的内容'), false)
+  assert.equal(transcript.includes('已回退'), false)
 })

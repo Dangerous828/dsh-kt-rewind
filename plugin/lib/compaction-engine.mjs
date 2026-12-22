@@ -6,6 +6,7 @@
 // 关闭时原样调用原生 summarize。原生自动压缩、溢出恢复与 /compact 都走这个钩子。
 
 import { summarizeEngineWithGuide } from './compaction-host.mjs'
+import { pruneOldToolResults } from './tool-prune.mjs'
 
 const PATCH_MARK = Symbol.for('dsh-kt-rewind.compaction-engine-patch')
 
@@ -27,7 +28,7 @@ export function discoverCompactionEngines(ctx) {
         let engine
         try { engine = fiber?.ctx?.get?.('compaction') } catch { engine = undefined }
         if (!engine || seen.has(engine)) continue
-        if (typeof engine.summarize !== 'function' || typeof engine.compactNow !== 'function') continue
+        if (typeof engine.summarize !== 'function') continue
         seen.add(engine)
         found.push(engine)
       }
@@ -110,12 +111,61 @@ export function buildThresholdAdjustedConfig(config, percent) {
  * @returns {{sync: () => number, restore: () => void, count: () => number, dispose: () => void}} 控制句柄。
  */
 export function installCompactionOverride({ ctx, getLive, dataDirOf, warn }) {
-  /** @type {Map<any, {original: any, wrapper: any, hadOwn: boolean}>} */
+  /** @type {Map<any, any>} */
   const patched = new Map()
+  let tokenMeterRef
+
+  function getTokenMeter() {
+    if (tokenMeterRef !== undefined && typeof tokenMeterRef.estimateMessage === 'function') return tokenMeterRef
+    try {
+      const candidate = ctx.get?.('tokenMeter')
+      if (candidate !== undefined && typeof candidate.estimateMessage === 'function') tokenMeterRef = candidate
+    } catch { /* 不可用 */ }
+    return typeof tokenMeterRef?.estimateMessage === 'function' ? tokenMeterRef : undefined
+  }
+
+  function pruneAfterCompaction(engine, session) {
+    if (getLive().compactReplaceNative !== true) return
+    if (session === undefined || session === null) return
+    let meter
+    try { meter = engine?.ctx?.get?.('tokenMeter') ?? getTokenMeter() } catch { meter = getTokenMeter() }
+    if (meter === undefined) return
+    try {
+      const result = pruneOldToolResults({ session, tokenMeter: meter, force: true, warn })
+      if (result.pruned > 0) warn(`kt-rewind: cleared ${result.pruned} old tool outputs (${result.charsRemoved} chars) after compaction`)
+    } catch (error) {
+      warn(`kt-rewind: post-compaction tool prune failed: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
+    }
+  }
+
+  function wrapCompactionMethod(engine, methodName, methodPatches) {
+    const original = engine[methodName]
+    if (typeof original !== 'function') return
+    const hadOwn = Object.prototype.hasOwnProperty.call(engine, methodName)
+    const wrapped = async function (...args) {
+      const result = await original.apply(this, args)
+      if (!(methodName === 'compactNow' && result === null)) {
+        let session
+        for (const arg of args) {
+          if (arg !== null && typeof arg === 'object' && arg.session !== undefined) { session = arg.session; break }
+        }
+        pruneAfterCompaction(this, session)
+      }
+      return result
+    }
+    engine[methodName] = wrapped
+    methodPatches.push({ methodName, original, wrapped, hadOwn })
+  }
 
   function sync() {
     for (const engine of discoverCompactionEngines(ctx)) {
       if (patched.has(engine) || engine[PATCH_MARK] !== undefined) continue
+      if (tokenMeterRef === undefined) {
+        try {
+          const meter = engine?.ctx?.get?.('tokenMeter')
+          if (meter !== undefined && typeof meter.estimateMessage === 'function') tokenMeterRef = meter
+        } catch { /* tokenMeter 需由引擎上下文注入；不可读时留待后续 */ }
+      }
       const hadOwn = Object.prototype.hasOwnProperty.call(engine, 'summarize')
       const original = engine.summarize
       if (typeof original !== 'function') continue
@@ -165,11 +215,29 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn }) {
       } catch (error) {
         warn(`kt-rewind: wrap compaction config failed: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
       }
+      const methodPatches = []
       try {
         engine.summarize = wrapper
         engine[PATCH_MARK] = wrapper
-        patched.set(engine, { original, wrapper, hadOwn, configDescriptor, configOverridden })
+        wrapCompactionMethod(engine, 'compactRegion', methodPatches)
+        wrapCompactionMethod(engine, 'compactNow', methodPatches)
+        patched.set(engine, { original, wrapper, hadOwn, configDescriptor, configOverridden, methodPatches })
       } catch (error) {
+        try {
+          if (engine.summarize === wrapper) {
+            if (hadOwn) engine.summarize = original
+            else delete engine.summarize
+          }
+          if (engine[PATCH_MARK] === wrapper) delete engine[PATCH_MARK]
+        } catch { /* noop */ }
+        for (const patch of methodPatches) {
+          try {
+            if (engine[patch.methodName] === patch.wrapped) {
+              if (patch.hadOwn) engine[patch.methodName] = patch.original
+              else delete engine[patch.methodName]
+            }
+          } catch { /* noop */ }
+        }
         if (configOverridden) {
           try {
             if (configDescriptor !== undefined) Object.defineProperty(engine, 'config', configDescriptor)
@@ -191,6 +259,14 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn }) {
           if (entry.configOverridden) {
             if (entry.configDescriptor !== undefined) Object.defineProperty(engine, 'config', entry.configDescriptor)
             else delete engine.config
+          }
+          for (const patch of entry.methodPatches ?? []) {
+            try {
+              if (engine[patch.methodName] === patch.wrapped) {
+                if (patch.hadOwn) engine[patch.methodName] = patch.original
+                else delete engine[patch.methodName]
+              }
+            } catch { /* noop */ }
           }
           delete engine[PATCH_MARK]
         }
@@ -216,12 +292,31 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn }) {
   } catch {
     disposeService = undefined
   }
+  let disposePreStep
+  try {
+    disposePreStep = ctx.on('agent/pre-step', async (payload, next) => {
+      try {
+        const session = payload?.agent?.session
+        const meter = getTokenMeter()
+        if (getLive().compactReplaceNative === true && session !== undefined && session !== null && meter !== undefined) {
+          const result = pruneOldToolResults({ session, tokenMeter: meter, force: false, warn })
+          if (result.pruned > 0) warn(`kt-rewind: cleared ${result.pruned} old tool outputs (${result.charsRemoved} chars) before step`)
+        }
+      } catch (error) {
+        warn(`kt-rewind: pre-step tool prune failed: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
+      }
+      return typeof next === 'function' ? next() : undefined
+    }, { prepend: true })
+  } catch {
+    disposePreStep = undefined
+  }
   let disposed = false
   const dispose = () => {
     if (disposed) return
     disposed = true
     for (const timer of timers) clearTimeout(timer)
     try { disposeService?.() } catch { /* noop */ }
+    try { disposePreStep?.() } catch { /* noop */ }
     restore()
   }
   try {
@@ -229,5 +324,5 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn }) {
   } catch {
     // 测试/精简上下文没有 effect：调用方仍可手动 dispose
   }
-  return { sync, restore, count: () => patched.size, dispose }
+  return { sync, restore, count: () => patched.size, dispose, getTokenMeter }
 }
