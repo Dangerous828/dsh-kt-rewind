@@ -55,32 +55,101 @@ export function buildEngineCompactionInstruction(guide) {
 }
 
 /**
- * 解析原生压缩器本次应使用的 provider/model（与 BasicCompactionEngine 的顺序对齐：显式配置 → 最新请求头 → agent options → 默认模型选择）。
+ * 从完整事件日志里取最近一条助手消息记录的 provider/model（对齐宿主 answeredRoute 投影的用途）。
+ * @param {any} agent - agent。
+ * @returns {{provider: string, model: string} | undefined} 路由。
+ */
+function answeredRouteOf(agent) {
+  try {
+    const events = typeof agent?.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents() : []
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index]
+      if (event?.type !== 'assistant/message') continue
+      const source = event.data?.message?.source
+      const route = completeRouteOf(source?.provider, source?.model)
+      if (route !== undefined) return route
+    }
+  } catch {
+    // 事件快照不可用时继续走后续回退
+  }
+  return undefined
+}
+
+/**
+ * @param {unknown} provider - provider。
+ * @param {unknown} model - model。
+ * @returns {{provider: string, model: string} | undefined} 完整路由。
+ */
+function completeRouteOf(provider, model) {
+  return typeof provider === 'string' && provider !== '' && typeof model === 'string' && model !== ''
+    ? { provider, model }
+    : undefined
+}
+
+/**
+ * 解析原生压缩器的摘要路由与输出上限：与 BasicCompactionEngine 对齐——
+ * 会话目标路由（最近助手消息 → 最新请求头 → agent options → 默认模型选择），
+ * 再按 modelPolicies 中匹配该目标的策略取 summarizationProvider/Model/maxTokens，最后用顶层配置兜底。
  * @param {any} ctx - 插件上下文（fallback 取默认模型）。
+ * @param {any} engine - 原生 BasicCompactionEngine 实例。
+ * @param {any} agent - agent。
+ * @returns {{provider: string, model: string, maxTokens: number} | undefined} 策略。
+ */
+export function resolveEnginePolicy(ctx, engine, agent) {
+  const config = engine?.config ?? {}
+  let header
+  try { header = agent?.session?.requestHeader?.() } catch { header = undefined }
+  let defaultSelection
+  try {
+    const defaults = ctx.get('agentDefaultModel')
+    defaultSelection = typeof defaults?.currentSelection === 'function' ? defaults.currentSelection() : undefined
+  } catch {
+    defaultSelection = undefined
+  }
+  const conversationRoute = answeredRouteOf(agent)
+    ?? completeRouteOf(header?.config?.provider, header?.config?.model)
+    ?? completeRouteOf(agent?.options?.provider, agent?.options?.model)
+    ?? completeRouteOf(defaultSelection?.provider, defaultSelection?.model)
+  const override = conversationRoute !== undefined && Array.isArray(config.modelPolicies)
+    ? config.modelPolicies.find(policy => policy !== null && typeof policy === 'object'
+      && policy.provider === conversationRoute.provider && policy.model === conversationRoute.model)
+    : undefined
+  const configured = completeRouteOf(override?.summarizationProvider, override?.summarizationModel)
+    ?? completeRouteOf(config.summarizationProvider, config.summarizationModel)
+  const route = configured ?? conversationRoute
+  if (route === undefined) return undefined
+  const configuredMax = Number(override?.maxTokens ?? config.maxTokens)
+  const maxTokens = Number.isFinite(configuredMax) && configuredMax > 0 ? Math.min(Math.trunc(configuredMax), 8192) : 8192
+  return { provider: route.provider, model: route.model, maxTokens }
+}
+
+/**
+ * 解析原生压缩器本次应使用的 provider/model（保留旧导出名；内部使用 resolveEnginePolicy）。
+ * @param {any} ctx - 插件上下文。
  * @param {any} engine - 原生 BasicCompactionEngine 实例。
  * @param {any} agent - agent。
  * @returns {{provider: string, model: string} | undefined} 路由。
  */
 export function resolveEngineRoute(ctx, engine, agent) {
-  const config = engine?.config ?? {}
-  const complete = (provider, model) => typeof provider === 'string' && provider !== '' && typeof model === 'string' && model !== ''
-    ? { provider, model }
-    : undefined
-  const configured = complete(config.summarizationProvider, config.summarizationModel)
-  if (configured !== undefined) return configured
-  let header
-  try { header = agent?.session?.requestHeader?.() } catch { header = undefined }
-  const fromHeader = complete(header?.config?.provider, header?.config?.model)
-  if (fromHeader !== undefined) return fromHeader
-  const fromOptions = complete(agent?.options?.provider, agent?.options?.model)
-  if (fromOptions !== undefined) return fromOptions
-  try {
-    const defaults = ctx.get('agentDefaultModel')
-    const selection = typeof defaults?.currentSelection === 'function' ? defaults.currentSelection() : undefined
-    const fromDefault = complete(selection?.provider, selection?.model)
-    if (fromDefault !== undefined) return fromDefault
-  } catch {
-    // 默认模型不可用时返回 undefined，由调用方回退原生摘要
+  const policy = resolveEnginePolicy(ctx, engine, agent)
+  return policy === undefined ? undefined : { provider: policy.provider, model: policy.model }
+}
+
+/**
+ * 把模型流的终止原因转成可读错误（无失败返回 undefined）。
+ * @param {any} finish - BlockAssembler.finish。
+ * @param {string} label - 错误前缀。
+ * @returns {string | undefined} 错误文本。
+ */
+function finishFailureText(finish, label) {
+  if (!finish || typeof finish !== 'object') return undefined
+  if (finish.kind === 'max-tokens') return `${label}在输出上限处被截断（max-tokens），未修改会话`
+  if (finish.kind === 'error' || finish.kind === 'aborted') {
+    const failure = finish.failure ?? {}
+    const detail = [typeof failure.code === 'string' ? failure.code : '', typeof failure.message === 'string' ? failure.message : '']
+      .filter(part => part !== '')
+      .join(' — ')
+    return `${label}失败（${finish.kind}${detail !== '' ? `：${detail}` : ''}）`
   }
   return undefined
 }
@@ -94,12 +163,12 @@ export function resolveEngineRoute(ctx, engine, agent) {
 export async function summarizeEngineWithGuide({ ctx, engine, input, agent, signal, dataDir, warn }) {
   const guideResult = await readCompactionGuide({ dataDir, warn })
   if (!guideResult.ok) return guideResult
-  const route = resolveEngineRoute(ctx, engine, agent)
-  if (route === undefined) return { ok: false, error: '无法确定压缩使用的 provider/model' }
+  const policy = resolveEnginePolicy(ctx, engine, agent)
+  if (policy === undefined) return { ok: false, error: '无法确定压缩使用的 provider/model' }
+  const route = { provider: policy.provider, model: policy.model }
+  const maxTokens = policy.maxTokens
   const llm = engine?.ctx?.llm ?? ctx.get('llm')
   if (llm === undefined || typeof llm.stream !== 'function') return { ok: false, error: 'LLM stream 不可用' }
-  const configuredMax = Number(engine?.config?.maxTokens)
-  const maxTokens = Number.isFinite(configuredMax) && configuredMax > 0 ? Math.min(Math.trunc(configuredMax), 8192) : 8192
   const messages = [
     ...(Array.isArray(input?.messages) ? input.messages : []),
     { role: 'user', content: [{ type: 'text', text: buildEngineCompactionInstruction(guideResult.guide) }] },
@@ -118,14 +187,8 @@ export async function summarizeEngineWithGuide({ ctx, engine, input, agent, sign
   const assembler = new BlockAssembler()
   for await (const chunk of llm.stream(options)) assembler.push(chunk)
   const finish = assembler.finish
-  if (finish?.kind === 'error' || finish?.kind === 'aborted') {
-    const failure = finish.failure ?? {}
-    const detail = [typeof failure.code === 'string' ? failure.code : '', typeof failure.message === 'string' ? failure.message : '']
-      .filter(part => part !== '')
-      .join(' — ')
-    throw new Error(`guided compaction failed (${finish.kind}${detail !== '' ? `: ${detail}` : ''})`)
-  }
-  if (finish?.kind === 'max-tokens') throw new Error('guided compaction summary truncated at the token cap')
+  const failureText = finishFailureText(finish, 'guide 压缩摘要')
+  if (failureText !== undefined) throw new Error(failureText)
   const rawOutput = assembler.blocks()
   if (rawOutput.some(block => block?.type === 'image')) throw new Error('compaction summary cannot contain image output')
   const summary = rawOutput.filter(block => block?.type === 'text' && typeof block.text === 'string')
@@ -193,19 +256,14 @@ export async function summarizeForCompaction({ ctx, dataDir, transcript, focus, 
         assembler.push(chunk)
       }
       const finish = assembler.finish
+      const failureText = finishFailureText(finish, '压缩模型调用')
+      if (failureText !== undefined) return { ok: false, error: failureText }
       const doc = assembler.blocks()
         .filter(block => block?.type === 'text' && typeof block.text === 'string')
         .map(block => block.text)
         .join('')
         .trim()
       if (doc === '') {
-        if (finish && (finish.kind === 'error' || finish.kind === 'aborted')) {
-          const failure = finish.failure ?? {}
-          const detail = [typeof failure.code === 'string' ? failure.code : '', typeof failure.message === 'string' ? failure.message : '']
-            .filter(part => part !== '')
-            .join(' — ')
-          return { ok: false, error: `模型调用失败（${finish.kind}${detail !== '' ? `：${detail}` : ''}）` }
-        }
         return { ok: false, error: `模型返回空交接文档（finish: ${finish && typeof finish.kind === 'string' ? finish.kind : 'unknown'}）` }
       }
       return { ok: true, doc, guideSource: guideResult.source }

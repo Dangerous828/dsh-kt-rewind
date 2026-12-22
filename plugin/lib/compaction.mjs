@@ -89,35 +89,13 @@ export function evidenceOfEvent(event) {
 }
 
 /**
- * 取中间截断（保留头部 40% + 尾部 60%）。
- * @param {string} text - 原始文本。
- * @param {number} maxChars - 字符上限。
- * @returns {string} 截断后的文本。
- */
-export function truncateMiddle(text, maxChars) {
-  const source = String(text ?? '')
-  const chars = Array.from(source)
-  if (!Number.isFinite(maxChars) || maxChars <= 0) return ''
-  if (chars.length <= maxChars) return source
-  const headBudget = Math.max(0, Math.floor(maxChars * 0.4))
-  const tailBudget = Math.max(0, maxChars - headBudget)
-  const note = `\n\n…（中间省略约 ${chars.length - headBudget - tailBudget} 字符；原始证据仍在会话日志，可用 kt_recall 按 seq 取回）…\n\n`
-  const noteChars = Array.from(note)
-  if (headBudget + tailBudget <= noteChars.length) return truncateChars(source, maxChars)
-  const head = chars.slice(0, Math.max(0, headBudget - Math.ceil(noteChars.length / 2))).join('')
-  const tail = chars.slice(chars.length - Math.max(0, tailBudget - Math.floor(noteChars.length / 2))).join('')
-  return `${head}${note}${tail}`
-}
-
-/**
- * 把被压缩范围的 surface 节点转成带 seq 标记的对话记录（含工具调用/结果摘要；已脱敏）。
+ * 把被压缩范围的 surface 节点转成带 seq 标记的对话记录（含工具调用/结果摘要；已脱敏；不做截断——
+ * 调用方按 COMPACT_MAX_INPUT_CHARS 检查，超限应失败关闭而不是丢掉中间内容）。
  * @param {readonly any[]} events - 会话事件。
  * @param {readonly number[]} seqs - 被压缩的 surface 节点 seq（按 surface 顺序）。
- * @param {{maxChars?: number}} [options] - 选项。
  * @returns {string} 对话记录文本。
  */
-export function transcriptForCompaction(events, seqs, options = {}) {
-  const maxChars = Number.isFinite(options.maxChars) && options.maxChars > 0 ? options.maxChars : COMPACT_MAX_INPUT_CHARS
+export function transcriptForCompaction(events, seqs) {
   const bySeq = new Map()
   for (const event of Array.isArray(events) ? events : []) {
     if (event && Number.isInteger(event.seq)) bySeq.set(event.seq, event)
@@ -130,12 +108,10 @@ export function transcriptForCompaction(events, seqs, options = {}) {
     if (event?.data?.source?.kind === MARKER_SOURCE_KIND) continue
     const evidence = evidenceOfEvent(event)
     if (evidence === null) continue
-    const perLimit = evidence.type === 'tool/result' ? 900 : evidence.type === 'tool/call' ? 500 : 4000
-    const body = truncateChars(redactSecrets(evidence.text), perLimit)
-    entries.push(`### 〔seq:${evidence.seq}〕 ${evidence.role}\n${body}`)
+    entries.push(`### 〔seq:${evidence.seq}〕 ${evidence.role}\n${redactSecrets(evidence.text)}`)
   }
   if (entries.length === 0) return ''
-  return truncateMiddle(entries.join('\n\n'), maxChars)
+  return entries.join('\n\n')
 }
 
 /**
@@ -190,13 +166,14 @@ export function planCompact(events, surface, options = {}) {
     return fail('NOTHING_TO_COMPACT', `当前会话只有 ${totalTurns} 轮，保留最近 ${keepTurns} 轮后没有更早的历史可压缩（可先用 /compact，或稍后再试）`)
   }
   let startIndex = unitIndices[0]
-  // 若之前已压缩过（surface 前部留有旧的压缩交接文档），把它一起纳入压缩范围，避免旧文档越积越多；
-  // 位于旧文档之前的 system/前导上下文仍然保留。
+  // 若之前已压缩过（surface 前部留有旧的压缩交接文档：本插件的 compact 文档，或宿主原生 compact-checkpoint），
+  // 把它一起纳入压缩范围，避免旧文档越积越多；位于旧文档之前的 system/前导上下文仍然保留。
   for (let index = 1; index < startIndex; index += 1) {
     const predecessor = bySeq.get(surface[index])
-    if (predecessor?.type === 'user/message'
-      && predecessor?.data?.source?.kind === COMPACT_SOURCE_KIND
-      && predecessor?.surfaceOp?.op === 'replace') {
+    const sourceKind = predecessor?.data?.source?.kind
+    const ownCompact = sourceKind === COMPACT_SOURCE_KIND && predecessor?.surfaceOp?.op === 'replace'
+    const nativeCompact = sourceKind === 'compact-checkpoint'
+    if (predecessor?.type === 'user/message' && (ownCompact || nativeCompact)) {
       startIndex = index
       break
     }

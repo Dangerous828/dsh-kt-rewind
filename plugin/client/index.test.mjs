@@ -58,6 +58,32 @@ test('isSeqHidden uses inclusive range bounds', () => {
   assert.equal(core.isSeqHidden(ranges, undefined), false)
 })
 
+test('compact doc definition matches compaction replace events and builds a visible node with document text', () => {
+  const event = {
+    type: 'user/message', seq: 42,
+    surfaceOp: { op: 'replace', startSeq: 2, endSeq: 6 },
+    data: { role: 'user', content: [{ type: 'text', text: '## 任务与当前目标\n保留的交接文档' }], source: { kind: 'plugin:kt-rewind-compact' } },
+  }
+  assert.equal(core.isCompactDocEvent(event), true)
+  assert.equal(core.isCompactDocEvent({ ...event, surfaceOp: 'append' }), false)
+  assert.equal(core.isCompactDocEvent({ ...event, data: { ...event.data, source: { kind: 'plugin:kt-rewind' } } }), false)
+  assert.equal(core.createMarkerDefinition().match(event), null, '旧回退标记定义不匹配压缩文档')
+  const definition = core.createCompactDocDefinition()
+  assert.equal(definition.kind, 'kt-rewind-compact')
+  const match = definition.match(event)
+  assert.deepEqual(match, { id: 'kt-rewind-compact:42', role: 'start' })
+  const state = definition.start({}, { event })
+  assert.equal(state.seq, 42)
+  assert.equal(state.startSeq, 2)
+  assert.equal(state.endSeq, 6)
+  assert.match(state.text, /保留的交接文档/u)
+  const node = definition.buildViewNode({ state, start: { location: { kind: 'exact' } }, key: 'k', id: 'kt-rewind-compact:42' })
+  assert.equal(node.kind, 'kt-rewind-compact')
+  assert.equal(node.anchorSeq, 42)
+  assert.equal(node.visibility, 'visible')
+  assert.match(node.data.text, /保留的交接文档/u)
+})
+
 test('computeHiddenNodeKeys hides nodes by anchorSeq, including old markers covered by a later rewind', () => {
   const nodes = [
     { key: 'user:a', kind: 'user', anchorSeq: 10 },

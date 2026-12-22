@@ -202,20 +202,23 @@ describe('buildThresholdAdjustedConfig / 触发百分比（compactThresholdPerce
     }
     const a40 = buildThresholdAdjustedConfig(orig, 40)
     assert.equal(a40.thresholdRatio, 0.4)
-    assert.equal(a40.headroomTokens, 0)
+    assert.equal(a40.headroomTokens, 12288)
     assert.equal(a40.retainRatio, 0.16)
     assert.equal(a40.maxTokens, 8192)
     assert.equal(a40.summarizationProvider, 'p')
     assert.equal(a40.compactionRetries, 1)
     assert.equal('retainTokens' in a40, false)
     assert.equal(a40.modelPolicies[0].thresholdRatio, 0.4)
-    assert.equal(a40.modelPolicies[0].headroomTokens, 0)
+    assert.equal(a40.modelPolicies[0].headroomTokens, 12288)
     assert.equal(a40.modelPolicies[0].retainRatio, 0.2)
     assert.equal(a40.modelPolicies[0].maxTokens, 4096)
     assert.equal(a40.modelPolicies[1].thresholdRatio, 0.4)
-    assert.equal(a40.modelPolicies[1].headroomTokens, 0)
+    assert.equal(a40.modelPolicies[1].headroomTokens, 12288)
     assert.equal('retainTokens' in a40.modelPolicies[1], false)
     assert.equal(a40.modelPolicies[1].retainRatio, 0.16)
+    assert.equal(a40.maxTokens, 8192, '摘要输出上限被压到安全值')
+    assert.equal(a40.modelPolicies[0].maxTokens, 4096, '显式更小的 maxTokens 保留')
+    assert.equal(a40.modelPolicies[1].maxTokens, 8192)
     // 原配置对象保持冻结/不变
     assert.equal(orig.thresholdRatio, 0.8)
     assert.equal(orig.headroomTokens, 65536)
@@ -244,6 +247,25 @@ describe('buildThresholdAdjustedConfig / 触发百分比（compactThresholdPerce
     assert.equal(Math.floor(Math.min(W * p10.thresholdRatio, W - O - p10.headroomTokens)), 20000)
     // 保留 token 数随阈值下降：10% 时 0.05*(W-O)=9800 < 20000
     assert.equal(Math.floor((W - O) * p10.retainRatio) < 20000, true)
+
+    // 调高百分比时不能把摘要请求自己撑爆：128k 窗口、主请求预留 8k、填 90/99% 会被安全余量 12288 封顶
+    const W128 = 128000
+    const O8 = 8000
+    const p90 = buildThresholdAdjustedConfig(orig, 90)
+    const t90 = Math.floor(Math.min(W128 * p90.thresholdRatio, W128 - O8 - p90.headroomTokens))
+    assert.equal(t90, 107712)
+    assert.equal(t90 + p90.maxTokens <= W128 - O8, true, '阈值 + 摘要输出 ≤ 窗口 − 主请求预留')
+    assert.equal(t90 + p90.maxTokens + 4096 <= W128, true, '再留 4096 指令余量仍 ≤ 窗口')
+    const p99 = buildThresholdAdjustedConfig(orig, 99)
+    const t99 = Math.floor(Math.min(W128 * p99.thresholdRatio, W128 - O8 - p99.headroomTokens))
+    assert.equal(t99, 107712)
+    assert.equal(t99 + p99.maxTokens + 4096 <= W128, true)
+    // 小窗口 32k / 主请求预留 8k 仍能满足：阈值 + 摘要输出 + 指令余量 ≤ 窗口
+    const W32 = 32000
+    const t32 = Math.floor(Math.min(W32 * p90.thresholdRatio, W32 - O8 - p90.headroomTokens))
+    assert.equal(t32, 11712)
+    assert.equal(t32 + p90.maxTokens + 4096 <= W32, true)
+    assert.equal(t32 + O8 <= W32, true)
   })
 
   it('effectiveThresholdPercent 只接受 1–99 整数；其余视为不控制（0）', () => {
@@ -260,6 +282,36 @@ describe('buildThresholdAdjustedConfig / 触发百分比（compactThresholdPerce
     assert.equal(effectiveThresholdPercent(undefined), 0)
   })
 
+  it('原生接管遵循 modelPolicies 的摘要模型/maxTokens 覆盖，并优先最近助手消息的回答路由', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-compact-policy-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const env = makeEnv({
+      engineConfig: {
+        thresholdRatio: 0.8, headroomTokens: 65536, retainRatio: 0.16, maxTokens: 65536,
+        modelPolicies: [{ provider: 'route-p', model: 'route-m', summarizationProvider: 'pol-p', summarizationModel: 'pol-m', maxTokens: 3000 }],
+      },
+    })
+    // 最近助手消息的回答路由是 A；请求头是 B（模拟切换模型后首次请求溢出：宿主用回答过的 A 总结）
+    const answeredEvents = [{ type: 'assistant/message', seq: 1, data: { message: { source: { kind: 'model', provider: 'route-p', model: 'route-m' } } } }]
+    env.agent.session.snapshotEvents = () => answeredEvents
+    const live = { compactReplaceNative: true, compactThresholdPercent: 0 }
+    const handle = installCompactionOverride({ ctx: env.ctx, getLive: () => live, dataDirOf: () => dataDir, warn: () => {} })
+    await env.engine.summarize(env.input, env.agent)
+    assert.equal(env.llm.calls[0].provider, 'pol-p')
+    assert.equal(env.llm.calls[0].model, 'pol-m')
+    assert.equal(env.llm.calls[0].maxTokens, 3000)
+    handle.dispose()
+
+    // 回答路由与请求头不同且无策略覆盖时，优先回答路由
+    const env2 = makeEnv()
+    env2.agent.session.snapshotEvents = () => [{ type: 'assistant/message', seq: 1, data: { message: { source: { kind: 'model', provider: 'answered-p', model: 'answered-m' } } } }]
+    const handle2 = installCompactionOverride({ ctx: env2.ctx, getLive: () => live, dataDirOf: () => dataDir, warn: () => {} })
+    await env2.engine.summarize(env2.input, env2.agent)
+    assert.equal(env2.llm.calls[0].provider, 'answered-p')
+    assert.equal(env2.llm.calls[0].model, 'answered-m')
+    handle2.dispose()
+  })
+
   it('引擎实例 config getter 动态反映百分比；0 返回原配置；卸载恢复原属性', async (t) => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-compact-threshold-'))
     t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
@@ -272,8 +324,9 @@ describe('buildThresholdAdjustedConfig / 触发百分比（compactThresholdPerce
 
     live.compactThresholdPercent = 40
     assert.equal(env.engine.config.thresholdRatio, 0.4)
-    assert.equal(env.engine.config.headroomTokens, 0)
+    assert.equal(env.engine.config.headroomTokens, 12288)
     assert.equal(env.engine.config.retainRatio, 0.16)
+    assert.equal(env.engine.config.maxTokens, 8192)
     assert.equal(env.engine.config.summarizationProvider, originalConfig.summarizationProvider)
     // summarize 路由/生成仍走指南，使用调整后的 config 计算 maxTokens 等
     await env.engine.summarize(env.input, env.agent)

@@ -8,12 +8,12 @@ DeepSeek Harness（DSH）的纯插件对话上下文工具，一个包、一套�
 - **撤回重发**：只对最后一条真实用户消息开放；移除该轮并把原文回填到输入框，不自动发送。
 - **回退到此**：消息行入口，保留选中的那条消息（用户或助手），只移除它之后的对话。命令 `/kt-rewind <短号>` 仍是回退到该用户消息之前。
 - **撤销**：`/kt-rewind undo` 把最近一次回退/删除/撤回的归档事件结构化重放进新 turn；归档有上限并可清空。
-- **上下文压缩（交接文档）**：`/kt-rewind compact [重点]` 用一份专门的压缩指南文档（`docs/compaction-guide.md`，可被 `<dataDir>/compaction-guide.md` 覆盖）让模型生成结构化语义状态文档，替换较早历史并保留最近 2 轮原文；旧消息归档可 undo。状态文档里的 `〔seq:N〕` 可用工具 `kt_recall` 或 `/kt-rewind recall <seq|关键词>` 按需取回原始证据（含被隐藏的消息/工具结果），对应 SCH 的「状态–证据分离」与 ACON 的「压缩指南」思路。
+- **上下文压缩（交接文档）**：设置页可开启「用本插件替代原生压缩」并自填触发百分比；手动 `/kt-rewind compact [重点]` 用内置压缩指南文档 `docs/compaction-guide.md` + 用户保留要求 `compaction-preserve.md` 生成结构化语义状态文档，替换较早历史并保留最近 2 轮原文；旧消息归档可 undo（撤销时同时移出交接文档）。状态文档里的 `〔seq:N〕` 可用工具 `kt_recall` 或 `/kt-rewind recall <seq|关键词>` 按需取回原始证据（含被隐藏的消息/工具结果），对应 SCH 的「状态–证据分离」与 ACON 的「压缩指南」思路。
 - **对话交接**：`/kt-rewind handoff [重点]`（别名 `/kt-handoff`）、LLM 工具 `kt_handoff`、侧栏右键「交接…」——生成 `/handoff` 规范的交接摘要，新建同工作区会话并自动发送首条消息、界面跳转；首条消息的 `## 交接` 开头固定写一行 `来源会话 ID：<来源 session id>`（字节截断也不会裁掉），方便新会话回去查原对话。
 - **老对话整理**：设置页「对话整理」+ 侧栏右键「保护对话 / 立即归档 / 移入回收站」+ `/kt-rewind tidy …`；归档用 DSH 官方归档，删除先移入插件回收站（可恢复、到期物理清理），带确认护栏与审计；可选自动归档/自动删除（默认：自动归档开、自动删除关）。
 - **兼容自检**：`/kt-rewind selfcheck`。
 
-只针对对话消息：不修改工作区文件、git、config，不做 fork。
+只针对对话消息：不修改工作区文件、git、宿主代码/宿主配置文件、不做 fork；插件的开关与阈值只通过 DSH Settings 保存到本插件自己的 profile 配置项。
 
 ## 安装（生产）
 
@@ -70,7 +70,7 @@ DSH 原生 `dsh-compaction-basic` 已有固定提示词的交接摘要压缩；�
 - **开启后**：DSH 的自动压缩（token 压力/模型切换）、上下文溢出恢复、手动 `/compact` 都仍由宿主原生引擎决定时机、保留近期尾部、surface replace 与锁；唯一变化是摘要请求改用本插件的**指南文档**生成结构化交接文档（替代原生固定提示词）。原生引擎的 `summarize()` 钩子被插件包装；关闭开关立即恢复原生 `summarize()`；禁用/卸载插件时还原。
 - **关闭时**：完全走 DSH 原生压缩提示词，本插件不干预（手动 `/kt-rewind compact` 仍可单独使用）。
 - **触发压缩的上下文占比（%）**：同一区块的数字输入框（`compactThresholdPercent`，默认空/0）。填 `1–99` 即由插件控制原生压缩的触发点，**用户自己填**（例如 40、50、67、10）；留空或 0 = 使用宿主原生阈值。
-  - 实际触发阈值按宿主公式 `floor(min(窗口 × p%, 窗口 − 输出预留))` 计算（插件把该引擎的 `headroomTokens` 置 0，避免默认 65536 余量把阈值压到远低于你填的百分比）。若填的值高于 `(窗口 − 输出预留) / 窗口` 这个物理上限，会先顶到上限。
+  - 实际触发阈值按宿主公式 `floor(min(窗口 × p%, 窗口 − 输出预留 − 12288))` 计算：插件把该引擎的 `headroomTokens` 调成安全余量 `12288`（比宿主默认 65536 小，不把阈值过早压低），同时把摘要输出上限 `maxTokens` 压到 `min(原值, 8192)`，给摘要调用留出「输出 ≤8192 + 指南/指令约 4096」的空间，避免调高百分比后摘要请求自己撑爆窗口。若填的值高于 `(窗口 − 输出预留 − 12288) / 窗口` 的安全上限，会先顶到上限（例如 128k 窗口、主请求预留 8k 时最高约 84%）。
   - 同时把保留尾部的比例降到 `min(原保留比例, p% / 2)`（例如填 10% → 保留最近约 5%），保证「保留 < 阈值」；所以填很小（如 10%）会压缩得很频繁。
   - 该设置**独立生效**，不要求打开上方「替代原生压缩」开关；打开时两者叠加（早触发 + 指南摘要）。修改保存后立即生效，无需重启。
 
@@ -98,13 +98,13 @@ DSH 原生 `dsh-compaction-basic` 已有固定提示词的交接摘要压缩；�
 
 ### 手动命令（与开关独立）
 
-- `/kt-rewind compact [重点]`：保留 system 与最近 2 轮用户对话原文，压缩更早的连续区间（不切开工具调用/结果组）；读取同一份指南+自定义保留要求生成结构化交接文档，旧消息归档（`archive` 记录 `kind: 'compact'`）后用官方 surface `replace` 写入文档；`/kt-rewind undo` 可撤销。失败关闭：会话忙、轮次不足、模型失败/空返回、生成期间有新消息都不修改会话。
+- `/kt-rewind compact [重点]`：保留 system 与最近 2 轮用户对话原文，压缩更早的连续区间（不切开工具调用/结果组，旧压缩交接文档一并合并）；读取同一份指南+自定义保留要求生成结构化交接文档，旧消息归档（`archive` 记录 `kind: 'compact'`）后用官方 surface `replace` 写入文档；文档在聊天界面显示为可折叠的「上下文压缩交接文档」卡片。`/kt-rewind undo` 撤销时先重放归档原文，再把当前交接文档替换成「已撤销压缩」标记（旧摘要不再留在模型上下文里）。失败关闭：会话忙、轮次不足、模型结束状态异常（error/aborted/max-tokens，即使已有部分文字）、模型返回空、可压缩记录超过 60000 字符、生成期间有新消息，都不修改会话。
 - 证据按需取回：工具 `kt_recall`（参数 `seq` / `query` / `limit` 1–8）与命令 `/kt-rewind recall <seq|关键词>` 查本会话完整追加日志（含被压缩/回退隐藏的用户/助手消息、工具调用与结果），返回脱敏截断片段并标注是否在当前上下文。手动压缩会写 `〔seq:N〕` 引用；原生压缩模式下模型输入没有 seq 编号，指南要求它保留可检索的关键词/短语（路径、命令、错误码、数字、用户原话），`kt_recall` 按关键词同样能取回。
 - 原生引擎接管依赖 `@deepseek-ai/dsh-compaction-basic` 的 `summarize()` 定制钩子（本插件验证宿主 0.3.0-rc.4；不支持时不会破坏原生压缩，会自动回退）；压缩模型失败时插件记录警告并回退原生摘要。
 
 ## 配置（插件 Config）
 
-`enabled`、`confirmVia`（auto/userQuestions/approval）、`maxArchives`、`maxArchiveBytes`、`dataDir`、`handoffEnabled`、`handoffMaxBytes`（默认 16KB）、`handoffAutoOpen`、`goCliPath`，以及整理策略的首次默认值 `tidyArchiveAfterDays` / `tidyDeleteAfterDays` / `tidyTrashRetentionDays` / `tidyAutoArchive` / `tidyAutoDelete` / `tidyCheckIntervalMinutes`。
+`enabled`、`confirmVia`（auto/userQuestions/approval）、`maxArchives`、`maxArchiveBytes`、`dataDir`、`handoffEnabled`、`handoffMaxBytes`（默认 16KB）、`handoffAutoOpen`、`goCliPath`、`compactReplaceNative`（默认 false）、`compactThresholdPercent`（默认 0 = 宿主原生；1–99 自填百分比），以及整理策略的首次默认值 `tidyArchiveAfterDays` / `tidyDeleteAfterDays` / `tidyTrashRetentionDays` / `tidyAutoArchive` / `tidyAutoDelete` / `tidyCheckIntervalMinutes`。
 
 > 整理策略首次从上述配置取默认，之后以 `<dataDir>/tidy/state.json`（设置页保存）为准；交接两个开关实时读取配置。
 

@@ -24,7 +24,9 @@
   var PACKAGE = 'dsh-kt-rewind'
   var PROJECTION_KEY = 'kt-rewind'
   var MARKER_KIND = 'kt-rewind-marker'
+  var COMPACT_KIND = 'kt-rewind-compact'
   var PLUGIN_SOURCE_KIND = 'plugin:kt-rewind'
+  var COMPACT_SOURCE_KIND = 'plugin:kt-rewind-compact'
 
   function isFiniteNumber(value) {
     return typeof value === 'number' && isFinite(value)
@@ -36,6 +38,16 @@
       && event.data
       && event.data.source
       && event.data.source.kind === PLUGIN_SOURCE_KIND
+      && event.surfaceOp
+      && event.surfaceOp.op === 'replace')
+  }
+
+  function isCompactDocEvent(event) {
+    return !!(event
+      && event.type === 'user/message'
+      && event.data
+      && event.data.source
+      && event.data.source.kind === COMPACT_SOURCE_KIND
       && event.surfaceOp
       && event.surfaceOp.op === 'replace')
   }
@@ -313,6 +325,52 @@
     }
   }
 
+  /** 压缩交接文档替换事件 → 节点 payload。 */
+  function buildCompactDocState(event) {
+    if (!isCompactDocEvent(event)) return null
+    var op = event.surfaceOp || {}
+    return {
+      seq: isFiniteNumber(event.seq) ? event.seq : 0,
+      startSeq: isFiniteNumber(op.startSeq) ? op.startSeq : undefined,
+      endSeq: isFiniteNumber(op.endSeq) ? op.endSeq : undefined,
+      text: textFromBlocks(event.data && event.data.content),
+    }
+  }
+
+  /** 压缩交接文档的自定义会话节点 Definition（让 replace 消息在聊天界面可见）。 */
+  function createCompactDocDefinition() {
+    return {
+      kind: COMPACT_KIND,
+      target: 'chat',
+      match: function (event) {
+        if (!isCompactDocEvent(event) || !isFiniteNumber(event.seq)) return null
+        return { id: 'kt-rewind-compact:' + String(event.seq), role: 'start' }
+      },
+      start: function (_context, match) {
+        return buildCompactDocState(match.event)
+      },
+      update: function (context) {
+        return context.state
+      },
+      buildViewNode: function (context) {
+        var state = context.state
+        if (!state) return null
+        var start = context.start
+        return {
+          key: context.key,
+          kind: COMPACT_KIND,
+          id: context.id,
+          target: 'chat',
+          anchorSeq: state.seq,
+          location: start ? start.location : { kind: 'unresolved' },
+          visibility: 'visible',
+          groupTree: 'turn',
+          data: state,
+        }
+      },
+    }
+  }
+
   /** 自定义会话节点 Definition（对照 inherited-history.ts 的形状）。 */
   function createMarkerDefinition() {
     return {
@@ -473,6 +531,10 @@
     normalizeRemoteOutcome: normalizeRemoteOutcome,
     buildMarkerState: buildMarkerState,
     createMarkerDefinition: createMarkerDefinition,
+    isCompactDocEvent: isCompactDocEvent,
+    buildCompactDocState: buildCompactDocState,
+    createCompactDocDefinition: createCompactDocDefinition,
+    COMPACT_KIND: COMPACT_KIND,
   })
 
   if (typeof globalScope !== 'undefined' && globalScope) {
@@ -650,9 +712,10 @@
         var range = isFiniteNumber(data.startSeq) && isFiniteNumber(data.endSeq)
           ? '原消息 #' + data.startSeq + '–#' + data.endSeq
           : undefined
+        var label = typeof data.text === 'string' && data.text.indexOf('已撤销压缩') === 0 ? '已撤销压缩' : '已回退到此处'
         return createElement('div', {
           role: 'separator',
-          'aria-label': '已回退到此处',
+          'aria-label': label,
           'data-kt-rewind-marker': String(data.seq == null ? '' : data.seq),
           title: range,
           style: {
@@ -667,9 +730,38 @@
           },
         },
           createElement('span', { 'aria-hidden': 'true', style: { flex: '1 1 auto', height: '1px', background: 'currentColor', opacity: 0.28 } }),
-          createElement('span', { style: { whiteSpace: 'nowrap' } }, '已回退到此处'),
+          createElement('span', { style: { whiteSpace: 'nowrap' } }, label),
           createElement('span', { 'aria-hidden': 'true', style: { flex: '1 1 auto', height: '1px', background: 'currentColor', opacity: 0.28 } }),
         )
+      }
+
+      // --- 压缩交接文档渲染器（conversation.chat.node keyed 'kt-rewind-compact'）。---
+      function CompactDocNodeView(props) {
+        var data = (props.node && props.node.data) || {}
+        var seq = data.seq == null ? '' : String(data.seq)
+        return createElement('details', {
+          open: true,
+          'data-kt-rewind-compact-doc': seq,
+          style: {
+            margin: '10px 0',
+            padding: '10px 12px',
+            border: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.25))',
+            borderRadius: '10px',
+            background: 'var(--dsw-alias-bg-l2, transparent)',
+          },
+        },
+          createElement('summary', { style: { cursor: 'pointer', fontSize: '12px', color: 'var(--dsw-alias-label-caption, #8a8f98)', userSelect: 'none' } }, '上下文压缩交接文档'),
+          createElement('pre', {
+            style: {
+              whiteSpace: 'pre-wrap',
+              wordBreak: 'break-word',
+              margin: '8px 0 0',
+              fontFamily: 'inherit',
+              fontSize: '13px',
+              lineHeight: '20px',
+              color: 'var(--dsw-alias-label-primary, inherit)',
+            },
+          }, typeof data.text === 'string' ? data.text : ''))
       }
 
       // --- 旧行隐藏宿主（conversation.input.overlay 常驻条目）：注入 style、自检 DOM。---
@@ -1951,15 +2043,28 @@
 
         ctx.effect(function () { return installStyles() }, 'kt-rewind: stylesheet')
 
-        // 分隔条 Definition + keyed 渲染器（不依赖 remote，宿主缺失时仍可展示标记）。
+        // 分隔条 + 压缩交接文档 Definition / keyed 渲染器（不依赖 remote，宿主缺失时仍可展示）。
         ctx.effect(function () {
-          return ctx.uiConversation.events.register(createMarkerDefinition())
-        }, 'kt-rewind: conversation marker definition')
+          var disposeMarker = ctx.uiConversation.events.register(createMarkerDefinition())
+          var disposeCompact = ctx.uiConversation.events.register(createCompactDocDefinition())
+          return function () {
+            try { disposeCompact() } catch { /* noop */ }
+            try { disposeMarker() } catch { /* noop */ }
+          }
+        }, 'kt-rewind: conversation node definitions')
         ctx.slots.inject('conversation.chat.node', function () {
-          return ctx.slots.register({
+          var disposeMarkerView = ctx.slots.register({
             name: 'conversation.chat.node',
             key: MARKER_KIND,
           }, RewindMarkerNodeView)
+          var disposeCompactView = ctx.slots.register({
+            name: 'conversation.chat.node',
+            key: COMPACT_KIND,
+          }, CompactDocNodeView)
+          return function () {
+            try { disposeCompactView() } catch { /* noop */ }
+            try { disposeMarkerView() } catch { /* noop */ }
+          }
         })
 
         // 旧行隐藏宿主：常驻 composer overlay，负责注入 style 与 DOM 自检。

@@ -24,7 +24,7 @@ function makeLlm(options = {}) {
           yield { type: 'block-start', index: 0, blockType: 'text' }
           yield { type: 'text-delta', index: 0, text }
           yield { type: 'block-end', index: 0, block: { type: 'text', text } }
-          yield { type: 'finish', reason: { kind: 'stop' } }
+          yield { type: 'finish', reason: options.finishReason ?? { kind: 'stop' } }
         })(),
       }
     },
@@ -131,11 +131,14 @@ describe('/kt-rewind compact（压缩交接文档）', () => {
     // undo 撤销压缩：归档消息重放进新 turn
     const undo = await executeCommand(app.root, app.agent, '/kt-rewind undo')
     assert.equal(undo.kind, 'success', undo.text)
-    assert.match(undo.text, /已撤销最近一次回退/u)
+    assert.match(undo.text, /已撤销最近一次压缩/u)
+    assert.match(undo.text, /原压缩交接文档已移出上下文/u)
     const restored = app.session.deriveMessages().map(message => message.content.filter(block => block.type === 'text').map(block => block.text).join(' ')).join('\n')
     assert.match(restored, /第一轮暗号 alpha/u)
     assert.match(restored, /文件内容 gamma/u)
     assert.match(restored, /第二轮暗号 beta/u)
+    assert.equal(restored.includes('实现 X（压缩后的状态）'), false, '旧交接文档已移出上下文')
+    assert.equal(restored.includes('通过 /kt-rewind compact 压缩生成的上下文交接文档'), false)
   })
 
   it('历史不足/会话正忙/模型失败都拒绝且不修改会话', async (t) => {
@@ -203,5 +206,34 @@ describe('/kt-rewind compact（压缩交接文档）', () => {
     assert.match(derived, /第五轮新消息/u)
     assert.equal(derived.includes('通过 /kt-rewind compact 压缩生成的上下文交接文档'), false)
     assert.equal(app.session.snapshotEvents().length, before + 8)
+  })
+
+  it('模型流以 max-tokens 结束即使已有部分文字也拒绝，不修改会话', async (t) => {
+    const { app, llm } = await makeApp(t, { text: '半篇交接文档', finishReason: { kind: 'max-tokens' } })
+    runFourTurns(app)
+    const before = app.session.deriveMessages().map(message => message.content.map(block => block.text ?? '').join(' '))
+    const result = await executeCommand(app.root, app.agent, '/kt-rewind compact')
+    assert.equal(result.kind, 'error')
+    assert.match(result.text, /max-tokens/u)
+    assert.match(result.text, /未修改会话/u)
+    assert.equal(llm.calls.length, 2)
+    const after = app.session.deriveMessages().map(message => message.content.map(block => block.text ?? '').join(' '))
+    assert.deepEqual(after, before)
+  })
+
+  it('可压缩历史超过 60000 字符时失败关闭，不调用模型、不遮蔽历史', async (t) => {
+    const { app, llm } = await makeApp(t)
+    const t1 = runTurn(app.session, { turn: 1, includeSystem: true, userText: '长'.repeat(70000), assistantText: '第一轮回复' })
+    runTurn(app.session, { turn: 2, userText: '第二轮', assistantText: '第二轮回复' })
+    runTurn(app.session, { turn: 3, userText: '第三轮', assistantText: '第三轮回复' })
+    runTurn(app.session, { turn: 4, userText: '第四轮', assistantText: '第四轮回复' })
+    const before = app.session.deriveMessages().map(message => message.content.map(block => block.text ?? '').join(' '))
+    const result = await executeCommand(app.root, app.agent, '/kt-rewind compact')
+    assert.equal(result.kind, 'error')
+    assert.match(result.text, /超过手动压缩上限 60000 字符/u)
+    assert.match(result.text, /未修改会话/u)
+    assert.equal(llm.calls.length, 0)
+    assert.deepEqual(app.session.deriveMessages().map(message => message.content.map(block => block.text ?? '').join(' ')), before)
+    assert.equal(t1 !== undefined, true)
   })
 })

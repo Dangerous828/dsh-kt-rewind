@@ -48,12 +48,31 @@ export function effectiveThresholdPercent(value) {
   return Number.isInteger(n) && n >= 1 && n <= 99 ? n : 0
 }
 
+/** 摘要输出安全上限：调阈值时绝不能把摘要请求本身撑爆上下文。 */
+export const SAFE_SUMMARY_MAX_TOKENS = 8192
+/** 压缩余量：给摘要调用预留 输出上限(8192) + 指南/指令文本(~4096) 的空间。 */
+export const SAFE_COMPACTION_HEADROOM_TOKENS = 12288
+
+/**
+ * 取某处配置的摘要 maxTokens 上限：不超过原值，也不超过安全上限。
+ * @param {unknown} value - 原 maxTokens。
+ * @returns {number} 1..8192。
+ */
+function cappedSummaryMaxTokens(value) {
+  const n = Number(value)
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.trunc(n), SAFE_SUMMARY_MAX_TOKENS) : SAFE_SUMMARY_MAX_TOKENS
+}
+
 /**
  * 按用户填写的百分比构造调整后的压缩引擎配置（仅内存副本，不改宿主冻结的原配置）。
  * - thresholdRatio = percent/100；
- * - headroomTokens = 0：去掉 65536 余量对阈值的压低，使 floor(W×ratio) 成为主约束（仍受 W−输出预留 物理上限）；
+ * - headroomTokens = 12288（安全余量）：比宿主默认 65536 小，避免过早把阈值压低，同时给摘要调用留出
+ *   输出上限(≤8192) + 指南文本(~4096) 的空间，避免调高百分比后摘要请求自己超出上下文窗口；
+ * - maxTokens 上限压到 ≤8192（保留用户更小的显式值），modelPolicies 同样处理；
  * - 保留尾部比例降到 min(原 retainRatio, ratio/2)，并去掉绝对 retainTokens，保证 retain < threshold（例如 10% → 保留最近 5%）；
- * - modelPolicies 中的阈值/余量/保留逐项同步覆盖，其余字段（summarization、maxTokens 等）原样保留。
+ * - modelPolicies 中的阈值/余量/保留/摘要上限逐项同步覆盖，其余字段（summarization 等）原样保留。
+ * 实际触发阈值仍由宿主公式 floor(min(W×ratio, W−输出预留−headroomTokens)) 计算，
+ * 因此填得过高时会先顶到 (W−输出预留−12288)/W 的安全上限。
  * @param {Record<string, any>} config - 原 ResolvedConfig。
  * @param {number} percent - 1–99 的整数。
  * @returns {Record<string, any>} 调整后的配置副本。
@@ -70,15 +89,17 @@ export function buildThresholdAdjustedConfig(config, percent) {
     return {
       ...policyRest,
       thresholdRatio: ratio,
-      headroomTokens: 0,
+      headroomTokens: SAFE_COMPACTION_HEADROOM_TOKENS,
       retainRatio: Math.min(policyRetainBase, ratio / 2),
+      maxTokens: cappedSummaryMaxTokens(policy.maxTokens ?? config?.maxTokens),
     }
   }
   return {
     ...rest,
     thresholdRatio: ratio,
-    headroomTokens: 0,
+    headroomTokens: SAFE_COMPACTION_HEADROOM_TOKENS,
     retainRatio: safeRetain,
+    maxTokens: cappedSummaryMaxTokens(config?.maxTokens),
     ...(Array.isArray(config?.modelPolicies) ? { modelPolicies: config.modelPolicies.map(adjustPolicy) } : {}),
   }
 }
@@ -180,7 +201,7 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn }) {
     patched.clear()
   }
 
-  const first = sync()
+  sync()
   const timers = [
     setTimeout(() => { sync() }, 0),
     setTimeout(() => { sync() }, 500),
@@ -207,9 +228,6 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn }) {
     ctx.effect?.(() => dispose, 'kt-rewind.compaction.override')
   } catch {
     // 测试/精简上下文没有 effect：调用方仍可手动 dispose
-  }
-  if (first === 0 && patched.size === 0) {
-    // 可能晚于插件加载：不告警刷屏；定时器与 internal/service 会继续补齐
   }
   return { sync, restore, count: () => patched.size, dispose }
 }

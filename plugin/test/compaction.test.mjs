@@ -11,7 +11,6 @@ import {
   planCompact,
   searchEvidence,
   transcriptForCompaction,
-  truncateMiddle,
 } from '../lib/compaction.mjs'
 import { isCompactMarkerEvent, isRewindMarkerEvent } from '../lib/truncation-plan.mjs'
 import { applyKtRewindProjection, initKtRewindProjection } from '../lib/projection.mjs'
@@ -124,13 +123,12 @@ describe('transcriptForCompaction / prompt / replacement', () => {
     assert.equal(text2.includes('此前的对话已在此处回退'), false)
   })
 
-  it('超长输入中间截断并保留首尾与提示；buildCompactionPrompt 使用指南与重点', () => {
-    const long = '甲'.repeat(4000) + '乙'.repeat(4000)
-    const cut = truncateMiddle(long, 100)
-    assert.equal(Array.from(cut).length <= 100, true)
-    assert.match(cut, /中间省略/u)
-    assert.equal(cut.startsWith('甲'), true)
-    assert.equal(cut.endsWith('乙'), true)
+  it('transcriptForCompaction 完整保留全部记录（不截断，超限由调用方失败关闭）；buildCompactionPrompt 使用指南与重点', () => {
+    const { events, surface } = fixture()
+    const plan = planCompact(events, surface, { keepTurns: 1 })
+    const full = transcriptForCompaction(events, plan.shadowedSeqs)
+    assert.match(full, /第一轮目标：实现 X/u)
+    assert.match(full, /第二轮：补充约束/u)
     const { system, user } = buildCompactionPrompt({ guide: '# 指南\n必须保留约束', transcript: '〔seq:2〕 用户 你好', focus: '保留所有约束' })
     assert.match(system, /^# 指南/u)
     assert.match(system, /只输出一份中文 Markdown 交接文档/u)

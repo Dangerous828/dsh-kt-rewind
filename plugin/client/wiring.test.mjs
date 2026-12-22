@@ -69,8 +69,9 @@ test('client plugin registers marker node, overlay, actions and mounts ktRewind 
     }
     await plugin.apply(ctx)
 
-    assert.deepEqual(calls.nodeDefs.map((definition) => definition.kind), ['kt-rewind-marker'])
+    assert.deepEqual(calls.nodeDefs.map((definition) => definition.kind), ['kt-rewind-marker', 'kt-rewind-compact'])
     assert.ok(calls.slots.some((entry) => entry[0] === 'register' && entry[1] === 'conversation.chat.node' && entry[2] === 'kt-rewind-marker'))
+    assert.ok(calls.slots.some((entry) => entry[0] === 'register' && entry[1] === 'conversation.chat.node' && entry[2] === 'kt-rewind-compact' && entry[3] === 'function'))
     assert.ok(calls.slots.some((entry) => entry[0] === 'register' && entry[1] === 'conversation.input.overlay' && entry[2] === 'kt-rewind-visibility'))
     assert.ok(calls.slots.some((entry) => entry[0] === 'register' && entry[1] === 'conversation.chat.user-actions' && entry[2] === 'kt-rewind'))
     assert.ok(calls.slots.some((entry) => entry[0] === 'register' && entry[1] === 'conversation.chat.assistant-actions' && entry[2] === 'kt-rewind'))

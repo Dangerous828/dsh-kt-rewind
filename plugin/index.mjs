@@ -59,7 +59,7 @@ import * as archive from './lib/archive.mjs'
 import { KtRewindRemoteService } from './lib/remote.mjs'
 import { planUndoReplay } from './lib/replay.mjs'
 import { createHandoffHost } from './lib/handoff-host.mjs'
-import { COMPACT_KEEP_TURNS, composeCompactReplacement, planCompact, searchEvidence, transcriptForCompaction } from './lib/compaction.mjs'
+import { COMPACT_KEEP_TURNS, COMPACT_MAX_INPUT_CHARS, composeCompactReplacement, planCompact, searchEvidence, transcriptForCompaction } from './lib/compaction.mjs'
 import { COMPACTION_PRESERVE_FILENAME, summarizeForCompaction } from './lib/compaction-host.mjs'
 import { installCompactionOverride } from './lib/compaction-engine.mjs'
 import { truncateChars } from './lib/handoff.mjs'
@@ -617,24 +617,47 @@ export async function apply(ctx, config = {}) {
         undoReplay = undefined
       }
       let undoWarning = ''
+      let hiddenDocSeq
+      if (entry.kind === 'compact' && Number.isInteger(entry.markerSeq) && surfaceNodesOf(session).includes(entry.markerSeq)) {
+        // 撤销手动压缩：重放原始消息后，把当前上下文里的压缩交接文档替换为“已撤销压缩”标记，
+        // 避免旧摘要继续留在模型上下文里与原文并存。
+        try {
+          const hideMarker = session.append('user/message', {
+            id: randomUUID(),
+            role: 'user',
+            content: [{ type: 'text', text: '已撤销压缩，原始对话已恢复。' }],
+            source: { kind: MARKER_SOURCE_KIND },
+          }, {
+            surfaceOp: { op: 'replace', startSeq: entry.markerSeq, endSeq: entry.markerSeq },
+            sourceEventSeqs: [entry.markerSeq],
+          })
+          hiddenDocSeq = hideMarker.seq
+        } catch (error) {
+          undoWarning = `（注意：隐藏压缩交接文档失败，旧文档仍留在上下文中：${messageOf(error)}）`
+          warn(`archive undo hide compact doc failed: ${messageOf(error)}`)
+        }
+      }
       try {
         await archive.updateArchiveEntry(dataDir, entry.id, {
           undone: true,
           undoneAt: Date.now(),
           restoredSeqs,
+          ...(hiddenDocSeq === undefined ? {} : { hiddenDocSeq }),
         })
       } catch (error) {
-        undoWarning = `（注意：撤销状态写入失败：${messageOf(error)}）`
+        undoWarning += `（注意：撤销状态写入失败：${messageOf(error)}）`
         warn(`archive undo state update failed: ${messageOf(error)}`)
       }
       const firstSeq = restoredSeqs[0]
       const lastSeq = restoredSeqs[restoredSeqs.length - 1]
+      const actionLabel = entry.kind === 'compact' ? '已撤销最近一次压缩' : '已撤销最近一次回退'
       return {
         ok: true,
         affected: plan.restored,
         restoredSeqs,
         entryId: entry.id,
-        text: `已撤销最近一次回退（归档 ${String(entry.id).slice(0, 8)}）：在新 turn ${plan.turn} 中重放 ${plan.restored} 条消息（新 seq ${firstSeq}..${lastSeq}），模型重新可见。${plan.degraded > 0 ? `（${plan.degraded} 条缺少工具结果的助手消息已降级为文本）` : ''}${undoWarning}`,
+        ...(hiddenDocSeq === undefined ? {} : { hiddenDocSeq }),
+        text: `${actionLabel}（归档 ${String(entry.id).slice(0, 8)}）：在新 turn ${plan.turn} 中重放 ${plan.restored} 条消息（新 seq ${firstSeq}..${lastSeq}），模型重新可见。${entry.kind === 'compact' ? '原压缩交接文档已移出上下文。' : ''}${plan.degraded > 0 ? `（${plan.degraded} 条缺少工具结果的助手消息已降级为文本）` : ''}${undoWarning}`,
       }
     })
   }
@@ -938,6 +961,13 @@ export async function apply(ctx, config = {}) {
     if (!plan.ok) return { kind: 'error', text: `kt-rewind compact: ${plan.error.message}（${plan.error.code}）` }
     const transcript = transcriptForCompaction(events, plan.shadowedSeqs)
     if (transcript.trim() === '') return { kind: 'error', text: 'kt-rewind compact: 可压缩范围内没有可读文本，未修改会话' }
+    const transcriptChars = Array.from(transcript).length
+    if (transcriptChars > COMPACT_MAX_INPUT_CHARS) {
+      return {
+        kind: 'error',
+        text: `kt-rewind compact: 可压缩的历史记录约 ${transcriptChars} 字符，超过手动压缩上限 ${COMPACT_MAX_INPUT_CHARS} 字符；为避免摘要丢失中间内容，未修改会话。可用宿主 /compact，或打开设置「用本插件替代原生压缩」由宿主按上下文窗口自动分批压缩。`,
+      }
+    }
     const summary = await summarizeForCompaction({ ctx, dataDir: dataDirOf(), transcript, focus, warn })
     if (!summary.ok) return { kind: 'error', text: `kt-rewind compact: ${summary.error}（未修改会话）` }
     const replacementText = composeCompactReplacement(summary.doc)

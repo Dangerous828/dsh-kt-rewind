@@ -14,6 +14,7 @@
 // - 新 turn 号 = 日志里已有 turn/start 的最大 turn + 1。
 
 import { randomUUID } from 'node:crypto'
+import { COMPACT_SOURCE_KIND } from './constants.mjs'
 
 /**
  * @typedef {object} ReplayEvent
@@ -92,7 +93,11 @@ export function planUndoReplay(existingEvents, archivedEvents) {
     const event = archived[index]
     const data = event.data ?? {}
     if (event.type === 'user/message') {
-      if (data.source?.kind !== 'user') { skipped += 1; continue }
+      const sourceKind = data.source?.kind
+      // 真实用户消息 + 旧压缩交接文档（本插件或宿主原生 compact-checkpoint）都要重放；
+      // 其余宿主每轮重新注入的上下文消息跳过。
+      const replayable = sourceKind === 'user' || sourceKind === COMPACT_SOURCE_KIND || sourceKind === 'compact-checkpoint'
+      if (!replayable) { skipped += 1; continue }
       ensureStep()
       out.push({
         type: 'user/message',
