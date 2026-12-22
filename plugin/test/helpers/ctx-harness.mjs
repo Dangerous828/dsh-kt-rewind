@@ -135,7 +135,7 @@ export async function mountPlugin(opts = {}) {
   await mount(CommandRuntime)
   const plugin = await import('../../index.mjs')
   const dataDir = opts.dataDir ?? opts.config?.dataDir ?? await fs.mkdtemp(path.join(os.tmpdir(), 'kt-rewind-data-'))
-  const config = { ...(opts.config ?? {}), dataDir }
+  const config = { ...opts.config, dataDir }
   await mount(Object.assign({}, plugin, {
     apply: (/** @type {import('@deepseek-ai/cordis').Context} */ ctx) => plugin.apply(ctx, /** @type {any} */ (config)),
   }))

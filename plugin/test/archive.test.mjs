@@ -62,7 +62,7 @@ describe('归档 blob 与索引往返', () => {
 
   it('索引追加/更新/列表/按会话清空/文件缺失报 ARCHIVE_MISSING', async () => {
     const dataDir = await tempDir()
-    const mk = async (id, sessionId, createdAt, bytes = 10) => {
+    const mk = async (id, sessionId, createdAt, _bytes = 10) => {
       const info = await writeArchiveBlob(dataDir, { id, sessionId, startSeq: 1, endSeq: 2, createdAt, events: [] })
       await appendArchiveEntry(dataDir, { id, sessionId, checkpointShort: 1, startSeq: 1, endSeq: 2, affected: 1, markerSeq: 3, createdAt, file: info.file, bytes: info.bytes, undone: false })
     }

@@ -172,7 +172,7 @@
       var d = new Date(ms)
       var pad = function (n) { return n < 10 ? '0' + n : String(n) }
       return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes())
-    } catch (ignored) {
+    } catch {
       return '—'
     }
   }
@@ -185,7 +185,7 @@
       .replace(/\n/g, '\\a ')
       .replace(/\r/g, '\\d ')
       .replace(/\f/g, '\\c ')
-      .replace(/\u0000/g, '\uFFFD')
+      .split('\u0000').join('\uFFFD')
   }
 
   /** 生成隐藏旧行的样式表文本；空列表返回空串。 */
@@ -277,7 +277,7 @@
       if (code && message) return code + ': ' + message
       if (message) return message
       if (code) return code
-      try { return JSON.stringify(error) } catch (ignored) { return String(error) }
+      try { return JSON.stringify(error) } catch { return String(error) }
     }
     return String(error)
   }
@@ -495,7 +495,7 @@
       var exports = module.exports
       var react = require('react')
       var ReactDOM = null
-      try { ReactDOM = require('react-dom') } catch (ignored) { ReactDOM = null }
+      try { ReactDOM = require('react-dom') } catch { ReactDOM = null }
 
       var createElement = react.createElement
       var useState = react.useState
@@ -517,7 +517,7 @@
             if (next === state) return
             state = next
             listeners.forEach(function (listener) {
-              try { listener() } catch (ignored) { /* noop */ }
+              try { listener() } catch { /* noop */ }
             })
           },
           subscribe: function (listener) {
@@ -637,7 +637,7 @@
           var input = conversation.input.for(scope)
           if (!input || typeof input.setDraft !== 'function') return { ok: false, error: '输入框不可写' }
           input.setDraft(text)
-          try { if (typeof input.focus === 'function') input.focus() } catch (ignored) { /* focus 失败不影响回填 */ }
+          try { if (typeof input.focus === 'function') input.focus() } catch { /* focus 失败不影响回填 */ }
           return { ok: true }
         } catch (error) {
           return { ok: false, error: error && error.message ? error.message : String(error) }
@@ -697,11 +697,11 @@
           try {
             var stored = window.sessionStorage.getItem(storageKey)
             lastSeq = stored == null ? undefined : Number(stored)
-          } catch (ignored) {
+          } catch {
             lastSeq = undefined
           }
           if (!shouldAutoOpenHandoff(handoff, Date.now(), lastSeq)) return
-          try { window.sessionStorage.setItem(storageKey, String(handoff.seq)) } catch (ignored) { /* noop */ }
+          try { window.sessionStorage.setItem(storageKey, String(handoff.seq)) } catch { /* noop */ }
           if (typeof props.openSession === 'function') props.openSession(handoff.to)
           else if (runtime && typeof runtime.openSession === 'function') runtime.openSession(handoff.to)
         }, [handoff && handoff.seq, handoff && handoff.to, handoff && handoff.open, sessionId])
@@ -860,7 +860,7 @@
                 if (ok) { setCopied(true); showToast('ok', '原文已复制到剪贴板') }
                 else showToast('warn', '复制失败，请手动全选复制')
               }
-            } catch (error) {
+            } catch {
               showToast('warn', '复制失败，请手动全选复制')
             }
           }
@@ -1150,7 +1150,7 @@
       function getGlobalDialog() { return globalDialogState }
       function setGlobalDialog(next) {
         globalDialogState = next
-        globalDialogListeners.forEach(function (listener) { try { listener() } catch (ignored) { /* noop */ } })
+        globalDialogListeners.forEach(function (listener) { try { listener() } catch { /* noop */ } })
       }
       function openGlobalDialog(state) { setGlobalDialog(state) }
       function closeGlobalDialog() { setGlobalDialog(null) }
@@ -1178,7 +1178,7 @@
         var value = outcome.value || {}
         if (value.ok === false) return { ok: false, error: value.error || '操作失败' }
         if (typeof value.json === 'string') {
-          try { return { ok: true, data: JSON.parse(value.json) } } catch (ignored) { return { ok: false, error: '响应 JSON 解析失败' } }
+          try { return { ok: true, data: JSON.parse(value.json) } } catch { return { ok: false, error: '响应 JSON 解析失败' } }
         }
         return { ok: true, data: {} }
       }
@@ -1502,7 +1502,7 @@
           checkField('autoDelete', '自动删除（默认关，仅移入回收站）'))
       }
 
-      function TidySettingsSection(props) {
+      function TidySettingsSection() {
         var dataPair = useState(null)
         var data = dataPair[0]
         var setData = dataPair[1]

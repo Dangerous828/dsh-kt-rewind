@@ -108,7 +108,7 @@ async function makeHarness(t, options = {}) {
       }]
     },
   }
-  const config = { ...(options.config ?? {}) }
+  const config = { ...options.config }
   const app = await mountPlugin({
     config: { ...config, dataDir },
     services: { sessionController, llm, agentDefaultModel, tools, sessionQuery, workspaceRegistry },

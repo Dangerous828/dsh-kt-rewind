@@ -14,6 +14,18 @@ DeepSeek Harness（DSH）的纯插件对话上下文工具，一个包、一套�
 
 只针对对话消息：不修改工作区文件、git、config，不做 fork。
 
+## 安装（生产）
+
+npm 包：`dsh-kt-rewind@0.1.1`（[npmjs](https://www.npmjs.com/package/dsh-kt-rewind) · [GitHub](https://github.com/Dangerous828/dsh-kt-rewind)）。
+
+```sh
+dsh plugin --profile desktop add dsh-kt-rewind@0.1.1   # 桌面端 profile；Web 用 --profile web
+# 重启对应 DSH App / profile 后生效
+```
+
+- 可选 Go 加速（整理扫描与回收站清理）：`scripts/build-vacuum.sh --install --data-dir ~/.dsh/kt-rewind`；不装时自动回退 JS。
+- 隔离测试 profile（不碰桌面 profile）：见下方「开发与测试」。
+
 ## 界面入口
 
 - 消息行（用户/助手末尾消息）：四个图标按钮（悬停/聚焦显示中文）：「撤回重发」「删除整轮」「删除单条」「回退到此」；用户消息没有撤回重发（仅最后一条用户消息有），助手消息只有「删除单条」「回退到此」。
