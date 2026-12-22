@@ -129,7 +129,7 @@ npm test                      # 先确认底座在本机全绿
 ## 发布与安装状态（2026-12-22）
 
 - 公开仓库：https://github.com/Dangerous828/dsh-kt-rewind （`main`，插件在 `plugin/` 子目录；topics: dsh-plugin / deepseek-harness / dsh）。
-- npm：`dsh-kt-rewind@0.1.0` 已于 2026-12-22 发布（账号 johnsonnie；发布通过 npm 11.21 的通行密钥验证 + OTP 完成）。
-- 桌面端已安装：`~/.dsh/profiles/desktop` 的依赖为 `dsh-kt-rewind: 0.1.0`（npm 源），bundles 已含 `dsh-kt-rewind`；重启桌面 App 后生效。
+- npm：`dsh-kt-rewind@0.1.1` 已于 2026-12-22 发布（最新；账号 johnsonnie；发布通过 npm 11.21 的通行密钥验证 + OTP 完成；0.1.0 为初始发布）。
+- 桌面端已安装：`~/.dsh/profiles/desktop` 的依赖为 `dsh-kt-rewind: 0.1.1`（npm 源），bundles 已含 `dsh-kt-rewind`；Go CLI 已装到 `~/.dsh/kt-rewind/bin/kt-rewind-vacuum`；重启桌面 App 后生效。
 - 市场：`market/data/plugins/Dangerous828__dsh-kt-rewind--plugin.yml` 已备好；仓库创建于 2026-12-22 03:41 UTC，`awesome-dsh-plugin` 要求满 1 天，最早 2026-12-23 03:41 UTC 后提 PR（合并后 Discover 索引收录）。
 - 隔离测试 profile `~/.dsh-kt-test` 已关闭。
