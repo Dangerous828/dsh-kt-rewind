@@ -1,6 +1,6 @@
 # KT Rewind · 对话上下文回退与整理
 
-GitHub：[Dangerous828/dsh-kt-rewind](https://github.com/Dangerous828/dsh-kt-rewind)
+GitHub：[Dangerous828/dsh-kt-rewind](https://github.com/Dangerous828/dsh-kt-rewind) · npm：`dsh-kt-rewind@0.1.0`
 
 DeepSeek Harness（DSH）纯插件：在同一个会话里原地回退、删除、撤回重发；把对话交接为新会话；整理老对话。只针对对话消息，不改工作区文件、git、config，不做 fork。
 
