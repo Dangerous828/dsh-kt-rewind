@@ -869,34 +869,80 @@ export async function apply(ctx, config = {}) {
    * @param {import('@deepseek-ai/dsh-commands').CommandInvocation} invocation - 命令调用。
    * @returns {Promise<{kind: 'success' | 'error', text: string}>} 命令结果。
    */
+  const PRESERVE_DOC_MAX_BYTES = 128 * 1024
+  const PRESERVE_PREVIEW_MAX_CHARS = 64 * 1024
+
   /**
-   * 读取压缩接管开关与保留要求文档信息（设置页用）。
-   * @returns {Promise<{ok: true, json: string}>} 结果。
+   * 组装压缩与交接设置载荷（设置页读取与写入后共用同一形状）。
+   * @param {{replaceNative?: boolean, thresholdPercent?: number, handoffEnabled?: boolean, handoffAutoOpen?: boolean}} patch - 本次写入覆盖（用于 mock settings 未刷新 volatile 时回显）。
    */
-  async function compactionSettingsInfo() {
+  async function compactionSettingsPayload(patch = {}) {
     const preservePath = path.join(dataDirOf(), COMPACTION_PRESERVE_FILENAME)
     let preserveExists = false
+    let raw = ''
     try {
-      await fs.access(preservePath)
+      raw = await fs.readFile(preservePath, 'utf8')
       preserveExists = true
     } catch {
       preserveExists = false
     }
+    const preserveTruncated = raw.length > PRESERVE_PREVIEW_MAX_CHARS
+    const preserveContent = preserveTruncated ? raw.slice(0, PRESERVE_PREVIEW_MAX_CHARS) : raw
+    const live = getLive()
     return {
-      ok: true,
-      json: JSON.stringify({
-        replaceNative: getLive().compactReplaceNative === true,
-        thresholdPercent: getLive().compactThresholdPercent ?? 0,
-        preservePath,
-        preserveExists,
-        activeEngines: compactionOverride.count(),
-      }),
+      replaceNative: patch.replaceNative !== undefined ? patch.replaceNative : live.compactReplaceNative === true,
+      thresholdPercent: patch.thresholdPercent !== undefined ? patch.thresholdPercent : (live.compactThresholdPercent ?? 0),
+      preservePath,
+      preserveExists,
+      preserveContent,
+      preserveTruncated,
+      activeEngines: compactionOverride.count(),
+      handoffEnabled: patch.handoffEnabled !== undefined ? patch.handoffEnabled : live.handoffEnabled !== false,
+      handoffAutoOpen: patch.handoffAutoOpen !== undefined ? patch.handoffAutoOpen : live.handoffAutoOpen !== false,
     }
   }
 
   /**
-   * 写入压缩设置（compactReplaceNative 开关与/或 compactThresholdPercent 触发百分比；通过 DSH Settings 持久化，volatile 即时生效）。
-   * @param {{replaceNative?: unknown, thresholdPercent?: unknown}} patch - 要保存的字段。
+   * 读取压缩接管开关、阈值与保留要求文档信息（设置页用）。
+   * @returns {Promise<{ok: true, json: string}>} 结果。
+   */
+  async function compactionSettingsInfo() {
+    return { ok: true, json: JSON.stringify(await compactionSettingsPayload()) }
+  }
+
+  /**
+   * 在线读写保留要求文档（空内容 = 删除该文件、恢复不追加）。
+   * @param {{content?: unknown}} input - 写入参数。
+   */
+  async function setPreserveDocument(input) {
+    const content = input?.content
+    if (typeof content !== 'string') return { ok: false, error: '保留要求内容必须是字符串' }
+    if (Buffer.byteLength(content, 'utf8') > PRESERVE_DOC_MAX_BYTES) {
+      return { ok: false, error: '保留要求内容不能超过 128 KB，请精简后再保存' }
+    }
+    const preservePath = path.join(dataDirOf(), COMPACTION_PRESERVE_FILENAME)
+    try {
+      if (content.trim() === '') {
+        await fs.rm(preservePath, { force: true })
+      } else {
+        await fs.mkdir(path.dirname(preservePath), { recursive: true })
+        const tmp = `${preservePath}.tmp-${process.pid}-${Date.now()}`
+        try {
+          await fs.writeFile(tmp, content, 'utf8')
+          await fs.rename(tmp, preservePath)
+        } finally {
+          await fs.rm(tmp, { force: true }).catch(() => {})
+        }
+      }
+      return { ok: true, json: JSON.stringify(await compactionSettingsPayload()) }
+    } catch (error) {
+      return { ok: false, error: messageOf(error) }
+    }
+  }
+
+  /**
+   * 写入压缩/交接设置（通过 DSH Settings 持久化，volatile 即时生效）。
+   * @param {{replaceNative?: unknown, thresholdPercent?: unknown, handoffEnabled?: unknown, handoffAutoOpen?: unknown}} patch - 要保存的字段。
    * @returns {Promise<{ok: true, json: string} | {ok: false, error: string}>} 结果。
    */
   async function setCompactionSettings(patch) {
@@ -905,26 +951,32 @@ export async function apply(ctx, config = {}) {
       return { ok: false, error: 'settings 服务不可用，无法保存压缩设置' }
     }
     const fields = {}
-    if (typeof patch?.replaceNative === 'boolean') fields.compactReplaceNative = patch.replaceNative
+    const echo = {}
+    if (patch?.replaceNative !== undefined) {
+      if (typeof patch.replaceNative !== 'boolean') return { ok: false, error: 'replaceNative 必须是布尔值' }
+      fields.compactReplaceNative = patch.replaceNative
+      echo.replaceNative = patch.replaceNative
+    }
     if (patch?.thresholdPercent !== undefined) {
       const percent = Number(patch.thresholdPercent)
       if (!Number.isInteger(percent) || percent < 0 || percent > 99) {
         return { ok: false, error: '压缩触发阈值必须是 0–99 的整数（百分数；0 或留空 = 使用宿主原生阈值）' }
       }
       fields.compactThresholdPercent = percent
+      echo.thresholdPercent = percent
+    }
+    for (const key of ['handoffEnabled', 'handoffAutoOpen']) {
+      if (patch?.[key] !== undefined) {
+        if (typeof patch[key] !== 'boolean') return { ok: false, error: `${key} 必须是布尔值` }
+        fields[key] = patch[key]
+        echo[key] = patch[key]
+      }
     }
     if (Object.keys(fields).length === 0) return { ok: false, error: '没有可保存的压缩设置' }
     try {
       await settings.update(SETTINGS_NS, fields)
       compactionOverride.sync()
-      return {
-        ok: true,
-        json: JSON.stringify({
-          replaceNative: fields.compactReplaceNative ?? getLive().compactReplaceNative === true,
-          thresholdPercent: fields.compactThresholdPercent ?? getLive().compactThresholdPercent ?? 0,
-          activeEngines: compactionOverride.count(),
-        }),
-      }
+      return { ok: true, json: JSON.stringify(await compactionSettingsPayload(echo)) }
     } catch (error) {
       return { ok: false, error: messageOf(error) }
     }
@@ -1249,6 +1301,7 @@ export async function apply(ctx, config = {}) {
         if (op !== null && typeof op === 'object') {
           if (op.op === 'compactSettingsGet') return await compactionSettingsInfo()
           if (op.op === 'compactSettingsSet') return await setCompactionSettings(op)
+          if (op.op === 'preserveDocSet') return await setPreserveDocument(op)
         }
       } catch {
         // 非 JSON / 其他 op 交给 tidyHost 处理并返回其错误

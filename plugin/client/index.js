@@ -506,6 +506,338 @@
     descriptor('tidyCall', [OP_PARAM], 'JsonResult', parseJsonResult),
   ])
 
+  // --- 设置页「对话整理」纯逻辑（Node 可测，无 DOM 依赖）。---
+  var DAY_MS = 86400000
+  var TIDY_POLICY_KEYS = Object.freeze([
+    'archiveAfterDays', 'deleteAfterDays', 'trashRetentionDays', 'checkIntervalMinutes', 'autoArchive', 'autoDelete',
+  ])
+  var TIDY_FIELD_META = Object.freeze({
+    archiveAfterDays: { label: '归档阈值', unit: '天', min: 1, max: 3650, summary: function (v) { return '闲置 ' + v + ' 天归档' } },
+    deleteAfterDays: { label: '回收站阈值', unit: '天', min: 1, max: 3650, summary: function (v) { return '闲置 ' + v + ' 天入站' } },
+    trashRetentionDays: { label: '回收站保留', unit: '天', min: 1, max: 3650, summary: function (v) { return '保留 ' + v + ' 天' } },
+    checkIntervalMinutes: { label: '检查间隔', unit: '分钟', min: 1, max: 1440, summary: function (v) { return '每 ' + v + ' 分钟巡检' } },
+    autoArchive: { label: '自动归档', bool: true, summary: function (v) { return v ? '自动归档开' : '自动归档关' } },
+    autoDelete: { label: '自动入站清理', bool: true, summary: function (v) { return v ? '自动入站/清站开' : '自动入站/清站关' } },
+  })
+
+  var TIDY_PRESETS = Object.freeze([
+    Object.freeze({
+      id: 'balanced',
+      label: '均衡省心',
+      tagline: '自动归档 · 手动清站',
+      badge: '推荐',
+      policy: Object.freeze({ archiveAfterDays: 30, deleteAfterDays: 30, trashRetentionDays: 7, checkIntervalMinutes: 60, autoArchive: true, autoDelete: false }),
+    }),
+    Object.freeze({
+      id: 'auto',
+      label: '全自动托管',
+      tagline: '归档清站全自动',
+      badge: '',
+      policy: Object.freeze({ archiveAfterDays: 14, deleteAfterDays: 45, trashRetentionDays: 7, checkIntervalMinutes: 30, autoArchive: true, autoDelete: true }),
+    }),
+    Object.freeze({
+      id: 'manual',
+      label: '全手动掌控',
+      tagline: '绝不自动处理',
+      badge: '',
+      policy: Object.freeze({ archiveAfterDays: 60, deleteAfterDays: 60, trashRetentionDays: 14, checkIntervalMinutes: 120, autoArchive: false, autoDelete: false }),
+    }),
+  ])
+
+  var PRESERVE_TEMPLATES = Object.freeze([
+    Object.freeze({
+      id: 'acceptance',
+      label: '验收与关键数字',
+      content: '- 必须逐字保留用户明确提出的验收标准、阈值数字与关键约束。\n- 必须保留所有配置键名、端口号、命令与文件绝对路径。\n',
+    }),
+    Object.freeze({
+      id: 'git',
+      label: '分支与未提交状态',
+      content: '- 必须保留当前 git 分支名、未提交/未跟踪文件清单与最近一次测试结果。\n- 必须保留当前正在修改的文件路径与未解决的报错原文。\n',
+    }),
+    Object.freeze({
+      id: 'rules',
+      label: '项目规则与禁令',
+      content: '- 必须逐字保留 AGENTS.md / 项目规则中的工程约束与禁止事项（如不自动 commit）。\n- 必须保留用户说过的“不要 / 禁止 / 千万别”类指令原文。\n',
+    }),
+  ])
+
+  /** 预设选项显示：主名 + 副 id（不重复拼接、不把“当前”塞进名字）。 */
+  function presetOptionParts(entry) {
+    var e = entry || {}
+    var id = String(e.id || '')
+    var name = typeof e.name === 'string' && e.name.trim() !== '' ? e.name.trim() : id
+    return { label: name, sub: name !== id ? id : '' }
+  }
+
+  /** 模型选项显示：主名为模型名，副信息为 provider（用于触发器右侧展示来源）。 */
+  function modelOptionParts(entry, groupId) {
+    var e = entry || {}
+    var id = String(e.id || '')
+    var name = typeof e.name === 'string' && e.name.trim() !== '' ? e.name.trim() : id
+    var prefix = groupId ? String(groupId) + '/' : ''
+    var label = prefix && name.indexOf(prefix) === 0 ? name.slice(prefix.length) : name
+    var sub = name !== id ? id : ''
+    if (sub === label) sub = ''
+    return { label: label, sub: sub }
+  }
+
+  /** 初始/切换模型时的推理等级：优先当前合法值，其次模型默认，最后取列表中间档，保证必有明确选中项。 */
+  function pickInitialEffort(efforts, currentEffort, defaultEffort) {
+    var list = Array.isArray(efforts) ? efforts.filter(function (e) { return e && e.id }) : []
+    if (list.length === 0) return ''
+    var ids = list.map(function (e) { return e.id })
+    if (currentEffort && ids.indexOf(currentEffort) !== -1) return currentEffort
+    if (defaultEffort && ids.indexOf(defaultEffort) !== -1) return defaultEffort
+    return list[Math.floor(list.length / 2)].id
+  }
+
+  /** 推理等级选项显示：只保留一个干净的等级名。 */
+  function effortLabelText(entry) {
+    var e = entry || {}
+    return String((typeof e.name === 'string' && e.name !== '' ? e.name : e.id) || '')
+  }
+
+  function tabSwitchDirection(fromKey, toKey, order) {
+    var list = Array.isArray(order) ? order : []
+    var from = list.indexOf(fromKey)
+    var to = list.indexOf(toKey)
+    if (from < 0 || to < 0 || from === to) return 1
+    return to > from ? 1 : -1
+  }
+
+  function matchTidyPreset(policy) {
+    if (!policy || typeof policy !== 'object') return 'custom'
+    for (var i = 0; i < TIDY_PRESETS.length; i++) {
+      var p = TIDY_PRESETS[i].policy
+      var same = true
+      for (var j = 0; j < TIDY_POLICY_KEYS.length; j++) {
+        var k = TIDY_POLICY_KEYS[j]
+        if (policy[k] !== p[k]) { same = false; break }
+      }
+      if (same) return TIDY_PRESETS[i].id
+    }
+    return 'custom'
+  }
+
+  function isSamePolicy(a, b) {
+    if (!a || !b) return false
+    for (var i = 0; i < TIDY_POLICY_KEYS.length; i++) {
+      var k = TIDY_POLICY_KEYS[i]
+      if (a[k] !== b[k]) return false
+    }
+    return true
+  }
+
+  function validateTidyPolicyDraft(rawValues) {
+    var values = rawValues && typeof rawValues === 'object' ? rawValues : {}
+    var errors = {}
+    var policy = {}
+    for (var i = 0; i < TIDY_POLICY_KEYS.length; i++) {
+      var key = TIDY_POLICY_KEYS[i]
+      var meta = TIDY_FIELD_META[key]
+      var raw = values[key]
+      if (meta.bool) {
+        if (typeof raw !== 'boolean') {
+          errors[key] = '开关值无效'
+        } else {
+          policy[key] = raw
+        }
+        continue
+      }
+      var text = typeof raw === 'string' ? raw.trim() : (raw === undefined || raw === null ? '' : String(raw))
+      if (text === '' || !/^\d+$/.test(text)) {
+        errors[key] = '请输入 ' + meta.min + '–' + meta.max + ' 的整数'
+        continue
+      }
+      var n = Number(text)
+      if (!Number.isInteger(n) || n < meta.min || n > meta.max) {
+        errors[key] = '范围是 ' + meta.min + '–' + meta.max + ' ' + meta.unit
+        continue
+      }
+      policy[key] = n
+    }
+    return { ok: Object.keys(errors).length === 0, errors: errors, policy: policy }
+  }
+
+  function parseCompactThreshold(raw) {
+    var text = typeof raw === 'string' ? raw.trim() : (raw === undefined || raw === null ? '' : String(raw))
+    if (text === '' || text === '0') return { ok: true, percent: 0 }
+    if (!/^\d+$/.test(text)) return { ok: false, error: '请输入 0–99 的整数（0 或留空 = 跟随原生）' }
+    var n = Number(text)
+    if (!Number.isInteger(n) || n < 0 || n > 99) return { ok: false, error: '请输入 0–99 的整数（0 或留空 = 跟随原生）' }
+    return { ok: true, percent: n }
+  }
+
+  function compactThresholdMeta(percent) {
+    var p = Number(percent)
+    if (!isFiniteNumber(p) || p <= 0) {
+      return {
+        percent: 0,
+        isNative: true,
+        sliderValue: 80,
+        badge: '原生',
+        tone: 'neutral',
+        headline: '跟随宿主原生触发时机',
+        detail: '由 DSH 默认策略决定何时自动压缩；手动 /compact 随时可用。',
+      }
+    }
+    var clamped = Math.max(1, Math.min(99, Math.round(p)))
+    var sliderValue = Math.max(20, Math.min(95, clamped))
+    if (clamped < 40) {
+      return {
+        percent: clamped, isNative: false, sliderValue: sliderValue, badge: '激进省流', tone: 'warn',
+        headline: '上下文用到 ' + clamped + '% 即压缩',
+        detail: '最省空间、长任务更轻快；原文更早折叠，细节可用 kt_recall 取回。',
+      }
+    }
+    if (clamped <= 60) {
+      return {
+        percent: clamped, isNative: false, sliderValue: sliderValue, badge: '均衡区间', tone: 'good',
+        headline: '上下文用到 ' + clamped + '% 时压缩',
+        detail: '空间余量与上下文完整度较均衡，适合大多数日常开发会话。',
+      }
+    }
+    return {
+      percent: clamped, isNative: false, sliderValue: sliderValue, badge: '晚压保真', tone: 'neutral',
+      headline: '上下文用到 ' + clamped + '% 才压缩',
+      detail: '尽量保留更多原文上下文，但单次压缩前占用的上下文更长。',
+    }
+  }
+
+  function describeTidyEffect(policy) {
+    var p = policy || {}
+    var a = p.archiveAfterDays
+    var d = p.deleteAfterDays
+    var t = p.trashRetentionDays
+    if (p.autoArchive && p.autoDelete) {
+      return '未归档且闲置满 ' + a + ' 天自动归档；已归档且闲置满 ' + d + ' 天自动移入回收站；回收站满 ' + t + ' 天自动物理删除（不可恢复）。'
+    }
+    if (p.autoArchive && !p.autoDelete) {
+      return '未归档且闲置满 ' + a + ' 天自动归档（随时可取消归档）；移入回收站与彻底清理由你手动确认。'
+    }
+    if (!p.autoArchive && p.autoDelete) {
+      return '已归档且闲置满 ' + d + ' 天的对话自动移入回收站，回收站满 ' + t + ' 天后自动物理清理；未归档对话不自动归档。'
+    }
+    return '插件不会自动归档、移入回收站或清理任何对话，全部由你在本页手动执行。'
+  }
+
+  function diffPolicyFields(patch, base) {
+    var out = []
+    var p = patch && typeof patch === 'object' ? patch : {}
+    var b = base && typeof base === 'object' ? base : {}
+    for (var i = 0; i < TIDY_POLICY_KEYS.length; i++) {
+      var key = TIDY_POLICY_KEYS[i]
+      if (!Object.prototype.hasOwnProperty.call(p, key) || p[key] === undefined) continue
+      if (p[key] === b[key]) continue
+      var meta = TIDY_FIELD_META[key]
+      out.push({ key: key, label: meta.label, text: meta.summary(p[key]) })
+    }
+    return out
+  }
+
+  function effectivePolicyFor(state, workspaceId) {
+    var s = state && typeof state === 'object' ? state : {}
+    var out = Object.assign({}, s.global || {})
+    var patch = workspaceId !== undefined && s.workspaces ? s.workspaces[workspaceId] : undefined
+    if (patch && typeof patch === 'object') {
+      Object.keys(patch).forEach(function (key) {
+        if (Object.prototype.hasOwnProperty.call(TIDY_FIELD_META, key)) out[key] = patch[key]
+      })
+    }
+    return out
+  }
+
+  function trashDaysLeft(item, state, now) {
+    var entry = item || {}
+    var policy = effectivePolicyFor(state, entry.workspaceId)
+    var retention = Number(policy.trashRetentionDays)
+    if (!isFiniteNumber(retention) || retention <= 0) retention = 7
+    var at = Number(entry.trashedAt)
+    var refNow = isFiniteNumber(now) ? now : Date.now()
+    if (!isFiniteNumber(at) || at <= 0) return { expired: entry.expired === true, daysLeft: retention }
+    var remainingMs = at + retention * DAY_MS - refNow
+    return {
+      expired: entry.expired === true || remainingMs <= 0,
+      daysLeft: remainingMs <= 0 ? 0 : Math.max(1, Math.ceil(remainingMs / DAY_MS)),
+    }
+  }
+
+  function formatRelativeTimeText(ms, now) {
+    if (!isFiniteNumber(ms) || ms <= 0) return '—'
+    var refNow = isFiniteNumber(now) ? now : Date.now()
+    var diff = Math.max(0, refNow - ms)
+    if (diff < 45000) return '刚刚'
+    if (diff < 3600000) return Math.max(1, Math.floor(diff / 60000)) + ' 分钟前'
+    if (diff < DAY_MS) return Math.max(1, Math.floor(diff / 3600000)) + ' 小时前'
+    if (diff < 30 * DAY_MS) return Math.max(1, Math.floor(diff / DAY_MS)) + ' 天前'
+    return formatFullTimeText(ms).slice(0, 10)
+  }
+
+  function formatFullTimeText(ms) {
+    if (!isFiniteNumber(ms) || ms <= 0) return '—'
+    try {
+      return new Intl.DateTimeFormat('zh-CN', {
+        year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
+      }).format(new Date(ms))
+    } catch {
+      return formatTimeText(ms)
+    }
+  }
+
+  function sessionDisplayTitle(item, titles) {
+    var entry = item || {}
+    if (typeof entry.title === 'string' && entry.title.trim() !== '') return entry.title
+    var id = String(entry.sessionId || '')
+    if (titles && typeof titles[id] === 'string' && titles[id].trim() !== '') return titles[id]
+    return id ? '对话 · ' + shortIdText(id) : '未命名对话'
+  }
+
+  function truncateMiddleText(text, maxChars) {
+    var s = String(text || '')
+    var limit = isFiniteNumber(maxChars) && maxChars > 8 ? maxChars : 36
+    if (s.length <= limit) return s
+    return s.slice(0, limit - 1) + '…'
+  }
+
+  function describeAuditEntry(entry, titles, now) {
+    var e = entry && typeof entry === 'object' ? entry : {}
+    var count = isFiniteNumber(e.count) ? e.count : (Array.isArray(e.items) ? e.items.length : 1)
+    var action = String(e.action || '')
+    var map = {
+      policy: { verb: '更新了整理策略', tone: 'info', icon: 'sliders' },
+      archive: { verb: '归档了 ' + count + ' 个对话', tone: 'accent', icon: 'archive' },
+      'archive-batch': { verb: '批量归档了 ' + count + ' 个对话', tone: 'accent', icon: 'archive' },
+      unarchive: { verb: '取消归档了 ' + count + ' 个对话', tone: 'info', icon: 'undo' },
+      trash: { verb: '将 ' + count + ' 个对话移入回收站', tone: 'warn', icon: 'trash' },
+      'trash-batch': { verb: '将 ' + count + ' 个对话移入回收站', tone: 'warn', icon: 'trash' },
+      restore: { verb: '从回收站恢复了 ' + count + ' 个对话', tone: 'good', icon: 'undo' },
+      purge: { verb: '永久清理了 ' + count + ' 个回收站条目', tone: 'danger', icon: 'trash' },
+    }
+    var spec = map[action] || { verb: action || '执行了一次整理操作', tone: 'neutral', icon: 'clock' }
+    var preview = ''
+    if (Array.isArray(e.items) && e.items.length > 0) {
+      var first = e.items[0] || {}
+      var firstTitle = (typeof first.title === 'string' && first.title.trim() !== '')
+        ? first.title
+        : (titles && first.sessionId && titles[first.sessionId] ? titles[first.sessionId] : '')
+      if (firstTitle) preview = truncateMiddleText(firstTitle, 28) + (e.items.length > 1 || count > 1 ? ' 等' : '')
+    }
+    if (!preview && action === 'policy' && isFiniteNumber(e.workspaceOverrides)) {
+      preview = e.workspaceOverrides > 0 ? '含 ' + e.workspaceOverrides + ' 个工作区独立规则' : '全局默认策略'
+    }
+    if (!preview && isFiniteNumber(e.bytes) && e.bytes > 0) preview = formatBytesText(e.bytes)
+    return {
+      title: spec.verb,
+      preview: preview,
+      tone: spec.tone,
+      icon: spec.icon,
+      actorLabel: e.actor === 'auto' ? '自动巡检' : e.actor === 'command' ? '命令' : '',
+      timeText: formatRelativeTimeText(e.at, now),
+      fullTime: formatFullTimeText(e.at),
+    }
+  }
+
   var core = Object.freeze({
     PACKAGE: PACKAGE,
     PROJECTION_KEY: PROJECTION_KEY,
@@ -538,6 +870,28 @@
     buildCompactDocState: buildCompactDocState,
     createCompactDocDefinition: createCompactDocDefinition,
     COMPACT_KIND: COMPACT_KIND,
+    TIDY_POLICY_KEYS: TIDY_POLICY_KEYS,
+    TIDY_FIELD_META: TIDY_FIELD_META,
+    TIDY_PRESETS: TIDY_PRESETS,
+    PRESERVE_TEMPLATES: PRESERVE_TEMPLATES,
+    presetOptionParts: presetOptionParts,
+    modelOptionParts: modelOptionParts,
+    effortLabelText: effortLabelText,
+    pickInitialEffort: pickInitialEffort,
+    tabSwitchDirection: tabSwitchDirection,
+    matchTidyPreset: matchTidyPreset,
+    isSamePolicy: isSamePolicy,
+    validateTidyPolicyDraft: validateTidyPolicyDraft,
+    parseCompactThreshold: parseCompactThreshold,
+    compactThresholdMeta: compactThresholdMeta,
+    describeTidyEffect: describeTidyEffect,
+    diffPolicyFields: diffPolicyFields,
+    effectivePolicyFor: effectivePolicyFor,
+    trashDaysLeft: trashDaysLeft,
+    formatRelativeTimeText: formatRelativeTimeText,
+    formatFullTimeText: formatFullTimeText,
+    sessionDisplayTitle: sessionDisplayTitle,
+    describeAuditEntry: describeAuditEntry,
   })
 
   if (typeof globalScope !== 'undefined' && globalScope) {
@@ -565,10 +919,13 @@
       var createElement = react.createElement
       var useState = react.useState
       var useEffect = react.useEffect
+      var useLayoutEffect = react.useLayoutEffect || useEffect
       var useMemo = react.useMemo
       var useRef = react.useRef
       var useSyncExternalStore = react.useSyncExternalStore
       var createPortal = ReactDOM && typeof ReactDOM.createPortal === 'function' ? ReactDOM.createPortal : null
+      var uiPrimitives = null
+      try { uiPrimitives = require('@deepseek-ai/dsh-client-ui-primitives/client') } catch { uiPrimitives = null }
 
       var EMPTY_NODES = []
 
@@ -605,8 +962,9 @@
       var STYLES = [
         '.kt-rewind-actions { display: inline-flex; align-items: center; gap: 8px; margin-inline-start: 0; vertical-align: middle; }',
         '.kt-rewind-action-wrap { position: relative; display: inline-flex; width: 28px; height: 28px; }',
-        '.kt-rewind-action { appearance: none; border: none; background: transparent; color: var(--dsw-alias-label-tertiary, #adb2b8); display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 6px; border-radius: 8px; box-sizing: border-box; cursor: pointer; transition: all; }',
-        '.kt-rewind-action:hover:not(:disabled), .kt-rewind-action:focus-visible:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,0.12)); color: var(--dsw-alias-label-primary, #222); outline: none; }',
+        '.kt-rewind-action { appearance: none; border: none; background: transparent; color: var(--dsw-alias-label-tertiary, #adb2b8); display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 6px; border-radius: 8px; box-sizing: border-box; cursor: pointer; transition: background-color 120ms ease, color 120ms ease; }',
+        '.kt-rewind-action:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,0.12)); color: var(--dsw-alias-label-primary, #222); }',
+        '.kt-rewind-action:focus-visible:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,0.12)); color: var(--dsw-alias-label-primary, #222); outline: 2px solid var(--dsw-alias-state-business-primary, #3b6fd8); outline-offset: 2px; }',
         '.kt-rewind-action:disabled { opacity: 0.45; cursor: default; }',
         '.kt-rewind-action[data-danger="1"]:hover:not(:disabled) { color: var(--dsw-alias-state-error-primary, #c0392b); }',
         '.kt-rewind-action-icon { display: block; width: 15px; height: 15px; flex: none; }',
@@ -634,22 +992,398 @@
         '.kt-rewind-menu-item:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,0.12)); }',
         '.kt-rewind-menu-item:disabled { opacity: 0.45; cursor: default; }',
         '.kt-rewind-modal-wide { width: min(620px, 100%); }',
-        '.kt-rewind-tidy { display: flex; flex-direction: column; gap: 14px; font-size: 13px; line-height: 1.55; color: var(--dsw-alias-label-primary, inherit); max-width: 860px; }',
-        '.kt-rewind-tidy h3 { margin: 0 0 6px; font-size: 14px; font-weight: 600; }',
-        '.kt-rewind-tidy-section { border: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.22)); border-radius: 8px; padding: 12px 14px; }',
-        '.kt-rewind-tidy-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px 14px; margin: 6px 0 10px; }',
-        '.kt-rewind-tidy-field { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--dsw-alias-label-secondary, inherit); }',
-        '.kt-rewind-tidy-input { width: 100%; box-sizing: border-box; padding: 4px 8px; border-radius: 6px; border: 1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.35)); background: transparent; color: inherit; font: inherit; font-size: 13px; }',
-        '.kt-rewind-tidy-check { display: flex; align-items: center; gap: 6px; font-size: 12px; }',
-        '.kt-rewind-tidy-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 6px; }',
-        '.kt-rewind-tidy-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 5px 0; border-top: 1px dashed var(--dsw-alias-border-l1, rgba(127,127,127,0.18)); }',
-        '.kt-rewind-tidy-row:first-child { border-top: none; }',
-        '.kt-rewind-tidy-meta { color: var(--dsw-alias-label-caption, #8a8f98); font-size: 12px; }',
-        '.kt-rewind-tidy-list { margin: 0; padding: 0; list-style: none; max-height: 220px; overflow: auto; }',
-        '.kt-rewind-tidy-error { color: var(--dsw-alias-state-error-primary, #c0392b); font-size: 12px; overflow-wrap: anywhere; }',
-        '.kt-rewind-tidy-ok { color: var(--dsw-alias-state-success-primary, #1a7f37); font-size: 12px; }',
-        '.kt-rewind-tidy-confirm { margin-top: 8px; padding: 8px 10px; border-radius: 6px; background: var(--dsw-alias-bg-layer-1, rgba(127,127,127,0.08)); border: 1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.2)); }',
-        '.kt-rewind-tidy-badge { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 999px; border: 1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.35)); color: var(--dsw-alias-label-caption, #8a8f98); margin-left: 6px; }',
+        ':root {',
+        '  --kt-r-bg-canvas: #FFFCF0;',
+        '  --kt-r-bg-card: #F2F0E5;',
+        '  --kt-r-bg-well: #FFFCF0;',
+        '  --kt-r-bg-raised: #FFFCF0;',
+        '  --kt-r-bg-hover: #E6E4D9;',
+        '  --kt-r-border: #E6E4D9;',
+        '  --kt-r-border-strong: #DAD8CE;',
+        '  --kt-r-text: #100F0F;',
+        '  --kt-r-text-strong: #100F0F;',
+        '  --kt-r-text-muted: #6F6E69;',
+        '  --kt-r-text-dim: #6F6E69;',
+        '  --kt-r-accent: #BC5215;',
+        '  --kt-r-accent-hover: #9D4310;',
+        '  --kt-r-accent-text: #9D4310;',
+        '  --kt-r-accent-contrast: #FFFCF0;',
+        '  --kt-r-accent-soft: rgba(188, 82, 21, 0.09);',
+        '  --kt-r-accent-soft-2: #FFE7CE;',
+        '  --kt-r-accent-border: rgba(188, 82, 21, 0.38);',
+        '  --kt-r-success: #5E780A;',
+        '  --kt-r-success-bg: rgba(102, 128, 11, 0.11);',
+        '  --kt-r-danger: #AF3029;',
+        '  --kt-r-danger-bg: rgba(175, 48, 41, 0.08);',
+        '  --kt-r-danger-border: rgba(175, 48, 41, 0.28);',
+        '  --kt-r-danger-solid: #AF3029;',
+        '  --kt-r-danger-solid-hover: #942822;',
+        '  --kt-r-on-danger: #FFFCF0;',
+        '  --kt-r-warn: #8A6801;',
+        '  --kt-r-warn-bg: rgba(173, 131, 1, 0.12);',
+        '  --kt-r-warn-border: rgba(173, 131, 1, 0.28);',
+        '  --kt-r-info: #205EA6;',
+        '  --kt-r-info-bg: rgba(32, 94, 166, 0.09);',
+        '  --kt-r-cyan: #24837B;',
+        '  --kt-r-cyan-bg: rgba(36, 131, 123, 0.11);',
+        '  --kt-r-card-shadow: 0 1px 2px rgba(16, 15, 15, 0.03);',
+        '  --kt-r-pop-shadow: 0 18px 50px rgba(16, 15, 15, 0.18), 0 4px 12px rgba(16, 15, 15, 0.08);',
+        '  --kt-r-switch-thumb-off: #FFFFFF;',
+        '  --kt-r-ease-out: cubic-bezier(0.23, 1, 0.32, 1);',
+        '  --kt-r-ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);',
+        '  --kt-r-spring: cubic-bezier(0.34, 1.5, 0.64, 1);',
+        '  --kt-r-tab-ind-bg: linear-gradient(135deg, #FFE7CE, #FED3AF);',
+        '  --kt-r-tab-ind-border: rgba(188, 82, 21, 0.5);',
+        '  --kt-r-tab-ind-shadow: 0 4px 14px -4px rgba(188, 82, 21, 0.28);',
+        '}',
+        'body[data-ds-dark-theme] {',
+        '  --kt-r-bg-canvas: #100F0F;',
+        '  --kt-r-bg-card: #1C1B1A;',
+        '  --kt-r-bg-well: #141312;',
+        '  --kt-r-bg-raised: #282726;',
+        '  --kt-r-bg-hover: #343331;',
+        '  --kt-r-border: rgba(206, 205, 195, 0.09);',
+        '  --kt-r-border-strong: #343331;',
+        '  --kt-r-text: #CECDC3;',
+        '  --kt-r-text-strong: #F2F0E5;',
+        '  --kt-r-text-muted: #9F9D96;',
+        '  --kt-r-text-dim: #878580;',
+        '  --kt-r-accent: #DA702C;',
+        '  --kt-r-accent-hover: #EC8B49;',
+        '  --kt-r-accent-text: #EC8B49;',
+        '  --kt-r-accent-contrast: #100F0F;',
+        '  --kt-r-accent-soft: rgba(218, 112, 44, 0.13);',
+        '  --kt-r-accent-soft-2: #40200D;',
+        '  --kt-r-accent-border: rgba(218, 112, 44, 0.46);',
+        '  --kt-r-success: #A0AF54;',
+        '  --kt-r-success-bg: rgba(135, 154, 57, 0.14);',
+        '  --kt-r-danger: #E8705F;',
+        '  --kt-r-danger-bg: rgba(209, 77, 65, 0.12);',
+        '  --kt-r-danger-border: rgba(209, 77, 65, 0.34);',
+        '  --kt-r-danger-solid: #AF3029;',
+        '  --kt-r-danger-solid-hover: #C03E35;',
+        '  --kt-r-on-danger: #FFFCF0;',
+        '  --kt-r-warn: #DFB431;',
+        '  --kt-r-warn-bg: rgba(208, 162, 21, 0.13);',
+        '  --kt-r-warn-border: rgba(208, 162, 21, 0.3);',
+        '  --kt-r-info: #92BFDB;',
+        '  --kt-r-info-bg: rgba(67, 133, 190, 0.14);',
+        '  --kt-r-cyan: #3AA99F;',
+        '  --kt-r-cyan-bg: rgba(58, 169, 159, 0.13);',
+        '  --kt-r-card-shadow: 0 1px 0 rgba(255, 255, 255, 0.025) inset, 0 8px 20px -14px rgba(0, 0, 0, 0.6);',
+        '  --kt-r-switch-thumb-off: #CECDC3;',
+        '  --kt-r-pop-shadow: 0 24px 64px rgba(0, 0, 0, 0.62), 0 4px 16px rgba(0, 0, 0, 0.4);',
+        '  --kt-r-tab-ind-bg: linear-gradient(135deg, rgba(218, 112, 44, 0.28), rgba(218, 112, 44, 0.12)), #282726;',
+        '  --kt-r-tab-ind-border: rgba(236, 139, 73, 0.72);',
+        '  --kt-r-tab-ind-shadow: 0 4px 20px -4px rgba(218, 112, 44, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.08);',
+        '}',
+        '.kt-rewind-tidy { box-sizing: border-box; display: flex; flex-direction: column; gap: 12px; width: 100%; max-width: 100%; min-width: 0; padding: 16px; border-radius: 20px; border: 1px solid var(--kt-r-border); background: var(--kt-r-bg-canvas); color: var(--kt-r-text); font-family: var(--dsw-font-family, inherit); font-size: 13px; line-height: 1.55; }',
+        '.kt-rewind-tidy *, .kt-r-modal-frame *, .kt-r-toast-fallback * { box-sizing: border-box; }',
+        '.kt-rewind-tidy button, .kt-r-modal-frame button, .kt-rewind-tidy input, .kt-rewind-tidy textarea, .kt-rewind-tidy select { font-family: inherit; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }',
+        '.kt-rewind-tidy button:focus-visible, .kt-r-modal-frame button:focus-visible { outline: 2px solid var(--kt-r-accent); outline-offset: 2px; }',
+        '.kt-rewind-tidy h3 { margin: 0; }',
+        '.kt-r-topbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 2px 2px 0; }',
+        '.kt-r-brand { display: flex; align-items: center; gap: 9px; min-width: 0; }',
+        '.kt-r-brand-mark { flex: none; width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; background: var(--kt-r-accent-soft-2); color: var(--kt-r-accent-text); border: 1px solid var(--kt-r-accent-border); }',
+        '.kt-r-title { margin: 0; font-size: 17px; line-height: 24px; font-weight: 600; letter-spacing: -0.01em; color: var(--kt-r-text-strong); text-wrap: balance; }',
+        '.kt-r-status-pill { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 9px; border-radius: 999px; background: var(--kt-r-bg-card); border: 1px solid var(--kt-r-border-strong); color: var(--kt-r-text-muted); font-size: 11.5px; line-height: 22px; white-space: nowrap; flex: none; }',
+        '.kt-r-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: currentColor; corner-shape: round; }',
+        '.kt-r-dot-good { color: var(--kt-r-success); }',
+        '.kt-r-dot-accent { color: var(--kt-r-accent-text); }',
+        '.kt-r-dot-warn { color: var(--kt-r-warn); }',
+        '.kt-r-tabs { position: relative; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px; padding: 3px; border-radius: 12px; background: var(--kt-r-bg-card); border: 1px solid var(--kt-r-border); }',
+        '.kt-r-tabs-ind { position: absolute; top: 3px; bottom: 3px; left: 0; width: calc((100% - 10px) / 3); border-radius: 9px; background: var(--kt-r-tab-ind-bg); border: 1px solid var(--kt-r-tab-ind-border); box-shadow: var(--kt-r-tab-ind-shadow); transform: translate3d(0, 0, 0); pointer-events: none; will-change: transform; }',
+        '.kt-r-stage { position: relative; width: 100%; min-width: 0; }',
+        '.kt-r-stage-item { width: 100%; min-width: 0; }',
+        '.kt-r-stage-item[data-exiting="true"] { position: absolute; left: 0; right: 0; top: 0; pointer-events: none; }',
+        '.kt-r-collapse { height: 0; opacity: 0; }',
+        '.kt-r-collapse-inner { min-width: 0; }',
+        '.kt-r-tab { position: relative; z-index: 1; display: flex; align-items: center; justify-content: center; gap: 6px; height: 34px; min-width: 0; padding: 0 8px; border: 0; border-radius: 9px; background: transparent; color: var(--kt-r-text-muted); font-size: 12.5px; font-weight: 500; line-height: 20px; cursor: pointer; white-space: nowrap; transition: color 300ms var(--kt-r-ease-drawer), background-color 140ms ease, transform 200ms var(--kt-r-spring); }',
+        '.kt-r-tab[aria-selected="true"] { color: var(--kt-r-text-strong); font-weight: 600; }',
+        '.kt-r-tab:active { transform: scale(0.95); }',
+        '.kt-r-tab svg { flex: none; opacity: 0.85; transition: color 240ms var(--kt-r-ease-drawer), opacity 160ms ease; }',
+        '.kt-r-tab[aria-selected="true"] svg { color: var(--kt-r-accent-text); opacity: 1; }',
+        '.kt-r-tab-count { display: inline-flex; align-items: center; justify-content: center; min-width: 17px; height: 17px; padding: 0 5px; border-radius: 999px; background: var(--kt-r-accent-soft); color: var(--kt-r-accent-text); font-size: 10.5px; font-weight: 600; line-height: 17px; font-variant-numeric: tabular-nums; }',
+        '.kt-r-tab-count-neutral { background: var(--kt-r-bg-hover); color: var(--kt-r-text-muted); }',
+        '.kt-r-panel { display: flex; flex-direction: column; gap: 12px; min-width: 0; }',
+        '.kt-r-card { display: flex; flex-direction: column; gap: 12px; min-width: 0; padding: 14px 15px; border-radius: 14px; background: var(--kt-r-bg-card); border: 1px solid var(--kt-r-border); box-shadow: var(--kt-r-card-shadow); }',
+        '.kt-r-card-hero { background: var(--kt-r-bg-card); border-color: var(--kt-r-border); }',
+        '.kt-r-card-hero[data-pending="true"] { background: radial-gradient(120% 160% at 0% 0%, var(--kt-r-accent-soft) 0%, transparent 58%), var(--kt-r-bg-card); border-color: var(--kt-r-accent-border); }',
+        '.kt-r-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; }',
+        '.kt-r-card-head-left { display: flex; align-items: center; gap: 8px; min-width: 0; }',
+        '.kt-r-card-title { font-size: 13.5px; font-weight: 600; line-height: 20px; color: var(--kt-r-text-strong); text-wrap: balance; }',
+        '.kt-r-card-sub { margin: 2px 0 0; font-size: 12px; line-height: 18px; color: var(--kt-r-text-muted); }',
+        '.kt-r-card-right { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-shrink: 0; flex-wrap: wrap; }',
+        '.kt-r-badge { display: inline-flex; align-items: center; gap: 4px; min-height: 21px; padding: 0 8px; border-radius: 999px; font-size: 11px; font-weight: 500; line-height: 19px; white-space: nowrap; border: 1px solid transparent; flex: none; }',
+        '.kt-r-badge-neutral { background: var(--kt-r-bg-hover); color: var(--kt-r-text-muted); }',
+        '.kt-r-badge-accent { background: var(--kt-r-accent-soft); color: var(--kt-r-accent-text); border-color: var(--kt-r-accent-border); }',
+        '.kt-r-badge-good { background: var(--kt-r-success-bg); color: var(--kt-r-success); }',
+        '.kt-r-badge-warn { background: var(--kt-r-warn-bg); color: var(--kt-r-warn); }',
+        '.kt-r-badge-danger { background: var(--kt-r-danger-bg); color: var(--kt-r-danger); }',
+        '.kt-r-badge-info { background: var(--kt-r-info-bg); color: var(--kt-r-info); }',
+        '.kt-r-badge-cyan { background: var(--kt-r-cyan-bg); color: var(--kt-r-cyan); }',
+        '.kt-r-icon-tile { flex: none; width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; background: var(--kt-r-accent-soft-2); color: var(--kt-r-accent-text); }',
+        '.kt-r-icon-tile-accent { background: var(--kt-r-accent-soft); color: var(--kt-r-accent-text); }',
+        '.kt-r-icon-tile-good { background: var(--kt-r-success-bg); color: var(--kt-r-success); }',
+        '.kt-r-icon-tile-warn { background: var(--kt-r-warn-bg); color: var(--kt-r-warn); }',
+        '.kt-r-icon-tile-danger { background: var(--kt-r-danger-bg); color: var(--kt-r-danger); }',
+        '.kt-r-icon-tile-info { background: var(--kt-r-info-bg); color: var(--kt-r-info); }',
+        '.kt-r-icon-tile-cyan { background: var(--kt-r-cyan-bg); color: var(--kt-r-cyan); }',
+        '.kt-r-icon-tile-neutral { background: var(--kt-r-bg-hover); color: var(--kt-r-text-muted); }',
+        '.kt-r-btn { appearance: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px; min-width: 0; padding: 0 12px; border-radius: 8px; border: 1px solid var(--kt-r-border-strong); background: var(--kt-r-bg-raised); color: var(--kt-r-text); font-size: 12.5px; font-weight: 500; line-height: 1; cursor: pointer; white-space: nowrap; flex-shrink: 0; transition: transform 220ms var(--kt-r-spring), background-color 140ms ease, border-color 140ms ease, color 140ms ease; }',
+        '.kt-r-btn:active:not(:disabled) { transform: scale(0.94); }',
+        '.kt-r-btn:disabled { opacity: 0.5; cursor: default; }',
+        '.kt-r-btn-sm { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 7px; }',
+        '.kt-r-btn-ghost { background: transparent; border-color: transparent; color: var(--kt-r-text-muted); }',
+        '.kt-r-btn-primary { background: var(--kt-r-accent); border-color: var(--kt-r-accent); color: var(--kt-r-accent-contrast); font-weight: 600; }',
+        '.kt-r-btn-danger-ghost { background: transparent; border-color: var(--kt-r-danger-border); color: var(--kt-r-danger); }',
+        '.kt-r-btn-danger-solid { background: var(--kt-r-danger-solid); border-color: var(--kt-r-danger-solid); color: var(--kt-r-on-danger); font-weight: 600; }',
+        '.kt-r-btn-warn-outline { background: transparent; border-color: var(--kt-r-warn-border); color: var(--kt-r-warn); }',
+        '@media (hover: hover) {',
+        '  .kt-r-btn:hover:not(:disabled) { background: var(--kt-r-bg-hover); }',
+        '  .kt-r-btn-ghost:hover:not(:disabled) { background: var(--kt-r-bg-hover); color: var(--kt-r-text); }',
+        '  .kt-r-btn-primary:hover:not(:disabled) { background: var(--kt-r-accent-hover); border-color: var(--kt-r-accent-hover); }',
+        '  .kt-r-btn-danger-solid:hover:not(:disabled) { background: var(--kt-r-danger-solid-hover); border-color: var(--kt-r-danger-solid-hover); }',
+        '  .kt-r-btn-danger-ghost:hover:not(:disabled) { background: var(--kt-r-danger-bg); }',
+        '  .kt-r-btn-warn-outline:hover:not(:disabled) { background: var(--kt-r-warn-bg); }',
+        '  .kt-r-mode-card:hover:not(:disabled) { border-color: var(--kt-r-accent-border); }',
+        '  .kt-r-preset-card:hover:not(:disabled) { border-color: var(--kt-r-accent-border); }',
+        '  .kt-r-chip:hover:not(:disabled) { border-color: var(--kt-r-accent-border); color: var(--kt-r-accent-text); }',
+        '  .kt-r-icon-btn:hover:not(:disabled) { background: var(--kt-r-bg-hover); color: var(--kt-r-text-strong); }',
+        '  .kt-r-disclosure:hover { background: var(--kt-r-bg-hover); }',
+        '}',
+        '@media (hover: hover) and (pointer: fine) {',
+        '  .kt-r-mode-card:hover:not(:disabled):not([data-active="true"]), .kt-r-preset-card:hover:not(:disabled):not([data-active="true"]) { transform: translateY(-1px); }',
+        '}',
+        '.kt-r-icon-btn { appearance: none; display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 7px; background: transparent; color: var(--kt-r-text-muted); cursor: pointer; flex: none; transition: transform 140ms var(--kt-r-ease-out), background-color 140ms ease, color 140ms ease; }',
+        '.kt-r-icon-btn:active:not(:disabled) { transform: scale(0.95); }',
+        '.kt-r-icon-btn:disabled { opacity: 0.45; cursor: default; }',
+        '.kt-r-spin { display: inline-block; width: 12px; height: 12px; border: 1.5px solid currentColor; border-top-color: transparent; border-radius: 50%; flex: none; animation: kt-r-rotate 0.65s linear infinite; corner-shape: round; }',
+        '@keyframes kt-r-rotate { to { transform: rotate(360deg); } }',
+        '.kt-r-mode-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }',
+        '.kt-r-mode-card { appearance: none; display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 12px; border-radius: 10px; border: 1px solid var(--kt-r-border-strong); background: var(--kt-r-bg-well); color: var(--kt-r-text); text-align: left; cursor: pointer; transition: transform 240ms var(--kt-r-spring), background-color 200ms ease, border-color 200ms ease, box-shadow 240ms ease; }',
+        '.kt-r-mode-card:active:not(:disabled) { transform: scale(0.96); }',
+        '.kt-r-mode-card:disabled { cursor: default; }',
+        '.kt-r-mode-card[data-active="true"] { background: var(--kt-r-accent-soft); border-color: var(--kt-r-accent); box-shadow: 0 0 0 3px var(--kt-r-accent-soft); }',
+        '.kt-r-mode-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }',
+        '.kt-r-mode-name { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--kt-r-text-strong); min-width: 0; flex-wrap: wrap; }',
+        '.kt-r-radio { flex: none; width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid var(--kt-r-border-strong); background: var(--kt-r-bg-well); display: grid; place-items: center; corner-shape: round; transition: border-color 140ms ease; }',
+        '.kt-r-mode-card[data-active="true"] .kt-r-radio { border-color: var(--kt-r-accent); }',
+        '.kt-r-radio::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--kt-r-accent); opacity: 0; transform: scale(0.3); transition: opacity 140ms ease, transform 320ms var(--kt-r-spring); corner-shape: round; }',
+        '.kt-r-mode-card[data-active="true"] .kt-r-radio::after { opacity: 1; transform: scale(1); }',
+        '.kt-r-mode-desc { font-size: 12px; line-height: 18px; color: var(--kt-r-text-muted); text-wrap: pretty; }',
+        '.kt-r-preset-tag { position: absolute; top: 9px; right: 9px; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; background: var(--kt-r-accent-soft); color: var(--kt-r-accent-text); font-weight: 600; }',
+        '.kt-r-fact-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding-top: 10px; border-top: 0.5px solid var(--kt-r-border); font-size: 11.5px; color: var(--kt-r-text-muted); }',
+        '.kt-r-fact { display: inline-flex; align-items: center; gap: 5px; }',
+        '.kt-r-fact svg { color: var(--kt-r-cyan); flex: none; }',
+        '.kt-r-threshold-hero { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }',
+        '.kt-r-big-num { font-size: 24px; line-height: 28px; font-weight: 600; letter-spacing: -0.02em; color: var(--kt-r-accent-text); font-variant-numeric: tabular-nums; white-space: nowrap; }',
+        '.kt-r-gauge-box { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px 8px; border-radius: 10px; background: var(--kt-r-bg-well); border: 1px solid var(--kt-r-border); }',
+        '.kt-r-range { -webkit-appearance: none; appearance: none; width: 100%; height: 24px; margin: 0; background: transparent; cursor: pointer; }',
+        '.kt-r-range::-webkit-slider-runnable-track { height: 6px; border-radius: 999px; background: linear-gradient(to right, var(--kt-r-accent) 0 var(--kt-r-pct), var(--kt-r-bg-hover) var(--kt-r-pct) 100%); }',
+        '.kt-r-range::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 18px; height: 18px; margin-top: -6px; border-radius: 50%; background: var(--kt-r-bg-raised); border: 2.5px solid var(--kt-r-accent); box-shadow: 0 1px 4px rgba(0,0,0,0.32); transition: transform 120ms var(--kt-r-ease-out); corner-shape: round; }',
+        '.kt-r-range::-moz-range-track { height: 6px; border-radius: 999px; background: var(--kt-r-bg-hover); }',
+        '.kt-r-range::-moz-range-progress { height: 6px; border-radius: 999px; background: var(--kt-r-accent); }',
+        '.kt-r-range::-moz-range-thumb { width: 14px; height: 14px; border-radius: 50%; background: var(--kt-r-bg-raised); border: 2.5px solid var(--kt-r-accent); box-shadow: 0 1px 4px rgba(0,0,0,0.32); }',
+        '@media (hover: hover) { .kt-r-range:hover::-webkit-slider-thumb { transform: scale(1.1); } }',
+        '.kt-r-range:active::-webkit-slider-thumb { transform: scale(1.14); }',
+        '.kt-r-range[data-native="true"]::-webkit-slider-runnable-track { background: linear-gradient(to right, var(--kt-r-text-dim) 0 var(--kt-r-pct), var(--kt-r-bg-hover) var(--kt-r-pct) 100%); }',
+        '.kt-r-range[data-native="true"]::-webkit-slider-thumb { border-color: var(--kt-r-text-muted); }',
+        '.kt-r-range[data-native="true"]::-moz-range-progress { background: var(--kt-r-text-dim); }',
+        '.kt-r-range:focus-visible { outline: none; }',
+        '.kt-r-range:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px var(--kt-r-accent-soft), 0 0 0 6px var(--kt-r-accent); }',
+        '.kt-r-range:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 4px var(--kt-r-accent-soft), 0 0 0 6px var(--kt-r-accent); }',
+        '.kt-r-scale { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--kt-r-text-dim); font-variant-numeric: tabular-nums; }',
+        '.kt-r-chip-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }',
+        '.kt-r-chip { appearance: none; display: inline-flex; align-items: center; justify-content: center; gap: 4px; height: 27px; padding: 0 10px; border-radius: 999px; border: 1px solid var(--kt-r-border-strong); background: var(--kt-r-bg-raised); color: var(--kt-r-text-muted); font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap; transition: transform 200ms var(--kt-r-spring), background-color 140ms ease, border-color 140ms ease, color 140ms ease; }',
+        '.kt-r-chip:active:not(:disabled) { transform: scale(0.92); }',
+        '.kt-r-chip[aria-pressed="true"] { background: var(--kt-r-accent-soft); border-color: var(--kt-r-accent); color: var(--kt-r-accent-text); font-weight: 600; }',
+        '.kt-r-chip:disabled { opacity: 0.55; cursor: default; }',
+        '.kt-r-num-inline { display: inline-flex; align-items: center; gap: 6px; }',
+        '.kt-r-input { box-sizing: border-box; height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--kt-r-border-strong); background: var(--kt-r-bg-well); color: var(--kt-r-text); font-size: 13px; line-height: 1.4; transition: border-color 140ms ease, box-shadow 140ms ease; }',
+        '.kt-r-input:focus { outline: none; border-color: var(--kt-r-accent); box-shadow: 0 0 0 3px var(--kt-r-accent-soft); }',
+        '.kt-r-input[aria-invalid="true"] { border-color: var(--kt-r-danger); }',
+        '.kt-r-input-num { width: 72px; text-align: center; font-variant-numeric: tabular-nums; font-weight: 600; -moz-appearance: textfield; }',
+        '.kt-r-input-num::-webkit-inner-spin-button, .kt-r-input-num::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }',
+        '.kt-r-input-suffix { color: var(--kt-r-text-muted); font-size: 12px; }',
+        '.kt-r-textarea { width: 100%; min-height: 136px; box-sizing: border-box; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--kt-r-border-strong); background: var(--kt-r-bg-well); color: var(--kt-r-text); font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; line-height: 1.65; resize: vertical; }',
+        '.kt-r-textarea:focus { outline: none; border-color: var(--kt-r-accent); box-shadow: 0 0 0 3px var(--kt-r-accent-soft); }',
+        '.kt-r-preview-box { padding: 10px 12px; border-radius: 10px; background: var(--kt-r-bg-well); border: 1px solid var(--kt-r-border); font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px; line-height: 1.6; color: var(--kt-r-text); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 92px; overflow: hidden; position: relative; }',
+        '.kt-r-preview-fade { position: absolute; left: 0; right: 0; bottom: 0; height: 26px; background: linear-gradient(to bottom, transparent, var(--kt-r-bg-well)); pointer-events: none; }',
+        '.kt-r-path-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px 6px 10px; border-radius: 8px; background: var(--kt-r-bg-well); border: 1px solid var(--kt-r-border); font-size: 11px; color: var(--kt-r-text-muted); }',
+        '.kt-r-path-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--ds-font-family-code, ui-monospace, SFMono-Regular, Menlo, monospace); }',
+        '.kt-r-switch-list { display: flex; flex-direction: column; gap: 8px; }',
+        '.kt-r-switch-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-width: 0; padding: 11px 12px; border-radius: 10px; background: var(--kt-r-bg-well); border: 1px solid var(--kt-r-border); cursor: pointer; transition: border-color 140ms ease, background-color 140ms ease; }',
+        '.kt-r-switch-row:focus-within { border-color: var(--kt-r-accent); box-shadow: 0 0 0 3px var(--kt-r-accent-soft); }',
+        '.kt-r-switch-row[data-tone="warn"] { border-color: var(--kt-r-warn-border); background: var(--kt-r-warn-bg); }',
+        '.kt-r-switch-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }',
+        '.kt-r-switch-title { font-size: 13px; font-weight: 500; line-height: 18px; color: var(--kt-r-text-strong); }',
+        '.kt-r-switch-desc { font-size: 11.5px; line-height: 17px; color: var(--kt-r-text-muted); }',
+        '.kt-r-switch-row[data-tone="warn"] .kt-r-switch-desc { color: var(--kt-r-warn); }',
+        '.kt-r-switch { appearance: none; -webkit-appearance: none; position: relative; flex: 0 0 auto; width: 40px; height: 22px; margin: 0; padding: 0; border-radius: 999px; corner-shape: round; border: 1px solid var(--kt-r-border-strong); background: var(--kt-r-bg-hover); cursor: pointer; transition: background-color 160ms ease, border-color 160ms ease; }',
+        '.kt-r-switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; corner-shape: round; background: var(--kt-r-switch-thumb-off); box-shadow: 0 1px 3px rgba(0,0,0,0.28); transition: transform 300ms var(--kt-r-spring), background-color 180ms ease; }',
+        '.kt-r-switch:checked { background: var(--kt-r-accent); border-color: var(--kt-r-accent); }',
+        '.kt-r-switch:checked::after { transform: translateX(18px); background: #FFFCF0; }',
+        '.kt-r-switch:focus-visible { outline: 2px solid var(--kt-r-accent); outline-offset: 3px; }',
+        '.kt-r-switch:disabled { opacity: 0.55; cursor: default; }',
+        '.kt-r-preset-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }',
+        '.kt-r-preset-card { appearance: none; position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 3px; min-width: 0; padding: 10px; border-radius: 10px; border: 1px solid var(--kt-r-border-strong); background: var(--kt-r-bg-well); color: var(--kt-r-text); text-align: left; cursor: pointer; transition: transform 240ms var(--kt-r-spring), border-color 200ms ease, background-color 200ms ease, box-shadow 240ms ease; }',
+        '.kt-r-preset-card:active:not(:disabled) { transform: scale(0.95); }',
+        '.kt-r-preset-card[data-active="true"] { background: var(--kt-r-accent-soft); border-color: var(--kt-r-accent); box-shadow: 0 0 0 3px var(--kt-r-accent-soft); }',
+        '.kt-r-preset-name { display: flex; align-items: center; gap: 4px; font-size: 12.5px; font-weight: 600; color: var(--kt-r-text-strong); white-space: nowrap; }',
+        '.kt-r-preset-tagline { font-size: 11px; line-height: 16px; color: var(--kt-r-text-muted); }',
+        '.kt-r-preset-check { position: absolute; top: 8px; right: 8px; color: var(--kt-r-accent-text); }',
+        '.kt-r-effect-bar { display: flex; align-items: flex-start; gap: 8px; padding: 9px 11px; border-radius: 10px; background: var(--kt-r-bg-well); border: 1px solid var(--kt-r-border); font-size: 12px; line-height: 18px; color: var(--kt-r-text); }',
+        '.kt-r-effect-bar[data-tone="warn"] { background: var(--kt-r-warn-bg); border-color: var(--kt-r-warn-border); }',
+        '.kt-r-effect-bar[data-tone="warn"] .kt-r-effect-icon { color: var(--kt-r-warn); }',
+        '.kt-r-effect-bar[data-tone="info"] .kt-r-effect-icon { color: var(--kt-r-accent-text); }',
+        '.kt-r-effect-bar[data-tone="neutral"] .kt-r-effect-icon { color: var(--kt-r-text-muted); }',
+        '.kt-r-effect-icon { flex: none; margin-top: 2px; display: inline-flex; }',
+        '.kt-r-pipe { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(42px, 0.74fr) minmax(0, 1.08fr) minmax(42px, 0.74fr) minmax(0, 1.08fr) minmax(42px, 0.74fr) minmax(0, 1.08fr); align-items: stretch; gap: 0; }',
+        '.kt-r-pipe-node { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-width: 0; padding: 9px 4px 8px; border-radius: 10px; background: var(--kt-r-bg-well); border: 1px solid var(--kt-r-border); text-align: center; }',
+        '.kt-r-pipe-node-name { font-size: 12px; font-weight: 600; color: var(--kt-r-text-strong); line-height: 16px; white-space: nowrap; }',
+        '.kt-r-pipe-node-count { font-size: 11px; color: var(--kt-r-text-muted); font-variant-numeric: tabular-nums; line-height: 15px; white-space: nowrap; }',
+        '.kt-r-pipe-mode { margin-top: 2px; font-size: 10px; line-height: 15px; padding: 0 5px; border-radius: 4px; font-weight: 500; white-space: nowrap; }',
+        '.kt-r-pipe-mode-auto { background: var(--kt-r-success-bg); color: var(--kt-r-success); }',
+        '.kt-r-pipe-mode-manual { background: var(--kt-r-bg-hover); color: var(--kt-r-text-muted); }',
+        '.kt-r-pipe-mode-warn { background: var(--kt-r-warn-bg); color: var(--kt-r-warn); }',
+        '.kt-r-pipe-link { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; min-width: 0; padding: 0 3px; }',
+        '.kt-r-pipe-pill { position: relative; z-index: 1; padding: 0 5px; height: 20px; line-height: 18px; border-radius: 999px; background: var(--kt-r-bg-card); border: 1px solid var(--kt-r-accent-border); color: var(--kt-r-accent-text); font-size: 10.5px; font-weight: 600; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; white-space: nowrap; box-shadow: 0 0 0 2px var(--kt-r-bg-card); transition: background-color 200ms ease; }',
+        '.kt-r-pipe-line { position: relative; width: 100%; height: 2px; background: var(--kt-r-border-strong); border-radius: 2px; }',
+        '.kt-r-pipe-line::after { content: ""; position: absolute; right: -1px; top: -3px; width: 6px; height: 6px; border-top: 2px solid var(--kt-r-border-strong); border-right: 2px solid var(--kt-r-border-strong); transform: rotate(45deg); }',
+        '.kt-r-disclosure { appearance: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 36px; padding: 6px 10px; border: 0; border-radius: 8px; background: transparent; color: var(--kt-r-text); font-size: 12.5px; font-weight: 500; cursor: pointer; text-align: left; transition: background-color 140ms ease; }',
+        '.kt-r-disclosure-left { display: flex; align-items: center; gap: 8px; min-width: 0; }',
+        '.kt-r-chev { display: inline-flex; color: var(--kt-r-text-muted); transition: transform 160ms var(--kt-r-ease-out); flex: none; }',
+        '.kt-r-chev[data-open="true"] { transform: rotate(90deg); }',
+        '.kt-r-collapse-body { padding-top: 8px; display: flex; flex-direction: column; gap: 10px; }',
+        '.kt-r-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }',
+        '.kt-r-num-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 10px; border-radius: 10px; background: var(--kt-r-bg-well); border: 1px solid var(--kt-r-border); }',
+        '.kt-r-num-field[data-invalid="true"] { border-color: var(--kt-r-danger); }',
+        '.kt-r-num-label { font-size: 12px; font-weight: 500; color: var(--kt-r-text-strong); line-height: 16px; }',
+        '.kt-r-num-hint { font-size: 11px; color: var(--kt-r-text-muted); line-height: 15px; }',
+        '.kt-r-num-control { display: flex; align-items: center; gap: 8px; margin-top: 2px; }',
+        '.kt-r-stepper { display: flex; align-items: center; flex: 1; min-width: 0; height: 32px; border: 1px solid var(--kt-r-border-strong); border-radius: 8px; background: var(--kt-r-bg-raised); overflow: hidden; transition: border-color 140ms ease, box-shadow 140ms ease; }',
+        '.kt-r-stepper:focus-within { border-color: var(--kt-r-accent); box-shadow: 0 0 0 3px var(--kt-r-accent-soft); }',
+        '.kt-r-num-field[data-invalid="true"] .kt-r-stepper { border-color: var(--kt-r-danger); }',
+        '.kt-r-step-btn { appearance: none; flex: none; width: 30px; height: 100%; display: grid; place-items: center; border: 0; background: transparent; color: var(--kt-r-text-muted); cursor: pointer; }',
+        '.kt-r-step-btn:focus-visible { outline: 2px solid var(--kt-r-accent); outline-offset: -2px; }',
+        '.kt-r-step-btn:disabled { opacity: 0.4; cursor: default; }',
+        '@media (hover: hover) { .kt-r-step-btn:hover:not(:disabled) { background: var(--kt-r-bg-hover); color: var(--kt-r-text); } }',
+        '.kt-r-step-input { flex: 1; width: 100%; min-width: 0; height: 100%; border: 0; background: transparent; color: var(--kt-r-text); font-size: 13.5px; font-weight: 600; text-align: center; font-variant-numeric: tabular-nums; padding: 0 2px; -moz-appearance: textfield; }',
+        '.kt-r-step-input:focus { outline: none; }',
+        '.kt-r-step-input::-webkit-inner-spin-button, .kt-r-step-input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }',
+        '.kt-r-num-unit { flex: none; font-size: 11.5px; color: var(--kt-r-text-muted); min-width: 24px; }',
+        '.kt-r-field-err { font-size: 11px; line-height: 15px; color: var(--kt-r-danger); }',
+        '.kt-r-savebar { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 48px; padding: 8px 10px 8px 12px; border-radius: 10px; background: var(--kt-r-bg-well); border: 1px solid var(--kt-r-border); transition: border-color 160ms ease, background-color 160ms ease, box-shadow 200ms var(--kt-r-ease-out); }',
+        '.kt-r-savebar[data-dirty="true"] { position: sticky; bottom: 4px; z-index: 4; border-color: var(--kt-r-accent-border); background: var(--kt-r-bg-raised); box-shadow: var(--kt-r-pop-shadow); }',
+        '.kt-r-savebar-status { display: flex; align-items: center; gap: 7px; min-width: 0; font-size: 12px; color: var(--kt-r-text-muted); }',
+        '.kt-r-savebar-actions { display: flex; align-items: center; gap: 8px; flex: none; }',
+        '.kt-r-hero-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }',
+        '.kt-r-stat-tile { min-width: 0; padding: 9px 10px; border-radius: 10px; background: var(--kt-r-bg-well); border: 1px solid var(--kt-r-border); }',
+        '.kt-r-stat-label { font-size: 11px; color: var(--kt-r-text-muted); line-height: 15px; }',
+        '.kt-r-stat-value { margin-top: 2px; font-size: 16px; font-weight: 600; line-height: 22px; color: var(--kt-r-text-strong); font-variant-numeric: tabular-nums; white-space: nowrap; }',
+        '.kt-r-stat-sub { font-size: 11px; color: var(--kt-r-text-dim); font-variant-numeric: tabular-nums; white-space: nowrap; }',
+        '.kt-r-hero-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }',
+        '.kt-r-row-list { display: flex; flex-direction: column; }',
+        '.kt-r-item-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; padding: 9px 0; border-top: 0.5px solid var(--kt-r-border); }',
+        '.kt-r-item-row:first-child { border-top: 0; }',
+        '.kt-r-item-main { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }',
+        '.kt-r-item-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }',
+        '.kt-r-item-title { font-size: 12.5px; font-weight: 500; line-height: 18px; color: var(--kt-r-text-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+        '.kt-r-item-meta { font-size: 11px; line-height: 16px; color: var(--kt-r-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }',
+        '.kt-r-item-actions { display: flex; align-items: center; gap: 6px; flex: none; }',
+        '.kt-r-audit-ico { flex: none; width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; background: var(--kt-r-bg-hover); color: var(--kt-r-text-muted); }',
+        '.kt-r-empty { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 18px 12px; text-align: center; border-radius: 10px; background: var(--kt-r-bg-well); border: 1px dashed var(--kt-r-border-strong); }',
+        '.kt-r-empty-title { font-size: 12.5px; font-weight: 500; color: var(--kt-r-text); }',
+        '.kt-r-empty-desc { font-size: 11.5px; color: var(--kt-r-text-muted); line-height: 17px; max-width: 36ch; }',
+        '.kt-r-notice { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border-radius: 10px; font-size: 12px; line-height: 18px; border: 1px solid; animation: kt-r-notice-in 180ms var(--kt-r-ease-out); }',
+        '.kt-r-notice-error { background: var(--kt-r-danger-bg); border-color: var(--kt-r-danger-border); color: var(--kt-r-danger); }',
+        '.kt-r-notice-info { background: var(--kt-r-info-bg); border-color: var(--kt-r-border-strong); color: var(--kt-r-text); }',
+        '.kt-r-notice-text { min-width: 0; flex: 1; overflow-wrap: anywhere; }',
+        '.kt-r-notice-close { flex: none; margin: -2px -4px 0 0; }',
+        '@keyframes kt-r-notice-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }',
+        '.kt-r-loading { display: flex; align-items: center; gap: 10px; padding: 28px 12px; justify-content: center; color: var(--kt-r-text-muted); font-size: 12.5px; }',
+        '.kt-r-more-btn { width: 100%; justify-content: center; margin-top: 4px; }',
+        '.kt-r-modal-shell { width: min(500px, 100%) !important; max-height: min(700px, calc(100vh - 56px)) !important; padding: 0 !important; gap: 0 !important; border: 0 !important; border-radius: 20px !important; background: transparent !important; box-shadow: none !important; overflow: visible !important; }',
+        '.kt-r-modal-shell:focus { outline: none; }',
+        '.kt-r-modal-frame { display: flex; flex-direction: column; min-height: 0; max-height: min(700px, calc(100vh - 56px)); width: 100%; color: var(--kt-r-text); font-family: var(--dsw-font-family, inherit); font-size: 13px; line-height: 1.55; background: var(--kt-r-bg-card); border: 1px solid var(--kt-r-border-strong); border-radius: 20px; box-shadow: var(--kt-r-pop-shadow); overflow: hidden; transform-origin: center; opacity: 1; transform: translate3d(0, 0, 0) scale(1); transition: opacity 300ms var(--kt-r-ease-out), transform 360ms var(--kt-r-spring); }',
+        '.kt-r-modal-frame[data-mounted="false"] { opacity: 0; transform: translate3d(0, 24px, 0) scale(0.9); }',
+        '.kt-r-modal-frame[data-state="closed"] { opacity: 0; transform: translate3d(0, 12px, 0) scale(0.94); }',
+        '.kt-r-modal-frame[data-state="closed"] { transition: opacity 170ms var(--kt-r-ease-out), transform 170ms var(--kt-r-ease-out); pointer-events: none; }',
+        '.kt-r-modal-head { flex: none; display: flex; align-items: flex-start; gap: 11px; padding: 18px 20px 12px; }',
+        '.kt-r-modal-head-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }',
+        '.kt-r-modal-title { margin: 0; font-size: 15.5px; line-height: 22px; font-weight: 600; color: var(--kt-r-text-strong); text-wrap: balance; }',
+        '.kt-r-modal-sub { margin: 0; font-size: 12px; line-height: 18px; color: var(--kt-r-text-muted); }',
+        '.kt-r-modal-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 2px 20px 4px; display: flex; flex-direction: column; gap: 12px; }',
+        '.kt-r-modal-foot { flex: none; display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding: 14px 20px 18px; border-top: 0.5px solid var(--kt-r-border); }',
+        '.kt-r-modal-foot-left { margin-right: auto; }',
+        '.kt-r-bullet-list { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }',
+        '.kt-r-bullet { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; line-height: 19px; color: var(--kt-r-text); }',
+        '.kt-r-bullet-ico { flex: none; margin-top: 2px; color: var(--kt-r-accent-text); display: inline-flex; }',
+        '.kt-r-preview-list { max-height: 210px; overflow-y: auto; overscroll-behavior: contain; border-radius: 10px; border: 1px solid var(--kt-r-border); background: var(--kt-r-bg-well); padding: 4px 11px; }',
+        '.kt-r-fallback-root { position: fixed; inset: 0; z-index: 1200; display: flex; align-items: center; justify-content: center; padding: 24px; background: rgba(0,0,0,0.5); }',
+        '.kt-r-diff-chips { display: flex; flex-wrap: wrap; gap: 6px; }',
+        '.kt-r-loading-inline { display: inline-flex; align-items: center; gap: 6px; }',
+        '@media (max-width: 520px) {',
+        '  .kt-rewind-tidy { padding: 12px; border-radius: 16px; }',
+        '  .kt-r-card { padding: 12px; }',
+        '  .kt-r-mode-grid { grid-template-columns: minmax(0, 1fr); }',
+        '  .kt-r-preset-grid { grid-template-columns: minmax(0, 1fr); }',
+        '  .kt-r-grid-2 { grid-template-columns: minmax(0, 1fr); }',
+        '  .kt-r-hero-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); }',
+        '  .kt-r-tab { font-size: 12px; gap: 4px; padding: 0 4px; }',
+        '}',
+        /* 以下 3 个类供「交接」弹窗表单复用（保持既有 HandoffDialog 样式稳定）。 */
+        '.kt-rewind-tidy-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--kt-r-text-muted); }',
+        '.kt-rewind-tidy-input { width: 100%; box-sizing: border-box; height: 32px; padding: 0 10px; border-radius: 8px; border: 1px solid var(--kt-r-border-strong); background: var(--kt-r-bg-well); color: var(--kt-r-text); font: inherit; font-size: 13px; }',
+        '.kt-rewind-tidy-meta { color: var(--kt-r-text-muted); font-size: 12px; }',
+      ].join('\n')
+
+      var HANDOFF_STYLES = [
+        '.kt-h-source-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: 12px; background: var(--kt-r-bg-well); border: 1px solid var(--kt-r-border); }',
+        '.kt-h-source-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }',
+        '.kt-h-source-kicker { font-size: 11px; color: var(--kt-r-text-muted); line-height: 15px; }',
+        '.kt-h-source-title { font-size: 13px; font-weight: 600; color: var(--kt-r-text-strong); line-height: 19px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+        '.kt-h-field { display: flex; flex-direction: column; gap: 7px; min-width: 0; }',
+        '.kt-h-label-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; }',
+        '.kt-h-label-meta { font-size: 11px; color: var(--kt-r-text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 58%; font-variant-numeric: tabular-nums; }',
+        '.kt-h-helper { font-size: 11.5px; line-height: 17px; color: var(--kt-r-text-muted); text-wrap: pretty; }',
+        '.kt-h-shortcut-hint { margin-right: auto; font-size: 11px; color: var(--kt-r-text-dim); white-space: nowrap; }',
+        '.kt-h-select-wrap { position: relative; min-width: 0; width: 100%; }',
+        '.kt-h-select-btn { appearance: none; width: 100%; min-height: 40px; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 12px; border-radius: 10px; border: 1px solid var(--kt-r-border-strong); background: var(--kt-r-bg-well); color: var(--kt-r-text); font: inherit; cursor: pointer; text-align: left; transition: border-color 160ms ease, box-shadow 160ms ease, transform 220ms var(--kt-r-spring); touch-action: manipulation; -webkit-tap-highlight-color: transparent; }',
+        '.kt-h-select-btn:active:not(:disabled) { transform: scale(0.985); }',
+        '.kt-h-select-btn:disabled { opacity: 0.55; cursor: default; }',
+        '.kt-h-select-btn[aria-expanded="true"] { border-color: var(--kt-r-accent); box-shadow: 0 0 0 3px var(--kt-r-accent-soft); }',
+        '.kt-h-select-btn:focus-visible { outline: 2px solid var(--kt-r-accent); outline-offset: 2px; }',
+        '.kt-h-select-main { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; color: var(--kt-r-text-strong); }',
+        '.kt-h-select-right { display: flex; align-items: center; gap: 8px; flex: none; min-width: 0; max-width: 52%; }',
+        '.kt-h-select-sub { font-size: 11px; color: var(--kt-r-text-muted); font-family: var(--ds-font-family-code, ui-monospace, monospace); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+        '.kt-h-chev { display: inline-flex; color: var(--kt-r-text-muted); transition: transform 240ms var(--kt-r-spring), color 160ms ease; flex: none; }',
+        '.kt-h-chev.is-open { transform: rotate(180deg); color: var(--kt-r-accent-text); }',
+        '.kt-h-menu { position: fixed; z-index: 1105; padding: 5px; border-radius: 12px; background: var(--kt-r-bg-card); border: 1px solid var(--kt-r-border-strong); box-shadow: var(--kt-r-pop-shadow); overflow-y: auto; overscroll-behavior: contain; animation: kt-h-menu-in 170ms var(--kt-r-ease-out); }',
+        '@keyframes kt-h-menu-in { from { opacity: 0; transform: scale(0.96) translateY(var(--kt-h-menu-shift, -6px)); } to { opacity: 1; transform: scale(1) translateY(0); } }',
+        '.kt-h-list { margin: 0; padding: 0; list-style: none; }',
+        '.kt-h-menu-group { padding: 8px 9px 4px; font-size: 11px; font-weight: 600; color: var(--kt-r-text-muted); line-height: 16px; }',
+        '.kt-h-menu-group:not(:first-child) { border-top: 0.5px solid var(--kt-r-border); margin-top: 4px; padding-top: 9px; }',
+        '.kt-h-opt { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 34px; padding: 6px 9px; border-radius: 8px; cursor: pointer; transition: background-color 120ms ease; }',
+        '.kt-h-opt[data-active="true"] { background: var(--kt-r-bg-hover); }',
+        '.kt-h-opt[data-selected="true"] { background: var(--kt-r-accent-soft); }',
+        '.kt-h-opt[data-selected="true"][data-active="true"] { background: var(--kt-r-accent-soft); }',
+        '.kt-h-opt-text { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex: 1; }',
+        '.kt-h-opt-label { font-size: 12.5px; font-weight: 500; line-height: 18px; color: var(--kt-r-text-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }',
+        '.kt-h-opt[data-selected="true"] .kt-h-opt-label { color: var(--kt-r-accent-text); font-weight: 600; }',
+        '.kt-h-opt-sub { font-size: 11px; color: var(--kt-r-text-muted); font-family: var(--ds-font-family-code, ui-monospace, monospace); flex: none; }',
+        '.kt-h-opt-right { display: flex; align-items: center; gap: 6px; flex: none; }',
+        '.kt-h-opt-check { color: var(--kt-r-accent-text); display: inline-flex; }',
+        '.kt-h-efforts { display: flex; flex-wrap: wrap; gap: 7px; }',
+        '.kt-h-eff-chip { height: 30px; padding: 0 12px; font-size: 12.5px; }',
+        '.kt-h-suggest-row { display: flex; flex-wrap: wrap; gap: 6px; }',
+        '.kt-h-suggest-chip { height: 24px; font-size: 11px; padding: 0 8px; background: transparent; }',
+        '.kt-h-focus-textarea { width: 100%; min-height: 88px; box-sizing: border-box; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--kt-r-border-strong); background: var(--kt-r-bg-well); color: var(--kt-r-text); font-family: var(--dsw-font-family, inherit); font-size: 13px; line-height: 1.55; resize: vertical; transition: border-color 160ms ease, box-shadow 160ms ease; }',
+        '.kt-h-focus-textarea:focus { outline: none; border-color: var(--kt-r-accent); box-shadow: 0 0 0 3px var(--kt-r-accent-soft); }',
+        '@media (hover: hover) and (pointer: fine) {',
+        '  .kt-h-select-btn:hover:not(:disabled) { border-color: var(--kt-r-accent-border); }',
+        '}',
       ].join('\n')
 
       function installStyles() {
@@ -658,7 +1392,7 @@
         if (existing) existing.remove()
         var style = document.createElement('style')
         style.setAttribute('data-kt-rewind-style', '')
-        style.textContent = STYLES
+        style.textContent = STYLES + '\n' + HANDOFF_STYLES
         document.head.appendChild(style)
         return function () { if (style.parentNode) style.parentNode.removeChild(style) }
       }
@@ -1283,7 +2017,242 @@
         return Promise.resolve().then(function () { return runtime.call(method, args) })
       }
 
-      // --- 弹框：交接（来源会话右击 / 命令由 overlay 处理）---
+      // --- 自定义下拉选择器（select-only combobox + portal 浮层，不被弹窗滚动区裁切）。---
+      function KtSelect(props) {
+        var groups = Array.isArray(props.groups) ? props.groups : []
+        var flatItems = []
+        groups.forEach(function (g) {
+          (Array.isArray(g.items) ? g.items : []).forEach(function (item) { flatItems.push(item) })
+        })
+        var selected = null
+        for (var i = 0; i < flatItems.length; i++) {
+          if (flatItems[i] && flatItems[i].value === props.value) { selected = flatItems[i]; break }
+        }
+        var openPair = useState(false)
+        var open = openPair[0]
+        var setOpen = openPair[1]
+        var hlPair = useState(0)
+        var highlight = hlPair[0]
+        var setHighlight = hlPair[1]
+        var posPair = useState(null)
+        var pos = posPair[0]
+        var setPos = posPair[1]
+        var btnRef = useRef(null)
+        var menuRef = useRef(null)
+        var listId = props.listId || 'kt-h-select-list'
+        var disabled = props.disabled === true
+
+        function closeMenu(focusBack) {
+          setOpen(false)
+          setPos(null)
+          if (focusBack && btnRef.current && typeof btnRef.current.focus === 'function') btnRef.current.focus()
+        }
+
+        function computePos(menuHeight) {
+          var btn = btnRef.current
+          if (!btn || typeof btn.getBoundingClientRect !== 'function') return null
+          var rect = btn.getBoundingClientRect()
+          var estH = menuHeight || 240
+          var spaceBelow = window.innerHeight - rect.bottom - 12
+          var spaceAbove = rect.top - 12
+          var openUp = spaceBelow < Math.min(estH, 240) && spaceAbove > spaceBelow
+          var maxH = Math.max(120, Math.min(300, openUp ? spaceAbove - 6 : spaceBelow - 6))
+          var top = openUp ? Math.max(12, rect.top - Math.min(estH, maxH) - 6) : rect.bottom + 6
+          return { top: top, left: rect.left, width: rect.width, maxH: maxH, openUp: openUp }
+        }
+
+        function openMenu() {
+          if (disabled) return
+          var selIdx = 0
+          flatItems.forEach(function (it, idx) { if (it && it.value === props.value) selIdx = idx })
+          setHighlight(selIdx)
+          setPos(computePos(240))
+          setOpen(true)
+        }
+
+        // 菜单渲染后按真实高度修正上下翻转位置
+        useLayoutEffect(function () {
+          if (!open || !menuRef.current) return
+          var mh = menuRef.current.offsetHeight
+          var next = computePos(mh)
+          if (next) setPos(function (cur) {
+            if (cur && Math.abs(cur.top - next.top) < 1 && cur.openUp === next.openUp && cur.maxH === next.maxH) return cur
+            return next
+          })
+        }, [open])
+
+        // 点击外部、滚动或缩放时收起
+        useEffect(function () {
+          if (!open) return undefined
+          function onPointerDown(event) {
+            var target = event.target
+            var insideBtn = btnRef.current && btnRef.current.contains && btnRef.current.contains(target)
+            var insideMenu = menuRef.current && menuRef.current.contains && menuRef.current.contains(target)
+            if (!insideBtn && !insideMenu) setOpen(false)
+          }
+          function onScroll(event) {
+            var target = event && event.target
+            if (target && menuRef.current && target === menuRef.current) return
+            setOpen(false)
+          }
+          function onResize() { setOpen(false) }
+          document.addEventListener('pointerdown', onPointerDown, true)
+          window.addEventListener('scroll', onScroll, true)
+          window.addEventListener('resize', onResize)
+          return function () {
+            document.removeEventListener('pointerdown', onPointerDown, true)
+            window.removeEventListener('scroll', onScroll, true)
+            window.removeEventListener('resize', onResize)
+          }
+        }, [open])
+
+        // Escape 关闭下拉时拦截事件，避免连带关闭底层弹窗
+        useEffect(function () {
+          if (!open) return undefined
+          function onKeyCapture(event) {
+            if (event.key === 'Escape') {
+              event.preventDefault()
+              event.stopPropagation()
+              setOpen(false)
+              if (btnRef.current && btnRef.current.focus) btnRef.current.focus()
+            }
+          }
+          document.addEventListener('keydown', onKeyCapture, true)
+          return function () { document.removeEventListener('keydown', onKeyCapture, true) }
+        }, [open])
+
+        // 高亮项滚动可见
+        useEffect(function () {
+          if (!open || !menuRef.current) return
+          var node = menuRef.current.querySelector('[data-hl="true"]')
+          if (node && typeof node.scrollIntoView === 'function') node.scrollIntoView({ block: 'nearest' })
+        }, [open, highlight])
+
+        function chooseItem(item) {
+          if (!item || item.disabled) return
+          props.onSelect(item.value)
+          closeMenu(true)
+        }
+
+        function onTriggerKeyDown(event) {
+          if (!event) return
+          var key = event.key
+          if (key === 'ArrowDown' || key === 'ArrowUp') {
+            event.preventDefault()
+            event.stopPropagation()
+            if (!open) { openMenu(); return }
+            if (flatItems.length === 0) return
+            var dir = key === 'ArrowDown' ? 1 : -1
+            var next = highlight
+            for (var step = 0; step < flatItems.length; step++) {
+              next = (next + dir + flatItems.length) % flatItems.length
+              if (flatItems[next] && !flatItems[next].disabled) break
+            }
+            setHighlight(next)
+            return
+          }
+          if (key === 'Home' || key === 'End') {
+            if (!open) return
+            event.preventDefault()
+            event.stopPropagation()
+            var idx = key === 'Home' ? 0 : flatItems.length - 1
+            while (idx >= 0 && idx < flatItems.length && flatItems[idx] && flatItems[idx].disabled) idx += key === 'Home' ? 1 : -1
+            if (idx >= 0 && idx < flatItems.length) setHighlight(idx)
+            return
+          }
+          if (key === 'Enter' || key === ' ') {
+            event.preventDefault()
+            event.stopPropagation()
+            if (!open) { openMenu(); return }
+            chooseItem(flatItems[highlight])
+            return
+          }
+          if (key === 'Escape' && open) {
+            event.preventDefault()
+            event.stopPropagation()
+            closeMenu(false)
+          }
+        }
+
+        var hlValue = flatItems[highlight] && !flatItems[highlight].disabled ? flatItems[highlight].value : (props.value || '')
+        var btnAttrs = {
+          ref: btnRef,
+          type: 'button',
+          role: 'combobox',
+          className: 'kt-h-select-btn',
+          'aria-haspopup': 'listbox',
+          'aria-expanded': open ? 'true' : 'false',
+          'aria-controls': listId,
+          'aria-label': props.ariaLabel,
+          disabled: disabled,
+          onClick: function () { if (open) closeMenu(false); else openMenu() },
+          onKeyDown: onTriggerKeyDown,
+        }
+        if (open && hlValue) btnAttrs['aria-activedescendant'] = optionDomId(listId, hlValue)
+        if (props.inputId) btnAttrs.id = props.inputId
+        if (props.dataAttr) btnAttrs[props.dataAttr] = ''
+
+        var children = [
+          createElement('button', btnAttrs,
+            createElement('span', { className: 'kt-h-select-main' }, selected ? selected.label : (props.placeholder || '请选择…')),
+            createElement('span', { className: 'kt-h-select-right' },
+              selected && selected.sub ? createElement('span', { className: 'kt-h-select-sub', title: selected.sub }, selected.sub) : null,
+              selected && selected.badge ? createElement('span', { className: 'kt-r-badge kt-r-badge-accent', style: { fontSize: '10px', minHeight: '18px' } }, selected.badge) : null,
+              createElement('span', { className: 'kt-h-chev' + (open ? ' is-open' : ''), 'aria-hidden': 'true' }, ktIcon('chevronDown', 14)))),
+        ]
+
+        if (open && pos) {
+          var cursorIdx = -1
+          var listChildren = []
+          groups.forEach(function (group) {
+            var items = Array.isArray(group.items) ? group.items : []
+            if (group.label) listChildren.push(createElement('li', { key: 'g-' + group.id, className: 'kt-h-menu-group', role: 'presentation' }, group.label))
+            items.forEach(function (item) {
+              cursorIdx += 1
+              var idx = cursorIdx
+              var isSel = item.value === props.value
+              var isHl = idx === highlight || (flatItems[highlight] && flatItems[highlight].value === item.value)
+              var optProps = {
+                key: 'o-' + idx + '-' + String(item.value),
+                id: optionDomId(listId, item.value),
+                role: 'option',
+                className: 'kt-h-opt',
+                'aria-selected': isSel ? 'true' : 'false',
+                'aria-disabled': item.disabled ? 'true' : undefined,
+                'data-selected': isSel ? 'true' : 'false',
+                'data-active': isHl ? 'true' : 'false',
+                'data-kt-rewind-option': String(item.value),
+                style: item.disabled ? { opacity: 0.45, cursor: 'default' } : undefined,
+                onMouseEnter: function () { if (!item.disabled) setHighlight(idx) },
+                onClick: function () { chooseItem(item) },
+              }
+              listChildren.push(createElement('li', optProps,
+                createElement('span', { className: 'kt-h-opt-text' },
+                  createElement('span', { className: 'kt-h-opt-label' }, item.label),
+                  item.sub ? createElement('span', { className: 'kt-h-opt-sub' }, item.sub) : null),
+                createElement('span', { className: 'kt-h-opt-right' },
+                  item.badge ? createElement('span', { className: 'kt-r-badge kt-r-badge-accent' }, item.badge) : null,
+                  isSel ? createElement('span', { className: 'kt-h-opt-check', 'aria-hidden': 'true' }, ktIcon('check', 14)) : null)))
+            })
+          })
+          var menuStyle = { top: pos.top + 'px', left: pos.left + 'px', width: pos.width + 'px', maxHeight: pos.maxH + 'px', transformOrigin: pos.openUp ? 'left bottom' : 'left top', '--kt-h-menu-shift': pos.openUp ? '6px' : '-6px' }
+          var menuNode = createElement('div', {
+            ref: menuRef,
+            className: 'kt-h-menu',
+            style: menuStyle,
+            role: 'presentation',
+          }, createElement('ul', { role: 'listbox', id: listId, 'aria-label': props.ariaLabel, className: 'kt-h-list' }, listChildren))
+          children.push(createPortal ? createPortal(menuNode, document.body) : menuNode)
+        }
+
+        return createElement('div', { className: 'kt-h-select-wrap' }, children)
+      }
+
+      function optionDomId(listId, value) {
+        return listId + '-opt-' + String(value).replace(/[^a-zA-Z0-9_-]/g, '_')
+      }
+
+      // --- 弹框：交接为新对话（Flexoki Ink & Copper 重构版）---
       function HandoffDialog(props) {
         var state = props.state || {}
         var focusPair = useState('')
@@ -1292,12 +2261,17 @@
         var pendingPair = useState(false)
         var pending = pendingPair[0]
         var setPending = pendingPair[1]
+        var closingPair = useState(false)
+        var closing = closingPair[0]
+        var setClosing = closingPair[1]
         var errorPair = useState(null)
         var error = errorPair[0]
         var setError = errorPair[1]
         var optionsPair = useState(null)
         var options = optionsPair[0]
         var setOptions = optionsPair[1]
+        var optionsRef = useRef(null)
+        var optionsPromiseRef = useRef(null)
         var optionsErrorPair = useState(null)
         var optionsError = optionsErrorPair[0]
         var setOptionsError = optionsErrorPair[1]
@@ -1316,9 +2290,22 @@
         var teamPair = useState(false)
         var teamEnabled = teamPair[0]
         var setTeamEnabled = teamPair[1]
+        var closeTimerRef = useRef(null)
+        var focusRef = useRef(null)
+        var selRef = useRef(null)
+
+        useEffect(function () {
+          return function () { if (closeTimerRef.current) clearTimeout(closeTimerRef.current) }
+        }, [])
+
+        function requestClose() {
+          if (pending || closing) return
+          setClosing(true)
+          closeTimerRef.current = setTimeout(function () { props.onClose() }, 175)
+        }
 
         function groupsOf(data) {
-          var groups = data && data.models && Array.isArray(data.models.groups) ? data.models.groups : []
+          var groups = data && Array.isArray(data.groups) ? data.groups : (data && data.models && Array.isArray(data.models.groups) ? data.models.groups : [])
           var copy = groups.slice()
           var found = false
           for (var index = 0; index < copy.length; index += 1) {
@@ -1327,7 +2314,7 @@
             if (Array.isArray(group.models) && group.models.some(function (entry) { return entry && entry.id === model })) found = true
           }
           if (!found && provider !== '' && model !== '') {
-            copy.push({ id: provider, name: provider + '（当前）', models: [{ id: model, name: model + '（当前）' }] })
+            copy.push({ id: provider, name: provider, models: [{ id: model, name: model }] })
           }
           return copy
         }
@@ -1347,10 +2334,10 @@
         useEffect(function () {
           var cancelled = false
           if (typeof state.sessionId !== 'string' || state.sessionId === '') return undefined
-          callTidy('handoffOptions', [state.sessionId]).then(function (raw) {
-            if (cancelled) return
+          var p = callTidy('handoffOptions', [state.sessionId]).then(function (raw) {
+            if (cancelled) return null
             var out = parseTidyInner(raw)
-            if (!out.ok) { setOptionsError(out.error || '读取交接选项失败'); return }
+            if (!out.ok) { setOptionsError(out.error || '读取交接选项失败'); return null }
             var data = out.data || {}
             var current = data.current || {}
             var groups = data.models && Array.isArray(data.models.groups) ? data.models.groups.slice() : []
@@ -1363,13 +2350,13 @@
               if (group.models.some(function (entry) { return entry && entry.id === wantedModel })) found = true
             }
             if (!found && wantedProvider !== '' && wantedModel !== '') {
-              groups.push({ id: wantedProvider, name: wantedProvider + '（当前）', models: [{ id: wantedModel, name: wantedModel + '（当前）' }] })
+              groups.push({ id: wantedProvider, name: wantedProvider, models: [{ id: wantedModel, name: wantedModel }] })
             }
             var meta = findModel(groups, wantedProvider, wantedModel)
             var efforts = meta && meta.reasoning && Array.isArray(meta.reasoning.efforts) ? meta.reasoning.efforts : []
-            var wantedEffort = current.reasoningEffort || (meta && meta.reasoning && meta.reasoning.defaultEffort) || ''
+            var wantedEffort = pickInitialEffort(efforts, current.reasoningEffort, meta && meta.reasoning && meta.reasoning.defaultEffort)
             if (wantedEffort !== '' && !efforts.some(function (entry) { return entry && entry.id === wantedEffort })) {
-              efforts = efforts.concat([{ id: wantedEffort, name: wantedEffort + '（当前）' }])
+              efforts = efforts.concat([{ id: wantedEffort, name: wantedEffort }])
             }
             var presets = Array.isArray(data.presets) ? data.presets.slice() : []
             var wantedPreset = current.agentPreset || ''
@@ -1378,15 +2365,19 @@
               if (defaultPreset) wantedPreset = defaultPreset.id
             }
             if (wantedPreset !== '' && !presets.some(function (entry) { return entry && entry.id === wantedPreset })) {
-              presets.push({ id: wantedPreset, name: wantedPreset + '（当前）' })
+              presets.push({ id: wantedPreset, name: wantedPreset })
             }
-            setOptions({ presets: presets, groups: groups, teamAvailable: data.teamAvailable !== false, current: current })
+            var loaded = { presets: presets, groups: groups, teamAvailable: data.teamAvailable !== false, current: current }
+            optionsRef.current = loaded
+            setOptions(loaded)
             setProvider(wantedProvider)
             setModel(wantedModel)
             setEffort(wantedEffort)
             setPreset(wantedPreset)
             setTeamEnabled(current.teamEnabled === true && data.teamAvailable !== false)
-          }, function (caught) { if (!cancelled) setOptionsError(formatRemoteError(caught)) })
+            return loaded
+          }, function (caught) { if (!cancelled) setOptionsError(formatRemoteError(caught)); return null })
+          optionsPromiseRef.current = p
           return function () { cancelled = true }
         }, [state.sessionId])
 
@@ -1401,36 +2392,39 @@
           var groups = options ? groupsOf(options) : []
           var meta = findModel(groups, nextProvider, nextModel)
           var efforts = meta && meta.reasoning && Array.isArray(meta.reasoning.efforts) ? meta.reasoning.efforts : []
-          var nextEffort = meta && meta.reasoning && meta.reasoning.defaultEffort ? meta.reasoning.defaultEffort : (efforts[0] && efforts[0].id ? efforts[0].id : '')
+          var nextEffort = pickInitialEffort(efforts, '', meta && meta.reasoning && meta.reasoning.defaultEffort)
           setEffort(nextEffort)
         }
 
-        function submit() {
-          if (pending) return
-          setPending(true)
-          setError(null)
+        function doSubmit(loadedOpts) {
+          var curSel = selRef.current || {}
+          var selPreset = curSel.preset !== undefined ? curSel.preset : preset
+          var selProvider = curSel.provider !== undefined ? curSel.provider : provider
+          var selModel = curSel.model !== undefined ? curSel.model : model
+          var selEffort = curSel.effort !== undefined ? curSel.effort : effort
+          var selTeam = curSel.teamEnabled !== undefined ? curSel.teamEnabled : teamEnabled
+          var useOpts = loadedOpts !== undefined ? loadedOpts : options
           var request
-          if (!options) {
+          if (!useOpts) {
             request = callTidy('handoffSession', [state.sessionId, focus.trim()])
           } else {
-            var groups = groupsOf(options)
-            var meta = findModel(groups, provider, model)
+            var groups = groupsOf(useOpts)
+            var meta = findModel(groups, selProvider, selModel)
             var efforts = meta && meta.reasoning && Array.isArray(meta.reasoning.efforts) ? meta.reasoning.efforts : []
-            var payload = { teamEnabled: options.teamAvailable === false ? false : !!teamEnabled }
-            if (preset !== '') payload.agentPreset = preset
-            if (provider !== '' && model !== '') {
-              payload.provider = provider
-              payload.model = model
-              if (efforts.length > 0 && effort !== '') payload.reasoningEffort = effort
+            var payload = { teamEnabled: useOpts.teamAvailable === false ? false : !!selTeam }
+            if (selPreset !== '') payload.agentPreset = selPreset
+            if (selProvider !== '' && selModel !== '') {
+              payload.provider = selProvider
+              payload.model = selModel
+              if (efforts.length > 0 && selEffort !== '') payload.reasoningEffort = selEffort
             }
             request = callTidy('handoffSessionWithOptions', [state.sessionId, focus.trim(), JSON.stringify(payload)])
           }
-          request.then(function (raw) {
+          return request.then(function (raw) {
             var outcome = normalizeRemoteOutcome(raw)
-            setPending(false)
-            if (!outcome.ok) { setError(outcome.error); return }
+            if (!outcome.ok) { setPending(false); setError(outcome.error); return }
             var value = outcome.value || {}
-            if (value.ok === false) { setError(value.error || '交接失败'); return }
+            if (value.ok === false) { setPending(false); setError(value.error || '交接失败'); return }
             props.onClose()
             if (typeof value.warning === 'string' && value.warning !== '') showToast('warn', '已创建交接对话；' + value.warning)
             else showToast('ok', '已创建交接对话并打开')
@@ -1441,102 +2435,222 @@
           })
         }
 
+        function submit() {
+          if (pending || closing) return
+          setPending(true)
+          setError(null)
+          if (!optionsRef.current && optionsPromiseRef.current) {
+            optionsPromiseRef.current.then(function (loaded) {
+              doSubmit(optionsRef.current || loaded || null)
+            }, function () { doSubmit(null) })
+            return
+          }
+          void doSubmit(options)
+        }
+
         var loading = !options && !optionsError
-        var fieldStyle = { marginBottom: '10px' }
+        var teamAvailable = options ? options.teamAvailable !== false : true
         var currentGroups = options ? groupsOf(options) : []
         var currentMeta = options ? findModel(currentGroups, provider, model) : null
         var efforts = currentMeta && currentMeta.reasoning && Array.isArray(currentMeta.reasoning.efforts) ? currentMeta.reasoning.efforts : []
-        if (options && effort !== '' && !efforts.some(function (entry) { return entry && entry.id === effort })) efforts = efforts.concat([{ id: effort, name: effort + '（当前）' }])
+        if (options && effort !== '' && !efforts.some(function (entry) { return entry && entry.id === effort })) {
+          efforts = efforts.concat([{ id: effort, name: effort }])
+        }
 
-        var presetNodes = (options ? options.presets : []).map(function (entry) {
-          return createElement('option', { key: 'preset-' + entry.id, value: entry.id, disabled: entry.broken === true }, (entry.name ? entry.name + ' · ' : '') + entry.id)
-        })
-        if (preset === '') presetNodes.unshift(createElement('option', { key: 'preset-default', value: '' }, '默认预设'))
-        var modelNodes = currentGroups.map(function (group) {
-          var optionNodes = (Array.isArray(group.models) ? group.models : []).map(function (entry) {
-            return createElement('option', { key: 'model-' + group.id + '/' + entry.id, value: JSON.stringify([group.id, entry.id]) }, entry.name && entry.name !== entry.id ? entry.name + ' · ' + entry.id : entry.id)
+        // 预设选项数据
+        var presetGroups = []
+        var presetItems = []
+        if (preset === '') presetItems.push({ value: '', label: '默认预设', sub: '' })
+        ;(options ? options.presets : []).forEach(function (entry) {
+          var parts = presetOptionParts(entry)
+          presetItems.push({
+            value: entry.id,
+            label: parts.label,
+            sub: parts.sub,
+            disabled: entry.broken === true,
+            badge: entry.id === (options.current && options.current.agentPreset) ? '当前' : (entry.isDefault ? '默认' : undefined),
           })
-          return createElement('optgroup', { key: 'group-' + group.id, label: group.name || group.id }, optionNodes)
         })
-        if (provider === '' || model === '') modelNodes.unshift(createElement('option', { key: 'model-default', value: JSON.stringify([provider, model]) }, '默认模型'))
-        var effortNodes = efforts.map(function (entry) {
-          return createElement('option', { key: 'effort-' + entry.id, value: entry.id }, entry.name ? entry.name + ' · ' + entry.id : entry.id)
-        })
-        if (efforts.length === 0) effortNodes.push(createElement('option', { key: 'effort-none', value: '' }, '该模型没有可选的推理等级'))
+        presetGroups.push({ id: 'presets', label: '', items: presetItems })
 
-        return createElement(DialogShell, {
+        // 模型按 provider 分组
+        var modelGroups = currentGroups.map(function (group) {
+          var items = (Array.isArray(group.models) ? group.models : []).map(function (entry) {
+            var parts = modelOptionParts(entry, group.id)
+            var isCur = !!(options.current && options.current.provider === group.id && options.current.model === entry.id)
+            return {
+              value: JSON.stringify([group.id, entry.id]),
+              label: parts.label,
+              sub: '',
+              badge: isCur ? '当前' : undefined,
+            }
+          })
+          return { id: group.id, label: group.name || group.id, items: items }
+        })
+
+        // 当前已选预设的说明文字
+        var selectedPresetMeta = null
+        if (options) {
+          for (var pi = 0; pi < options.presets.length; pi++) {
+            if (options.presets[pi] && options.presets[pi].id === preset) selectedPresetMeta = options.presets[pi]
+          }
+        }
+        var selectedModelParts = currentMeta ? modelOptionParts(currentMeta) : null
+        var selectedModelLabel = selectedModelParts ? selectedModelParts.label : (model || '默认模型')
+        var cur = options && options.current ? options.current : {}
+        var sourceTitle = state.displayTitle || shortIdText(state.sessionId)
+        var suggestions = ['继续完成当前未做完的工作', '先跑测试并修复报错', '整理改动并提交 PR']
+
+        selRef.current = { preset: preset, provider: provider, model: model, effort: effort, teamEnabled: teamEnabled, focus: focus }
+        var footer = createElement('div', { style: { display: 'contents' } },
+          createElement('span', { className: 'kt-h-shortcut-hint' }, '⌘ / Ctrl + Enter 生成'),
+          createElement(KtBtn, { variant: 'outline', disabled: pending || closing, modalAutofocus: true, onClick: requestClose, 'data-kt-rewind-handoff-cancel': '' }, '取消'),
+          createElement(KtBtn, {
+            variant: 'primary', minWidth: 112, icon: 'handoff', loading: pending,
+            disabled: closing,
+            onClick: submit, 'data-kt-rewind-handoff-confirm': '',
+          }, pending ? '生成交接中…' : '生成并打开'))
+
+        return createElement(KtModal, {
+          open: !closing,
           kind: 'handoff',
           title: '交接为新对话',
-          pending: pending,
-          onCancel: function () { if (!pending) props.onClose() },
+          subtitle: '提炼当前对话上下文，在同工作区开启新会话并自动发送第一条消息',
+          icon: 'handoff',
+          tone: 'accent',
+          busy: pending || closing,
+          onClose: requestClose,
+          footer: footer,
         },
-          createElement('h3', { className: 'kt-rewind-modal-title' }, '交接为新对话'),
-          createElement('p', { className: 'kt-rewind-modal-text' }, (state.displayTitle || shortIdText(state.sessionId)) + ' 将生成交接摘要，并新建一个同工作区的对话、自动发送首条消息。'),
-          loading ? createElement('p', { className: 'kt-rewind-tidy-meta' }, '加载预设/模型选项…') : null,
-          optionsError ? createElement('p', { className: 'kt-rewind-tidy-meta' }, '读取预设/模型选项失败（' + optionsError + '）；仍可按来源会话默认选择交接。') : null,
-          createElement('label', { className: 'kt-rewind-tidy-field', style: fieldStyle },
-            createElement('span', null, '新对话的 Agent 预设'),
-            createElement('select', {
-              className: 'kt-rewind-tidy-input',
-              'data-kt-rewind-handoff-preset': '',
+          // 来源对话摘要条
+          createElement('div', { className: 'kt-h-source-card' },
+            createElement('div', { className: 'kt-h-source-text' },
+              createElement('div', { className: 'kt-h-source-kicker' }, '来源对话'),
+              createElement('div', { className: 'kt-h-source-title', title: sourceTitle }, sourceTitle)),
+            createElement(KtBadge, { tone: 'info' }, '同工作区')),
+
+          // 选项加载/失败状态条（不阻塞填写重点）
+          loading ? createElement('div', { className: 'kt-r-effect-bar', 'data-tone': 'info' },
+            createElement('span', { className: 'kt-r-effect-icon' }, ktSpin()),
+            createElement('span', { style: { fontSize: '12px' } }, '正在读取预设与模型选项…')) : null,
+          optionsError ? createElement(KtNotice, {
+            kind: 'info',
+            text: '预设/模型列表暂时读不到（' + optionsError + '），可直接按来源会话默认配置交接。',
+          }) : null,
+
+          // Agent 预设
+          createElement('div', { className: 'kt-h-field' },
+            createElement('div', { className: 'kt-h-label-row' },
+              createElement('label', { htmlFor: 'kt-h-preset-combo', style: { fontSize: '12.5px', fontWeight: 600, color: 'var(--kt-r-text-strong)' } }, 'Agent 预设'),
+              createElement('span', { className: 'kt-h-label-meta' }, '角色与工作规则')),
+            createElement(KtSelect, {
+              inputId: 'kt-h-preset-combo',
+              listId: 'kt-h-preset-list',
+              ariaLabel: '新对话的 Agent 预设',
+              groups: presetGroups,
               value: preset,
+              onSelect: function (v) { setPreset(v) },
               disabled: pending || loading,
-              onChange: function (event) { setPreset(String(event.target.value || '')) },
-            }, presetNodes)),
-          createElement('label', { className: 'kt-rewind-tidy-field', style: fieldStyle },
-            createElement('span', null, '模型'),
-            createElement('select', {
-              className: 'kt-rewind-tidy-input',
-              'data-kt-rewind-handoff-model': '',
-              value: JSON.stringify([provider, model]),
-              disabled: pending || loading,
-              onChange: function (event) { chooseModel(String(event.target.value || '[]')) },
-            }, modelNodes)),
-          createElement('label', { className: 'kt-rewind-tidy-field', style: fieldStyle },
-            createElement('span', null, '推理等级（effort）'),
-            createElement('select', {
-              className: 'kt-rewind-tidy-input',
-              'data-kt-rewind-handoff-effort': '',
-              value: effort,
-              disabled: pending || loading || efforts.length === 0,
-              onChange: function (event) { setEffort(String(event.target.value || '')) },
-            }, effortNodes)),
-          createElement('label', { className: 'kt-rewind-tidy-field', style: fieldStyle },
-            createElement('input', {
-              type: 'checkbox',
-              'data-kt-rewind-handoff-team': '',
-              checked: teamEnabled,
-              disabled: pending || loading || (options && options.teamAvailable === false),
-              onChange: function (event) { setTeamEnabled(!!(event.target && event.target.checked)) },
+              dataAttr: 'data-kt-rewind-handoff-preset',
+              placeholder: loading ? '加载中…' : '默认预设',
             }),
-            createElement('span', null, '为新对话开启团队协作（Agent Teams）' + (options && options.teamAvailable === false ? '（当前部署不支持）' : ''))),
-          createElement('label', { className: 'kt-rewind-tidy-field', style: fieldStyle },
-            createElement('span', null, '下一段重点（可选）'),
+            selectedPresetMeta && selectedPresetMeta.description
+              ? createElement('div', { className: 'kt-h-helper' }, selectedPresetMeta.description)
+              : null),
+
+          // 模型
+          createElement('div', { className: 'kt-h-field' },
+            createElement('div', { className: 'kt-h-label-row' },
+              createElement('label', { htmlFor: 'kt-h-model-combo', style: { fontSize: '12.5px', fontWeight: 600, color: 'var(--kt-r-text-strong)' } }, '模型'),
+              (cur.model && (cur.model !== model || cur.provider !== provider)) ? createElement('span', { className: 'kt-h-label-meta' }, '来源：' + cur.model) : null),
+            createElement(KtSelect, {
+              inputId: 'kt-h-model-combo',
+              listId: 'kt-h-model-list',
+              ariaLabel: '新对话使用的模型',
+              groups: modelGroups,
+              value: JSON.stringify([provider, model]),
+              onSelect: chooseModel,
+              disabled: pending || loading,
+              dataAttr: 'data-kt-rewind-handoff-model',
+              placeholder: loading ? '加载中…' : selectedModelLabel,
+            })),
+
+          // 推理等级（chips 一次点击直达）
+          createElement('div', { className: 'kt-h-field', 'data-kt-rewind-handoff-effort': '' },
+            createElement('div', { className: 'kt-h-label-row' },
+              createElement('span', { style: { fontSize: '12.5px', fontWeight: 600, color: 'var(--kt-r-text-strong)' } }, '推理等级'),
+              (cur.reasoningEffort && cur.reasoningEffort !== effort) ? createElement('span', { className: 'kt-h-label-meta' }, '来源：' + cur.reasoningEffort) : null),
+            efforts.length > 0 && efforts.length <= 8
+              ? createElement('div', { className: 'kt-h-efforts', role: 'group', 'aria-label': '推理等级' },
+                  efforts.map(function (entry) {
+                    var label = effortLabelText(entry)
+                    var active = effort === entry.id
+                    return createElement('button', {
+                      key: 'eff-' + entry.id,
+                      type: 'button',
+                      className: 'kt-r-chip kt-h-eff-chip',
+                      'aria-pressed': active ? 'true' : 'false',
+                      disabled: pending || loading,
+                      'data-kt-rewind-effort-value': entry.id,
+                      onClick: function () { setEffort(entry.id) },
+                    }, active ? ktIcon('check', 12) : null, label)
+                  }))
+              : efforts.length > 8
+                ? createElement(KtSelect, {
+                    listId: 'kt-h-effort-list',
+                    ariaLabel: '推理等级',
+                    groups: [{ id: 'eff', label: '', items: efforts.map(function (entry) { return { value: entry.id, label: effortLabelText(entry), sub: '' } }) }],
+                    value: effort,
+                    onSelect: function (v) { setEffort(v) },
+                    disabled: pending || loading,
+                  })
+                : createElement('div', { className: 'kt-h-helper' }, options ? '当前模型不支持单独设置推理等级' : '加载推理等级…')),
+
+          // 团队协作开关（KtSwitchRow，固定标签+开关同行）
+          createElement(KtSwitchRow, {
+            label: '为新对话开启团队协作',
+            description: teamAvailable
+              ? (teamEnabled ? '已开启 Agent Teams：新对话可组建子代理团队分工推进' : '关闭时使用单 Agent 常规模式创建新对话')
+              : '当前部署未启用团队协作服务，将按普通模式创建',
+            checked: teamEnabled,
+            disabled: pending || loading || !teamAvailable,
+            onChange: function (next) { setTeamEnabled(next) },
+            'data-kt-rewind-handoff-team': '',
+          }),
+
+          // 下一段重点
+          createElement('div', { className: 'kt-h-field' },
+            createElement('div', { className: 'kt-h-label-row' },
+              createElement('label', { htmlFor: 'kt-h-focus-textarea', style: { fontSize: '12.5px', fontWeight: 600, color: 'var(--kt-r-text-strong)' } }, '下一段重点（可选）'),
+              createElement('span', { className: 'kt-h-label-meta' }, focus.length > 0 ? focus.length + ' 字' : '不填则由摘要自动接续')),
+            createElement('div', { className: 'kt-h-suggest-row' },
+              suggestions.map(function (s) {
+                return createElement('button', {
+                  key: s, type: 'button', className: 'kt-r-chip kt-h-suggest-chip', disabled: pending,
+                  onClick: function () { setFocus(function (curFocus) { return curFocus.indexOf(s) !== -1 ? curFocus : (curFocus.trim() ? curFocus.replace(/\s+$/u, '') + '；' + s : s) }) },
+                }, s)
+              })),
             createElement('textarea', {
-              className: 'kt-rewind-modal-textarea',
+              id: 'kt-h-focus-textarea',
+              ref: focusRef,
+              className: 'kt-h-focus-textarea',
               rows: 3,
               'data-kt-rewind-handoff-focus': '',
-              placeholder: '例如：继续完成对话框清理并跑测试',
+              placeholder: '例如：继续完成对话框清理并跑测试…',
               value: focus,
               disabled: pending,
               onChange: function (event) { setFocus(event.target.value) },
+              onKeyDown: function (event) {
+                if (event && (event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  submit()
+                }
+              },
             })),
-          error ? createElement('p', { className: 'kt-rewind-modal-error', role: 'alert' }, error) : null,
-          createElement('div', { className: 'kt-rewind-modal-actions' },
-            createElement('button', {
-              type: 'button',
-              className: 'kt-rewind-btn',
-              'data-kt-rewind-handoff-cancel': '',
-              disabled: pending,
-              onClick: props.onClose,
-            }, '取消'),
-            createElement('button', {
-              type: 'button',
-              className: 'kt-rewind-btn kt-rewind-btn-primary',
-              'data-kt-rewind-handoff-confirm': '',
-              disabled: pending || loading,
-              onClick: submit,
-            }, pending ? '生成中…' : '生成并打开')))
+
+          error ? createElement(KtNotice, { kind: 'error', text: error, onDismiss: function () { setError(null) } }) : null
+        )
       }
 
       // --- 弹框：移入回收站（右键菜单危险操作二次确认）---
@@ -1544,13 +2658,24 @@
         var pendingPair = useState(false)
         var pending = pendingPair[0]
         var setPending = pendingPair[1]
+        var closingPair = useState(false)
+        var closing = closingPair[0]
+        var setClosing = closingPair[1]
         var errorPair = useState(null)
         var error = errorPair[0]
         var setError = errorPair[1]
+        var closeTimerRef = useRef(null)
         var state = props.state || {}
+        useEffect(function () { return function () { if (closeTimerRef.current) clearTimeout(closeTimerRef.current) } }, [])
+
+        function requestClose() {
+          if (pending || closing) return
+          setClosing(true)
+          closeTimerRef.current = setTimeout(function () { props.onClose() }, 175)
+        }
 
         function submit() {
-          if (pending) return
+          if (pending || closing) return
           setPending(true)
           setError(null)
           callTidy('tidyCall', [JSON.stringify({ op: 'trash', sessionId: state.sessionId, title: state.displayTitle || '' })]).then(function (raw) {
@@ -1567,34 +2692,31 @@
         }
 
         var bytes = isFiniteNumber(state.bytes) ? state.bytes : 0
-        return createElement(DialogShell, {
+        return createElement(KtModal, {
+          open: !closing,
           kind: 'tidy-trash',
-          title: '移入回收站',
-          pending: pending,
-          onCancel: function () { if (!pending) props.onClose() },
+          title: '移入回收站？',
+          subtitle: state.displayTitle || shortIdText(state.sessionId),
+          icon: 'trash',
+          tone: 'warn',
+          busy: pending || closing,
+          onClose: requestClose,
+          footer: createElement('div', { style: { display: 'contents' } },
+            createElement(KtBtn, { variant: 'outline', modalAutofocus: true, disabled: pending || closing, onClick: requestClose, 'data-kt-rewind-trash-cancel': '' }, '取消'),
+            createElement(KtBtn, { variant: 'dangerSolid', minWidth: 104, loading: pending, onClick: submit, 'data-kt-rewind-trash-confirm': '' }, pending ? '处理中…' : '移入回收站')),
         },
-          createElement('h3', { className: 'kt-rewind-modal-title' }, '移入回收站'),
-          createElement('p', { className: 'kt-rewind-modal-text' }, (state.displayTitle || shortIdText(state.sessionId)) + '（1 个对话' + (bytes > 0 ? '，约 ' + formatBytesText(bytes) : '') + '）'),
-          createElement('p', { className: 'kt-rewind-modal-note' }, '移入回收站后可在保留期内恢复；到期后由回收站清理物理删除。运行中、置顶或受保护的对话不会删除。'),
-          error ? createElement('p', { className: 'kt-rewind-modal-error', role: 'alert' }, error) : null,
-          createElement('div', { className: 'kt-rewind-modal-actions' },
-            createElement('button', {
-              type: 'button',
-              className: 'kt-rewind-btn',
-              'data-kt-rewind-trash-cancel': '',
-              disabled: pending,
-              onClick: props.onClose,
-            }, '取消'),
-            createElement('button', {
-              type: 'button',
-              className: 'kt-rewind-btn kt-rewind-btn-danger',
-              'data-kt-rewind-trash-confirm': '',
-              disabled: pending,
-              onClick: submit,
-            }, pending ? '处理中…' : '移入回收站')))
+          createElement('div', { className: 'kt-r-effect-bar', 'data-tone': 'warn' },
+            createElement('span', { className: 'kt-r-effect-icon' }, ktIcon('info', 15)),
+            createElement('span', null, '将移入 1 个对话' + (bytes > 0 ? '（约 ' + formatBytesText(bytes) + '）' : '') + '。保留期内可从「设置 → 对话整理 → 回收站」一键恢复原路径。')),
+          createElement('div', { className: 'kt-r-bullet-list' },
+            ['运行中、置顶或已受保护的对话不会被移入回收站。', '保留期满后会被物理清理；如需立即找回请在到期前恢复。'].map(function (t, i) {
+              return createElement('div', { key: i, className: 'kt-r-bullet' }, createElement('span', { className: 'kt-r-bullet-ico' }, ktIcon('checkCircle', 14)), createElement('span', null, t))
+            })),
+          error ? createElement(KtNotice, { kind: 'error', text: error, onDismiss: function () { setError(null) } }) : null)
       }
 
       function GlobalDialogsHost(props) {
+
         var state = useGlobalDialog()
         var hostRef = useRef(null)
         if (!hostRef.current) hostRef.current = {}
@@ -1748,210 +2870,1071 @@
         }, '移入回收站')
       }
 
-      // --- 设置页「对话整理」标签页（settings.section）---
-      function TidyPolicyFields(props) {
-        var policy = props.policy || {}
-        var onChange = props.onChange
-        function numField(key, label) {
-          return createElement('label', { key: key, className: 'kt-rewind-tidy-field' },
-            createElement('span', null, label),
-            createElement('input', {
-              type: 'number',
-              min: 1,
-              className: 'kt-rewind-tidy-input',
-              'data-kt-rewind-tidy-field': key,
-              value: policy[key] === undefined || policy[key] === null ? '' : String(policy[key]),
-              onChange: function (event) { onChange(key, Number(event.target.value)) },
-            }))
+      // --- 设置页「对话整理」标签页（settings.section）· Flexoki Ink & Copper 设计系统 ---
+
+      var KT_ICON_PATHS = {
+        layers: ['M12 3 L21 7.5 L12 12 L3 7.5 Z', 'M3 12 L12 16.5 L21 12', 'M3 16.5 L12 21 L21 16.5'],
+        sliders: ['M4 7 H10', 'M14 7 H20', 'M4 17 H14', 'M18 17 H20', 'M10 4.5 V9.5', 'M14 14.5 V19.5'],
+        sliders2: ['M4 7 H10', 'M14 7 H20', 'M4 17 H14', 'M18 17 H20', 'M10 4.5 V9.5', 'M14 14.5 V19.5'],
+        trash: ['M4 7 H20', 'M9 7 V4.5 H15 V7', 'M6.5 7 L7.5 20 H16.5 L17.5 7', 'M10 11 V16', 'M14 11 V16'],
+        archive: ['M3.5 4.5 H20.5 V8.5 H3.5 Z', 'M5 8.5 V19.5 H19 V8.5', 'M10 12 H14'],
+        shield: ['M12 3 L20 6 V11.5 C20 16.5 16.5 19.8 12 21 C7.5 19.8 4 16.5 4 11.5 V6 Z', 'M9 12 L11.2 14.2 L15.2 10'],
+        clock: ['M12 21 A9 9 0 1 1 12 3 A9 9 0 1 1 12 21 Z', 'M12 7 V12 L15.2 14'],
+        check: ['M5 12.5 L9.5 17 L19 7.5'],
+        checkCircle: ['M12 21 A9 9 0 1 1 12 3 A9 9 0 1 1 12 21 Z', 'M8.2 12.3 L10.8 14.8 L15.8 9.6'],
+        x: ['M6 6 L18 18', 'M18 6 L6 18'],
+        alert: ['M12 3.5 L21 19.5 H3 Z', 'M12 9.5 V14', 'M12 17 H12.01'],
+        info: ['M12 21 A9 9 0 1 1 12 3 A9 9 0 1 1 12 21 Z', 'M12 11 V16', 'M12 7.5 H12.01'],
+        refresh: ['M20 11 A8 8 0 0 0 6.3 6.3 L4 8.5', 'M4 4 V8.5 H8.5', 'M4 13 A8 8 0 0 0 17.7 17.7 L20 15.5', 'M20 20 V15.5 H15.5'],
+        chevronRight: ['M9.5 5.5 L16 12 L9.5 18.5'],
+        chevronDown: ['M6 9 L12 15 L18 9'],
+        handoff: ['M4 5 H12', 'M4 12 H10', 'M4 19 H12', 'M15 7 L21 12 L15 17', 'M21 12 H11'],
+        copy: ['M9 9 H19 V19 H9 Z', 'M15 9 V5 H5 V15 H9'],
+        edit: ['M14.5 5.5 L18.5 9.5 L8 20 H4 V16 Z', 'M12.5 7.5 L16.5 11.5'],
+        folder: ['M3 6.5 H9 L11 8.5 H21 V19.5 H3 Z'],
+        undo: ['M8 5 L4 9 L8 13', 'M4 9 H14.5 A5.5 5.5 0 0 1 14.5 20 H11'],
+        minus: ['M5 12 H19'],
+        plus: ['M12 5 V19', 'M5 12 H19'],
+        zap: ['M13 2.5 L4.5 13.5 H11.5 L10.5 21.5 L19.5 10 H12.5 Z'],
+        compress: ['M5 12 H19', 'M12 3 V9', 'M9.5 6.5 L12 9 L14.5 6.5', 'M12 21 V15', 'M9.5 17.5 L12 15 L14.5 17.5'],
+        eraser: ['M6 20 H21', 'M4.5 15.5 L13 7 A2 2 0 0 1 16 7 L20 11 A2 2 0 0 1 20 14 L13.5 20.5 H8.5 Z', 'M8.5 11.5 L15.5 18.5'],
+        lock: ['M6 11 H18 V20 H6 Z', 'M8.5 11 V7.5 A3.5 3.5 0 0 1 15.5 7.5 V11'],
+        sparkle: ['M12 3 L14.2 9.8 L21 12 L14.2 14.2 L12 21 L9.8 14.2 L3 12 L9.8 9.8 Z'],
+      }
+
+      function ktIcon(name, size) {
+        var paths = KT_ICON_PATHS[name] || KT_ICON_PATHS.info
+        var edge = size || 16
+        return createElement('svg', {
+          key: 'icon-' + name,
+          width: edge,
+          height: edge,
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.75,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+          style: { display: 'block', flex: 'none' },
+        }, paths.map(function (d, i) { return createElement('path', { key: i, d: d }) }))
+      }
+
+      function ktSpin() {
+        return createElement('span', { key: 'kt-spin', className: 'kt-r-spin', 'aria-hidden': 'true' })
+      }
+
+      function badgeToneClass(tone) {
+        if (tone === 'good') return 'kt-r-badge-good'
+        if (tone === 'warn') return 'kt-r-badge-warn'
+        if (tone === 'danger') return 'kt-r-badge-danger'
+        if (tone === 'info') return 'kt-r-badge-info'
+        if (tone === 'cyan') return 'kt-r-badge-cyan'
+        if (tone === 'accent') return 'kt-r-badge-accent'
+        return 'kt-r-badge-neutral'
+      }
+
+      function tileToneClass(tone) {
+        if (tone === 'good') return 'kt-r-icon-tile-good'
+        if (tone === 'warn') return 'kt-r-icon-tile-warn'
+        if (tone === 'danger') return 'kt-r-icon-tile-danger'
+        if (tone === 'info') return 'kt-r-icon-tile-info'
+        if (tone === 'cyan') return 'kt-r-icon-tile-cyan'
+        if (tone === 'accent') return 'kt-r-icon-tile-accent'
+        return 'kt-r-icon-tile-neutral'
+      }
+
+      function KtBtn(props) {
+        var cls = 'kt-r-btn'
+        var variant = props.variant || 'outline'
+        if (variant === 'primary') cls += ' kt-r-btn-primary'
+        else if (variant === 'ghost') cls += ' kt-r-btn-ghost'
+        else if (variant === 'dangerSolid') cls += ' kt-r-btn-danger-solid'
+        else if (variant === 'dangerGhost') cls += ' kt-r-btn-danger-ghost'
+        else if (variant === 'warnOutline') cls += ' kt-r-btn-warn-outline'
+        if (props.size === 'sm') cls += ' kt-r-btn-sm'
+        if (props.className) cls += ' ' + props.className
+        var iconNode = props.loading
+          ? ktSpin()
+          : (props.icon ? createElement('span', { key: 'b-ico', style: { display: 'inline-flex' }, 'aria-hidden': 'true' }, ktIcon(props.icon, props.size === 'sm' ? 13 : 14)) : null)
+        var btnProps = {
+          type: 'button',
+          className: cls,
+          disabled: props.disabled || props.loading === true,
+          title: props.title,
+          'aria-label': props['aria-label'],
+          'aria-expanded': props['aria-expanded'],
+          'data-modal-autofocus': props.modalAutofocus ? true : undefined,
+          'data-kt-rewind-tidy-save': props.dataSave ? '' : undefined,
+          'data-kt-rewind-tidy-refresh': props.dataRefresh ? '' : undefined,
+          style: props.minWidth ? { minWidth: props.minWidth } : undefined,
+          onClick: props.onClick,
         }
-        function checkField(key, label) {
-          return createElement('label', { key: key, className: 'kt-rewind-tidy-check' },
-            createElement('input', {
-              type: 'checkbox',
-              'data-kt-rewind-tidy-field': key,
-              checked: policy[key] === true,
-              onChange: function (event) { onChange(key, !!event.target.checked) },
-            }), label)
+        Object.keys(props).forEach(function (k) {
+          if (k.indexOf('data-') === 0 && btnProps[k] === undefined) btnProps[k] = props[k]
+        })
+        return createElement('button', btnProps, [iconNode, createElement('span', { key: 'b-label' }, props.children)])
+      }
+
+      function KtBadge(props) {
+        return createElement('span', { className: 'kt-r-badge ' + badgeToneClass(props.tone), title: props.title }, props.children)
+      }
+
+      function KtSwitchRow(props) {
+        var inputProps = {
+          type: 'checkbox',
+          role: 'switch',
+          className: 'kt-r-switch',
+          checked: props.checked === true,
+          disabled: props.disabled === true,
+          'data-kt-rewind-tidy-field': props.fieldKey || undefined,
+          'data-kt-rewind-compact-replace': props.compactReplace ? '' : undefined,
+          onChange: function (event) { props.onChange(!!(event && event.target && event.target.checked)) },
         }
-        return createElement('div', { className: 'kt-rewind-tidy-grid' },
-          numField('archiveAfterDays', '归档阈值（天）'),
-          numField('deleteAfterDays', '删除阈值（天）'),
-          numField('trashRetentionDays', '回收站保留（天）'),
-          numField('checkIntervalMinutes', '自动检查间隔（分钟）'),
-          checkField('autoArchive', '自动归档（默认开）'),
-          checkField('autoDelete', '自动删除（默认关，仅移入回收站）'))
+        Object.keys(props).forEach(function (k) {
+          if (k.indexOf('data-') === 0 && inputProps[k] === undefined) inputProps[k] = props[k]
+        })
+        return createElement('label', { className: 'kt-r-switch-row', 'data-tone': props.tone || undefined },
+          createElement('span', { className: 'kt-r-switch-text' },
+            createElement('span', { className: 'kt-r-switch-title' }, props.label),
+            props.description ? createElement('span', { className: 'kt-r-switch-desc' }, props.description) : null),
+          createElement('input', inputProps))
+      }
+
+      function KtStepperField(props) {
+        var meta = TIDY_FIELD_META[props.fieldKey] || { label: props.fieldKey, unit: '' }
+        var min = meta.min || 1
+        var max = meta.max || 9999
+        function stepBy(dir) {
+          var cur = Number(String(props.value == null ? '' : props.value).trim())
+          var base = isFiniteNumber(cur) && String(props.value).trim() !== '' ? cur : min
+          var next = Math.max(min, Math.min(max, Math.trunc(base) + dir))
+          props.onChange(props.fieldKey, String(next))
+        }
+        return createElement('div', { className: 'kt-r-num-field', 'data-invalid': props.error ? 'true' : 'false' },
+          createElement('div', { className: 'kt-r-num-label' }, props.label || meta.label),
+          createElement('div', { className: 'kt-r-num-hint' }, props.hint || ''),
+          createElement('div', { className: 'kt-r-num-control' },
+            createElement('div', { className: 'kt-r-stepper' },
+              createElement('button', { type: 'button', className: 'kt-r-step-btn', 'aria-label': meta.label + '减少', disabled: props.disabled, onClick: function () { stepBy(-1) } }, ktIcon('minus', 13)),
+              createElement('input', {
+                type: 'number',
+                inputMode: 'numeric',
+                autoComplete: 'off',
+                name: (props.namePrefix || 'kt') + '-' + props.fieldKey,
+                className: 'kt-r-step-input',
+                min: min,
+                max: max,
+                step: 1,
+                'data-kt-rewind-tidy-field': props.fieldKey,
+                value: props.value === undefined || props.value === null ? '' : String(props.value),
+                disabled: props.disabled,
+                'aria-label': meta.label,
+                'aria-invalid': props.error ? 'true' : 'false',
+                onChange: function (event) { props.onChange(props.fieldKey, event && event.target ? String(event.target.value) : '') },
+              }),
+              createElement('button', { type: 'button', className: 'kt-r-step-btn', 'aria-label': meta.label + '增加', disabled: props.disabled, onClick: function () { stepBy(1) } }, ktIcon('plus', 13))),
+            createElement('span', { className: 'kt-r-num-unit' }, meta.unit)),
+          props.error ? createElement('div', { className: 'kt-r-field-err', role: 'alert' }, props.error) : null)
+      }
+
+      function KtPolicyGrid(props) {
+        var hints = props.hints || {
+          archiveAfterDays: '未归档且闲置满此天数',
+          deleteAfterDays: '已归档且闲置满此天数',
+          trashRetentionDays: '满期后可彻底清理',
+          checkIntervalMinutes: '后台自动巡检的频率',
+        }
+        var keys = ['archiveAfterDays', 'deleteAfterDays', 'trashRetentionDays', 'checkIntervalMinutes']
+        return createElement('div', { className: 'kt-r-grid-2' },
+          keys.map(function (key) {
+            return createElement(KtStepperField, {
+              key: key,
+              fieldKey: key,
+              label: TIDY_FIELD_META[key].label,
+              hint: hints[key],
+              namePrefix: props.namePrefix,
+              value: props.values[key],
+              error: props.errors ? props.errors[key] : undefined,
+              disabled: props.disabled,
+              onChange: props.onChange,
+            })
+          }))
+      }
+
+      // --- Motion helpers（WAAPI + CSS transitions，可中断；按用户要求不随系统减弱动效降级）。---
+      var KT_EASE_OUT = 'cubic-bezier(0.23, 1, 0.32, 1)'
+
+      /** 平滑折叠面板：height + opacity 200ms ease-out；关闭时 inert 防 Tab 进入。 */
+      function KtCollapse(props) {
+        var open = props.open === true
+        var outerRef = useRef(null)
+        var innerRef = useRef(null)
+        var firstRef = useRef(true)
+        var prevOpenRef = useRef(open)
+
+        useLayoutEffect(function () {
+          var el = outerRef.current
+          var inner = innerRef.current
+          if (!el || !inner) return
+          el.style.overflow = 'hidden'
+          if (firstRef.current) {
+            firstRef.current = false
+            el.style.height = open ? 'auto' : '0px'
+            el.style.opacity = open ? '1' : '0'
+            el.inert = !open
+            return
+          }
+          if (prevOpenRef.current === open) return
+          prevOpenRef.current = open
+          el.inert = !open
+          // 先读当前视觉高度再取消旧动画，保证中途反向点击不跳变
+          var fromH = el.getBoundingClientRect().height
+          var fromOpacity = Number(getComputedStyle(el).opacity) || (open ? 0.4 : 1)
+          if (typeof el.getAnimations === 'function') el.getAnimations().forEach(function (a) { a.cancel() })
+          if (inner && typeof inner.getAnimations === 'function') inner.getAnimations().forEach(function (a) { a.cancel() })
+          var toH = open ? inner.offsetHeight : 0
+          el.style.height = toH + 'px'
+          el.style.opacity = open ? '1' : '0'
+          if (typeof el.animate !== 'function') {
+            el.style.height = open ? 'auto' : '0px'
+            return
+          }
+          var innerAnim = null
+          var anim = el.animate([
+            { height: fromH + 'px', opacity: String(Math.max(0, Math.min(1, fromOpacity))) },
+            { height: toH + 'px', opacity: open ? '1' : '0' },
+          ], { duration: 280, easing: KT_EASE_OUT })
+          if (inner && typeof inner.animate === 'function') {
+            try {
+              innerAnim = inner.animate([
+                { transform: 'translate3d(0, ' + (open ? '-12px' : '0') + 'px, 0)' },
+                { transform: 'translate3d(0, ' + (open ? '0' : '-8px') + 'px, 0)' },
+              ], { duration: 260, easing: KT_EASE_OUT, fill: 'backwards' })
+            } catch { innerAnim = null }
+          }
+          anim.onfinish = function () {
+            el.style.height = open ? 'auto' : '0px'
+            try { anim.cancel() } catch { /* noop */ }
+            if (innerAnim) { try { innerAnim.cancel() } catch { /* noop */ } }
+          }
+        }, [open])
+
+        useEffect(function () {
+          return function () {
+            if (outerRef.current && typeof outerRef.current.getAnimations === 'function') {
+              outerRef.current.getAnimations().forEach(function (a) { try { a.cancel() } catch { /* noop */ } })
+            }
+          }
+        }, [])
+
+        return createElement('div', { ref: outerRef, className: 'kt-r-collapse' },
+          createElement('div', { ref: innerRef, className: 'kt-r-collapse-inner' }, props.children))
+      }
+
+      /** 流水线数字胶囊：数值变化时做一次轻微回弹（transform only，过渡式可中断）。 */
+      function KtPipePill(props) {
+        var text = String(props.children)
+        var pillRef = useRef(null)
+        var prevTextRef = useRef(text)
+        useLayoutEffect(function () {
+          if (prevTextRef.current === text) return
+          prevTextRef.current = text
+          var el = pillRef.current
+          if (!el || typeof el.animate !== 'function') return
+          if (typeof el.getAnimations === 'function') el.getAnimations().forEach(function (a) { a.cancel() })
+          try {
+            el.animate([
+              { transform: 'scale(1.14)' },
+              { transform: 'scale(1)' },
+            ], { duration: 220, easing: KT_EASE_OUT })
+          } catch { /* noop */ }
+        }, [text])
+        return createElement('span', { ref: pillRef, className: 'kt-r-pipe-pill' }, text)
+      }
+
+      /** 文案变更时平滑淡入上浮（WAAPI，只动 opacity/transform）。 */
+      function KtFadeText(props) {
+        var text = String(props.children == null ? '' : props.children)
+        var spanRef = useRef(null)
+        var prevRef = useRef(text)
+        useLayoutEffect(function () {
+          if (prevRef.current === text) return
+          prevRef.current = text
+          var el = spanRef.current
+          if (!el || typeof el.animate !== 'function') return
+          if (typeof el.getAnimations === 'function') el.getAnimations().forEach(function (a) { try { a.cancel() } catch {} })
+          try {
+            var anim = el.animate([
+              { opacity: 0.25, transform: 'translate3d(0, 4px, 0)' },
+              { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+            ], { duration: 200, easing: KT_EASE_OUT })
+            anim.finished.then(function () { try { anim.cancel() } catch {} }).catch(function () {})
+          } catch { /* noop */ }
+        }, [text])
+        return createElement('span', { ref: spanRef, style: { minWidth: 0 } }, text)
+      }
+
+      /** Tab 角标数字变化时轻弹一下。 */
+      function KtCountPop(props) {
+        var spanRef = useRef(null)
+        var prevRef = useRef(props.value)
+        useLayoutEffect(function () {
+          if (prevRef.current === props.value) return
+          prevRef.current = props.value
+          var el = spanRef.current
+          if (!el || typeof el.animate !== 'function') return
+          try {
+            var anim = el.animate([
+              { transform: 'scale(1.24)' },
+              { transform: 'scale(1)' },
+            ], { duration: 210, easing: KT_EASE_OUT })
+            anim.finished.then(function () { try { anim.cancel() } catch {} }).catch(function () {})
+          } catch { /* noop */ }
+        }, [props.value])
+        return createElement('span', { ref: spanRef, className: props.className, title: props.title }, props.children)
+      }
+
+      /**
+       * Tab 舞台：切换时保留旧面板短暂交叉滑动 + 容器高度平滑过渡，结束才卸载旧面板。
+       * 各面板 wrapper 以 tab key 作为 React key，复用已有 DOM 节点，不整块销毁重建。
+       */
+      function KtTabStage(props) {
+        var activeKey = props.activeKey
+        var order = props.order || ['compact', 'tidy', 'trash']
+        var stagePair = useState({ current: activeKey, previous: null, dir: 1 })
+        var stage = stagePair[0]
+        var setStage = stagePair[1]
+        if (stage.current !== activeKey) {
+          setStage({ current: activeKey, previous: stage.current, dir: tabSwitchDirection(stage.current, activeKey, order) })
+        }
+        var boxRef = useRef(null)
+        var wrapMapRef = useRef({})
+        var runSeqRef = useRef(0)
+        var cardAnimsRef = useRef([])
+
+        useLayoutEffect(function () {
+          var box = boxRef.current
+          var cur = wrapMapRef.current[stage.current]
+          var prev = stage.previous !== null ? wrapMapRef.current[stage.previous] : null
+          if (!box || !cur) return undefined
+          var seq = ++runSeqRef.current
+          if (typeof box.getAnimations === 'function') box.getAnimations().forEach(function (a) { a.cancel() })
+          if (typeof cur.getAnimations === 'function') cur.getAnimations().forEach(function (a) { a.cancel() })
+          cardAnimsRef.current.forEach(function (a) { try { a.cancel() } catch { /* noop */ } })
+          cardAnimsRef.current = []
+
+          if (!prev || prev === cur || typeof cur.animate !== 'function') {
+            box.style.height = ''
+            box.style.overflow = ''
+            return undefined
+          }
+
+          cur.inert = false
+          prev.inert = true
+          var h1 = cur.offsetHeight
+          var h0 = prev.offsetHeight || box.getBoundingClientRect().height
+          var keyboard = props.viaKeyboardRef && props.viaKeyboardRef.current === true
+          var duration = keyboard ? 150 : 320
+          box.style.overflow = 'hidden'
+          box.style.height = h0 + 'px'
+
+          var anims = []
+          try {
+            if (Math.abs(h1 - h0) > 1) {
+              anims.push(box.animate([{ height: h0 + 'px' }, { height: h1 + 'px' }], { duration: duration, easing: KT_EASE_OUT, fill: 'forwards' }))
+            }
+            var slide = keyboard ? 0 : 68
+            var enterFrames = slide
+              ? [
+                  { opacity: 0, transform: 'translate3d(' + (stage.dir * slide) + 'px, 0, 0) scale(0.96)' },
+                  { opacity: 1, transform: 'translate3d(' + (stage.dir * -5) + 'px, 0, 0) scale(1.004)', offset: 0.78 },
+                  { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+                ]
+              : [{ opacity: 0 }, { opacity: 1 }]
+            anims.push(cur.animate(enterFrames, { duration: duration, easing: KT_EASE_OUT }))
+
+            if (typeof prev.getAnimations === 'function') prev.getAnimations().forEach(function (a) { a.cancel() })
+            var outFrames = keyboard
+              ? [{ opacity: 1 }, { opacity: 0 }]
+              : [
+                  { opacity: 1, transform: 'translate3d(0, 0, 0) scale(1)' },
+                  { opacity: 0, transform: 'translate3d(' + (-stage.dir * 52) + 'px, 0, 0) scale(0.96)' },
+                ]
+            anims.push(prev.animate(outFrames, { duration: keyboard ? 120 : 200, easing: KT_EASE_OUT, fill: 'forwards' }))
+
+            // 卡片级错峰上浮入场（每次切页签都播放，明显可见但不阻塞点击）
+            if (!keyboard && typeof cur.querySelectorAll === 'function') {
+              var cards = Array.prototype.slice.call(cur.querySelectorAll('.kt-r-card')).slice(0, 8)
+              var cardDelays = [0, 35, 70, 105, 130, 155, 180, 200]
+              cards.forEach(function (card, ci) {
+                try {
+                  var ca = card.animate([
+                    { opacity: 0, transform: 'translate3d(0, 20px, 0)' },
+                    { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+                  ], { duration: 300, delay: cardDelays[ci] || 120, easing: KT_EASE_OUT, fill: 'backwards' })
+                  cardAnimsRef.current.push(ca)
+                  ca.finished.then(function () { try { ca.cancel() } catch { /* noop */ } }).catch(function () {})
+                } catch { /* noop */ }
+              })
+            }
+          } catch { /* WAAPI 不可用时降级 */ }
+
+          var timer = setTimeout(function () {
+            if (runSeqRef.current !== seq) return
+            anims.forEach(function (a) { try { a.cancel() } catch { /* noop */ } })
+            box.style.height = ''
+            box.style.overflow = ''
+            if (wrapMapRef.current[stage.previous]) wrapMapRef.current[stage.previous].inert = true
+            setStage(function (s) { return s.previous === null ? s : Object.assign({}, s, { previous: null }) })
+          }, duration + 40)
+
+          if (props.viaKeyboardRef) props.viaKeyboardRef.current = false
+          return function () { clearTimeout(timer) }
+        }, [stage.current, stage.previous])
+
+        var keysToRender = stage.previous !== null && stage.previous !== stage.current
+          ? [stage.previous, stage.current]
+          : [stage.current]
+
+        return createElement('div', { ref: boxRef, className: 'kt-r-stage' },
+          keysToRender.map(function (keyName) {
+            var exiting = keyName !== stage.current
+            return createElement('div', {
+              key: keyName,
+              className: 'kt-r-stage-item',
+              'data-exiting': exiting ? 'true' : 'false',
+              'aria-hidden': exiting ? 'true' : undefined,
+              ref: function (node) {
+                if (node) { wrapMapRef.current[keyName] = node; node.inert = exiting } else { delete wrapMapRef.current[keyName] }
+              },
+            }, props.renderPanel(keyName))
+          }))
+      }
+
+      function KtFallbackModal(props) {
+        useEffect(function () {
+          function onKeyDown(event) {
+            if (event.key === 'Escape') {
+              event.preventDefault()
+              event.stopPropagation()
+              if (!props.busy) props.onClose()
+            }
+          }
+          document.addEventListener('keydown', onKeyDown, true)
+          return function () { document.removeEventListener('keydown', onKeyDown, true) }
+        }, [props.busy, props.onClose])
+        if (createPortal) {
+          return createPortal(createElement('div', { className: 'kt-r-fallback-root', role: 'presentation', onMouseDown: function (event) { if (event.target === event.currentTarget && !props.busy) props.onClose() } },
+            createElement('div', { role: 'dialog', 'aria-modal': 'true', 'aria-label': props.title, style: { width: 'min(500px, 100%)', background: 'var(--kt-r-bg-card)', borderRadius: '20px', border: '1px solid var(--kt-r-border-strong)', boxShadow: 'var(--kt-r-pop-shadow)', overflow: 'hidden' } }, props.frame)),
+          document.body)
+        }
+        return null
+      }
+
+      function KtModal(props) {
+        var openProp = props.open !== false
+        var renderedPair = useState(openProp)
+        var rendered = renderedPair[0]
+        var setRendered = renderedPair[1]
+        var mountedPair = useState(false)
+        var mounted = mountedPair[0]
+        var setMounted = mountedPair[1]
+        var closeTimerRef = useRef(null)
+        var rafRef = useRef(null)
+        if (openProp && !rendered) setRendered(true)
+
+        useEffect(function () {
+          if (closeTimerRef.current) { clearTimeout(closeTimerRef.current); closeTimerRef.current = null }
+          if (openProp) {
+            rafRef.current = setTimeout(function () { setMounted(true) }, 20)
+          } else {
+            setMounted(true)
+            closeTimerRef.current = setTimeout(function () {
+              setRendered(false)
+              setMounted(false)
+            }, 175)
+          }
+          return function () {
+            if (closeTimerRef.current) { clearTimeout(closeTimerRef.current); closeTimerRef.current = null }
+            if (rafRef.current) { clearTimeout(rafRef.current); rafRef.current = null }
+          }
+        }, [openProp])
+
+        if (!rendered) return null
+        var frame = createElement('div', {
+          className: 'kt-r-modal-frame',
+          'data-kt-r-modal': props.kind || '',
+          'data-state': openProp ? 'open' : 'closed',
+          'data-mounted': mounted ? 'true' : 'false',
+        },
+          createElement('div', { className: 'kt-r-modal-head' },
+            props.icon ? createElement('div', { className: 'kt-r-icon-tile ' + tileToneClass(props.tone) }, ktIcon(props.icon, 16)) : null,
+            createElement('div', { className: 'kt-r-modal-head-text' },
+              createElement('h3', { className: 'kt-r-modal-title' }, props.title),
+              props.subtitle ? createElement('p', { className: 'kt-r-modal-sub' }, props.subtitle) : null),
+            createElement('button', { type: 'button', className: 'kt-r-icon-btn', 'aria-label': '关闭弹窗', disabled: props.busy === true, onClick: props.onClose }, ktIcon('x', 15))),
+          createElement('div', { className: 'kt-r-modal-scroll' }, props.children),
+          props.footer ? createElement('div', { className: 'kt-r-modal-foot' }, props.footer) : null)
+        if (uiPrimitives && typeof uiPrimitives.Modal === 'function') {
+          return createElement(uiPrimitives.Modal, {
+            open: true,
+            onClose: function () { if (openProp && !props.busy) props.onClose() },
+            title: props.title,
+            closeLabel: '关闭',
+            headless: true,
+            backdropBlur: false,
+            className: 'kt-r-modal-shell',
+          }, frame)
+        }
+        return createElement(KtFallbackModal, { title: props.title, busy: props.busy, onClose: props.onClose, frame: frame })
+      }
+
+      function KtNotice(props) {
+        if (!props.text) return null
+        var isErr = props.kind === 'error'
+        return createElement('div', { className: 'kt-r-notice ' + (isErr ? 'kt-r-notice-error' : 'kt-r-notice-info'), role: isErr ? 'alert' : 'status', 'data-kt-rewind-tidy-error': isErr ? '' : undefined, 'data-kt-rewind-tidy-message': !isErr ? '' : undefined },
+          createElement('span', { style: { display: 'inline-flex', flex: 'none', marginTop: '1px' }, 'aria-hidden': 'true' }, ktIcon(isErr ? 'alert' : 'info', 15)),
+          createElement('div', { className: 'kt-r-notice-text' }, props.text),
+          props.onDismiss ? createElement('button', { type: 'button', className: 'kt-r-icon-btn kt-r-notice-close', style: { width: '22px', height: '22px' }, 'aria-label': '关闭提示', onClick: props.onDismiss }, ktIcon('x', 13)) : null)
+      }
+
+      function KtCard(props) {
+        return createElement('section', { className: 'kt-r-card' + (props.hero ? ' kt-r-card-hero' : ''), 'data-pending': props.hero ? (props.heroPending ? 'true' : 'false') : undefined, 'aria-label': props.title, style: props.style },
+          createElement('div', { className: 'kt-r-card-head' },
+            createElement('div', { className: 'kt-r-card-head-left' },
+              props.icon ? createElement('span', { className: 'kt-r-icon-tile ' + tileToneClass(props.iconTone) }, ktIcon(props.icon, 15)) : null,
+              createElement('div', { style: { minWidth: 0 } },
+                createElement('h3', { className: 'kt-r-card-title' }, props.title),
+                props.subtitle ? createElement('p', { className: 'kt-r-card-sub' }, props.subtitle) : null)),
+            props.right ? createElement('div', { className: 'kt-r-card-right' }, props.right) : null),
+          props.children)
+      }
+
+      function policyToRaw(policy) {
+        var p = policy || {}
+        var raw = {}
+        Object.keys(TIDY_FIELD_META).forEach(function (key) {
+          raw[key] = TIDY_FIELD_META[key].bool ? p[key] === true : (p[key] === undefined || p[key] === null ? '' : String(p[key]))
+        })
+        return raw
       }
 
       function TidySettingsSection() {
+        var tabs = [
+          { id: 'compact', label: '智能压缩', icon: 'layers' },
+          { id: 'tidy', label: '会话整理', icon: 'sliders' },
+          { id: 'trash', label: '回收站', icon: 'trash' },
+        ]
+        var tabPair = useState('compact')
+        var tab = tabPair[0]
+        var setTab = tabPair[1]
+        var tabsOrder = ['compact', 'tidy', 'trash']
+        var selectedIndex = Math.max(0, tabsOrder.indexOf(tab))
+        var tabsBarRef = useRef(null)
+        var tabsIndRef = useRef(null)
+        var prevTabIndexRef = useRef(null)
+        var viaKeyboardRef = useRef(false)
         var dataPair = useState(null)
         var data = dataPair[0]
         var setData = dataPair[1]
-        var draftPair = useState(null)
-        var draft = draftPair[0]
-        var setDraft = draftPair[1]
-        var wsEditPair = useState(null)
-        var wsEdit = wsEditPair[0]
-        var setWsEdit = wsEditPair[1]
-        var confirmPair = useState(null)
-        var confirmState = confirmPair[0]
-        var setConfirm = confirmPair[1]
-        var busyPair = useState(false)
-        var busy = busyPair[0]
-        var setBusy = busyPair[1]
-        var messagePair = useState(null)
-        var message = messagePair[0]
-        var setMessage = messagePair[1]
-        var errorPair = useState(null)
-        var error = errorPair[0]
-        var setError = errorPair[1]
         var compactPair = useState(null)
         var compactCfg = compactPair[0]
         var setCompactCfg = compactPair[1]
-        var thresholdPair = useState('')
-        var thresholdDraft = thresholdPair[0]
-        var setThresholdDraft = thresholdPair[1]
+        var loadErrorPair = useState(null)
+        var loadError = loadErrorPair[0]
+        var setLoadError = loadErrorPair[1]
+        var errorPair = useState(null)
+        var error = errorPair[0]
+        var setError = errorPair[1]
+        var messagePair = useState(null)
+        var message = messagePair[0]
+        var setMessage = messagePair[1]
+        var pendingPair = useState({})
+        var pendingMap = pendingPair[0]
+        var setPendingMap = pendingPair[1]
+        var toastPair = useState(null)
+        var toast = toastPair[0]
+        var setToast = toastPair[1]
+        var toastSeqRef = useRef(0)
+
+        // 压缩阈值草稿
+        var thresholdDraftPair = useState('')
+        var thresholdDraft = thresholdDraftPair[0]
+        var setThresholdDraft = thresholdDraftPair[1]
+        var thresholdFieldErrPair = useState(null)
+        var thresholdFieldErr = thresholdFieldErrPair[0]
+        var setThresholdFieldErr = thresholdFieldErrPair[1]
+        var sliderPreviewPair = useState(null)
+        var sliderPreview = sliderPreviewPair[0]
+        var setSliderPreview = sliderPreviewPair[1]
+        var thresholdSavedPair = useState(false)
+        var thresholdSaved = thresholdSavedPair[0]
+        var setThresholdSaved = thresholdSavedPair[1]
+        var thresholdInputFocusedRef = useRef(false)
+        var sliderTimerRef = useRef(null)
+        var thresholdFlashTimerRef = useRef(null)
+
+        // 保留要求文档编辑器
+        var preserveEditPair = useState(false)
+        var preserveEditing = preserveEditPair[0]
+        var setPreserveEditing = preserveEditPair[1]
+        var preserveDraftPair = useState('')
+        var preserveDraft = preserveDraftPair[0]
+        var setPreserveDraft = preserveDraftPair[1]
+        var preserveErrPair = useState(null)
+        var preserveErr = preserveErrPair[0]
+        var setPreserveErr = preserveErrPair[1]
+        var copiedPair = useState(false)
+        var copied = copiedPair[0]
+        var setCopied = copiedPair[1]
+        var preserveTextareaRef = useRef(null)
+        var copyTimerRef = useRef(null)
+
+        // 全局整理策略草稿
+        var policyRawPair = useState(null)
+        var policyRaw = policyRawPair[0]
+        var setPolicyRaw = policyRawPair[1]
+        var policyErrsPair = useState({})
+        var policyErrors = policyErrsPair[0]
+        var setPolicyErrors = policyErrsPair[1]
+        var advancedOpenPair = useState(false)
+        var advancedOpen = advancedOpenPair[0]
+        var setAdvancedOpen = advancedOpenPair[1]
+
+        // 弹窗与工作区覆盖
+        var confirmPair = useState(null)
+        var confirmState = confirmPair[0]
+        var setConfirm = confirmPair[1]
+        var confirmErrPair = useState(null)
+        var confirmErr = confirmErrPair[0]
+        var setConfirmErr = confirmErrPair[1]
+        var wsEditPair = useState(null)
+        var wsEdit = wsEditPair[0]
+        var setWsEdit = wsEditPair[1]
+        var wsSaveErrPair = useState(null)
+        var wsSaveErr = wsSaveErrPair[0]
+        var setWsSaveErr = wsSaveErrPair[1]
+        var wsErrPair = useState({})
+        var wsErrors = wsErrPair[0]
+        var setWsErrors = wsErrPair[1]
+        var wsExpandPair = useState(false)
+        var wsExpand = wsExpandPair[0]
+        var setWsExpand = wsExpandPair[1]
+        var protectedExpandPair = useState(false)
+        var protectedExpand = protectedExpandPair[0]
+        var setProtectedExpand = protectedExpandPair[1]
+        var trashExpandPair = useState(false)
+        var trashExpand = trashExpandPair[0]
+        var setTrashExpand = trashExpandPair[1]
+        var auditExpandPair = useState(false)
+        var auditExpand = auditExpandPair[0]
+        var setAuditExpand = auditExpandPair[1]
+        var rootRef = useRef(null)
+        var lastConfirmRef = useRef(null)
+        var lastWsRef = useRef(null)
 
         useEffect(function () {
-          if (!compactCfg) return
-          var current = Number(compactCfg.thresholdPercent) > 0 ? String(compactCfg.thresholdPercent) : ''
-          setThresholdDraft(current)
-        }, [compactCfg && compactCfg.thresholdPercent])
+          return function () {
+            if (sliderTimerRef.current) clearTimeout(sliderTimerRef.current)
+            if (thresholdFlashTimerRef.current) clearTimeout(thresholdFlashTimerRef.current)
+            if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+          }
+        }, [])
+
+        // Tab 指示器 FLIP：从屏幕上的实时位置平滑滑向目标，支持中途打断与弹性拉伸
+        useLayoutEffect(function () {
+          var bar = tabsBarRef.current
+          var ind = tabsIndRef.current
+          if (!bar || !ind) return undefined
+          var btn = bar.querySelector('#kt-r-tab-' + tab)
+          if (!btn) return undefined
+          function liveX() {
+            try {
+              var cs = getComputedStyle(ind).transform
+              if (cs && cs !== 'none') return new DOMMatrix(cs).m41
+            } catch { /* fallback */ }
+            return null
+          }
+          function syncStatic() {
+            var tW = btn.offsetWidth
+            var tX = btn.offsetLeft
+            if (ind.style.width !== tW + 'px') ind.style.width = tW + 'px'
+            var hasRunning = false
+            if (typeof ind.getAnimations === 'function') {
+              hasRunning = ind.getAnimations().some(function (a) { return a.playState === 'running' || a.playState === 'pending' })
+            }
+            if (!hasRunning) ind.style.transform = 'translate3d(' + tX + 'px, 0, 0)'
+          }
+          function place(animate) {
+            var targetX = btn.offsetLeft
+            var targetW = btn.offsetWidth
+            var curX = liveX()
+            if (curX === null) curX = targetX
+            ind.style.width = targetW + 'px'
+            ind.style.transform = 'translate3d(' + targetX + 'px, 0, 0)'
+            if (typeof ind.getAnimations === 'function') ind.getAnimations().forEach(function (a) { try { a.cancel() } catch { /* noop */ } })
+            if (!animate || typeof ind.animate !== 'function') return
+            var dx = targetX - curX
+            if (Math.abs(dx) < 0.5) return
+            var midX = curX + dx * 0.72
+            var overX = targetX + dx * 0.09
+            var stretch = 1 + Math.min(0.24, Math.abs(dx) / 520)
+            try {
+              var anim = ind.animate([
+                { transform: 'translate3d(' + curX + 'px, 0, 0) scaleX(1)', offset: 0 },
+                { transform: 'translate3d(' + midX + 'px, 0, 0) scaleX(' + stretch.toFixed(3) + ')', offset: 0.42 },
+                { transform: 'translate3d(' + overX + 'px, 0, 0) scaleX(0.97)', offset: 0.78 },
+                { transform: 'translate3d(' + targetX + 'px, 0, 0) scaleX(1)', offset: 1 },
+              ], { duration: 380, easing: 'cubic-bezier(0.22, 0.9, 0.26, 1)' })
+              anim.finished.then(function () { try { anim.cancel() } catch { /* noop */ } }).catch(function () {})
+            } catch { /* noop */ }
+          }
+          var shouldAnimate = prevTabIndexRef.current !== null && prevTabIndexRef.current !== tab
+          prevTabIndexRef.current = tab
+          place(shouldAnimate)
+          if (typeof ResizeObserver === 'function') {
+            var ro = new ResizeObserver(function () { syncStatic() })
+            ro.observe(bar)
+            return function () { ro.disconnect() }
+          }
+          return undefined
+        }, [tab])
+
+        // 首次打开设置页：一次性 8px 上浮渐入（不阻塞交互、后续重渲染不重放）
+        useLayoutEffect(function () {
+          if (!rootRef.current || typeof rootRef.current.querySelectorAll !== 'function') return
+          var cards = Array.prototype.slice.call(rootRef.current.querySelectorAll('.kt-r-card')).slice(0, 6)
+          var delays = [0, 45, 90, 125, 155, 180]
+          cards.forEach(function (el, i) {
+            if (typeof el.animate !== 'function') return
+            try {
+              var anim = el.animate([
+                { opacity: 0, transform: 'translate3d(0, 8px, 0)' },
+                { opacity: 1, transform: 'translate3d(0, 0, 0)' },
+              ], { duration: 280, delay: delays[i] || 150, easing: KT_EASE_OUT, fill: 'backwards' })
+              anim.finished.then(function () { try { anim.cancel() } catch { /* noop */ } }).catch(function () {})
+            } catch { /* noop */ }
+          })
+        }, [])
+
+        function isPending(key) { return pendingMap[key] === true }
+
+        function runWithPending(key, fn) {
+          if (pendingMap[key]) return Promise.resolve(null)
+          setPendingMap(function (cur) { var next = Object.assign({}, cur); next[key] = true; return next })
+          return Promise.resolve().then(fn).then(function (value) {
+            setPendingMap(function (cur) { var next = Object.assign({}, cur); delete next[key]; return next })
+            return value
+          }, function (err) {
+            setPendingMap(function (cur) { var next = Object.assign({}, cur); delete next[key]; return next })
+            throw err
+          })
+        }
+
+        function notify(text, opts) {
+          var o = opts || {}
+          if (uiPrimitives && typeof uiPrimitives.Toast === 'function') {
+            toastSeqRef.current += 1
+            setToast({
+              id: toastSeqRef.current,
+              text: text,
+              kind: o.kind || 'ok',
+              actionLabel: o.actionLabel,
+              onAction: o.onAction,
+              holdMs: o.holdMs || (o.actionLabel ? 8000 : 3400),
+            })
+          } else {
+            showToast(o.kind === 'error' ? 'error' : 'ok', text)
+          }
+        }
+
+        function applyCompactPayload(payload) {
+          if (!payload || typeof payload !== 'object') return
+          setCompactCfg(function (prev) { return Object.assign({}, prev || {}, payload) })
+          if (!thresholdInputFocusedRef.current && payload.thresholdPercent !== undefined) {
+            var p = Number(payload.thresholdPercent) > 0 ? String(payload.thresholdPercent) : ''
+            setThresholdDraft(p)
+          }
+        }
+
+        function flashThresholdSaved() {
+          setThresholdSaved(true)
+          if (thresholdFlashTimerRef.current) clearTimeout(thresholdFlashTimerRef.current)
+          thresholdFlashTimerRef.current = setTimeout(function () { setThresholdSaved(false) }, 1800)
+        }
 
         function refreshCompact() {
           return callTidy('tidyCall', [JSON.stringify({ op: 'compactSettingsGet' })]).then(function (raw) {
             var out = parseTidyInner(raw)
-            if (out.ok && out.data) setCompactCfg(out.data)
-          }, function () { /* 开关信息读取失败不阻塞整理页 */ })
-        }
-
-        function toggleReplaceNative(next) {
-          if (busy) return
-          setBusy(true)
-          setMessage(null)
-          setError(null)
-          callTidy('tidyCall', [JSON.stringify({ op: 'compactSettingsSet', replaceNative: next === true })]).then(function (raw) {
-            var out = parseTidyInner(raw)
-            setBusy(false)
-            if (!out.ok) { setError(out.error); return }
-            setMessage({ kind: 'ok', text: next === true ? '已接管上下文压缩：原生自动压缩、溢出恢复与 /compact 将按指南文档生成交接文档' : '已关闭接管：恢复 DSH 原生压缩' })
-            void refreshCompact()
-          }, function (caught) { setBusy(false); setError(formatRemoteError(caught)) })
-        }
-
-        function saveThreshold() {
-          if (busy) return
-          var raw = String(thresholdDraft == null ? '' : thresholdDraft).trim()
-          var percent = raw === '' ? 0 : Number(raw)
-          if (!Number.isInteger(percent) || percent < 0 || percent > 99) {
-            setMessage({ kind: 'error', text: '压缩触发阈值请输入 0–99 的整数（留空表示使用宿主原生阈值）' })
-            return
-          }
-          if (compactCfg && percent === (compactCfg.thresholdPercent || 0)) return
-          setBusy(true)
-          setMessage(null)
-          setError(null)
-          callTidy('tidyCall', [JSON.stringify({ op: 'compactSettingsSet', thresholdPercent: percent })]).then(function (res) {
-            var out = parseTidyInner(res)
-            setBusy(false)
-            if (!out.ok) { setError(out.error); return }
-            setMessage({ kind: 'ok', text: percent > 0 ? '压缩触发阈值已设为 ' + percent + '%' : '已恢复宿主原生压缩阈值' })
-            void refreshCompact()
-          }, function (caught) { setBusy(false); setError(formatRemoteError(caught)) })
+            if (out.ok && out.data) applyCompactPayload(out.data)
+            return out
+          }, function () { return { ok: false } })
         }
 
         function refresh() {
-          void refreshCompact()
           return callTidy('tidyGet', []).then(function (raw) {
             var out = parseTidyInner(raw)
-            if (!out.ok) { setError(out.error); return }
+            if (!out.ok) {
+              setLoadError(out.error)
+              return false
+            }
             var next = out.data || {}
-            setError(null)
+            setLoadError(null)
             setData(next)
-            if (next.state && next.state.global) setDraft(Object.assign({}, next.state.global))
-          }, function (caught) { setError(formatRemoteError(caught)) })
+            if (next.state && next.state.global) {
+              setPolicyRaw(policyToRaw(next.state.global))
+              setPolicyErrors({})
+            }
+            return true
+          }, function (caught) {
+            setLoadError(formatRemoteError(caught))
+            return false
+          })
         }
 
-        useEffect(function () { void refresh() }, [])
+        useEffect(function () {
+          void refresh()
+          void refreshCompact()
+        }, [])
 
-        function saveGlobal() {
-          if (busy || !draft) return
-          setBusy(true)
-          setMessage(null)
+        function selectCompactMode(replaceNative) {
+          if (!compactCfg || compactCfg.replaceNative === replaceNative || isPending('compact-mode')) return
           setError(null)
-          callTidy('tidySavePolicy', [JSON.stringify({ global: draft })]).then(function (raw) {
-            var out = parseTidyInner(raw)
-            setBusy(false)
-            if (!out.ok) { setError(out.error); return }
-            setMessage({ kind: 'ok', text: '策略已保存' })
-            void refresh()
-          }, function (caught) { setBusy(false); setError(formatRemoteError(caught)) })
+          setMessage(null)
+          void runWithPending('compact-mode', function () {
+            return callTidy('tidyCall', [JSON.stringify({ op: 'compactSettingsSet', replaceNative: replaceNative })]).then(function (raw) {
+              var out = parseTidyInner(raw)
+              if (!out.ok) { setError(out.error); return }
+              applyCompactPayload(out.data)
+              notify(replaceNative ? '已启用 KT 交接文档压缩，立即生效' : '已恢复 DSH 原生摘要压缩', { kind: 'ok' })
+            }, function (caught) { setError(formatRemoteError(caught)) })
+          })
         }
 
-        function saveWorkspace(workspaceId, patch) {
-          if (busy) return
-          setBusy(true)
-          setMessage(null)
+        function toggleCompactFlag(key, next) {
+          if (isPending(key)) return
           setError(null)
-          // 只保存与当前全局策略不同的字段，未改的项继续跟随全局；全部相同则视为移除覆盖。
-          var toSave = patch
-          if (patch !== null && data && data.state && data.state.global) {
-            var globalPolicy = data.state.global
+          var previousVal = compactCfg ? compactCfg[key] : undefined
+          setCompactCfg(function (prev) { if (!prev) return prev; var copy = Object.assign({}, prev); copy[key] = next; return copy })
+          void runWithPending(key, function () {
+            var body = { op: 'compactSettingsSet' }
+            body[key] = next
+            return callTidy('tidyCall', [JSON.stringify(body)]).then(function (raw) {
+              var out = parseTidyInner(raw)
+              if (!out.ok) { setCompactCfg(function (prev) { if (!prev) return prev; var copy = Object.assign({}, prev); copy[key] = previousVal; return copy }); setError(out.error); notify(out.error, { kind: 'error' }); return }
+              applyCompactPayload(out.data)
+              var labels = { handoffEnabled: '对话交接', handoffAutoOpen: '交接后自动打开' }
+              notify('已' + (next ? '开启' : '关闭') + (labels[key] || '设置'), { kind: 'ok' })
+            }, function (caught) { setCompactCfg(function (prev) { if (!prev) return prev; var copy = Object.assign({}, prev); copy[key] = previousVal; return copy }); setError(formatRemoteError(caught)); notify(formatRemoteError(caught), { kind: 'error' }) })
+          })
+        }
+
+        function commitThreshold(rawText) {
+          if (sliderTimerRef.current) { clearTimeout(sliderTimerRef.current); sliderTimerRef.current = null }
+          var parsed = parseCompactThreshold(rawText)
+          if (!parsed.ok) {
+            setThresholdFieldErr(parsed.error)
+            return Promise.resolve(false)
+          }
+          setThresholdFieldErr(null)
+          if (compactCfg && parsed.percent === (compactCfg.thresholdPercent || 0)) {
+            if (!thresholdInputFocusedRef.current) setThresholdDraft(parsed.percent > 0 ? String(parsed.percent) : '')
+            return Promise.resolve(true)
+          }
+          return runWithPending('threshold', function () {
+            return callTidy('tidyCall', [JSON.stringify({ op: 'compactSettingsSet', thresholdPercent: parsed.percent })]).then(function (raw) {
+              var out = parseTidyInner(raw)
+              if (!out.ok) { setThresholdFieldErr(out.error); return false }
+              applyCompactPayload(out.data)
+              flashThresholdSaved()
+              return true
+            }, function (caught) { setThresholdFieldErr(formatRemoteError(caught)); return false })
+          })
+        }
+
+        function onSliderInput(nextVal) {
+          var v = Number(nextVal)
+          setSliderPreview(v)
+          setThresholdFieldErr(null)
+          if (!thresholdInputFocusedRef.current) setThresholdDraft(String(v))
+          if (sliderTimerRef.current) clearTimeout(sliderTimerRef.current)
+          sliderTimerRef.current = setTimeout(function () {
+            sliderTimerRef.current = null
+            setSliderPreview(null)
+            void commitThreshold(String(v))
+          }, 550)
+        }
+
+        function commitSliderNow() {
+          if (sliderPreview === null) return
+          if (sliderTimerRef.current) { clearTimeout(sliderTimerRef.current); sliderTimerRef.current = null }
+          var v = sliderPreview
+          setSliderPreview(null)
+          void commitThreshold(String(v))
+        }
+
+        function openPreserveEditor(seedText) {
+          var current = typeof preserveDraft === 'string' && preserveEditing ? preserveDraft : (compactCfg && typeof compactCfg.preserveContent === 'string' ? compactCfg.preserveContent : '')
+          var nextText = current
+          if (typeof seedText === 'string' && seedText !== '') {
+            if (current.indexOf(seedText.trim()) !== -1) {
+              nextText = current
+            } else {
+              nextText = current.trim() === '' ? seedText : (current.replace(/\s+$/u, '') + '\n' + seedText)
+            }
+          } else if (!preserveEditing) {
+            nextText = current
+          }
+          setPreserveDraft(nextText)
+          setPreserveErr(null)
+          setPreserveEditing(true)
+          setTimeout(function () { if (preserveTextareaRef.current) preserveTextareaRef.current.focus() }, 30)
+        }
+
+        function savePreserveDoc(text) {
+          setPreserveErr(null)
+          void runWithPending('preserve-doc', function () {
+            return callTidy('tidyCall', [JSON.stringify({ op: 'preserveDocSet', content: text })]).then(function (raw) {
+              var out = parseTidyInner(raw)
+              if (!out.ok) { setPreserveErr(out.error); notify(out.error, { kind: 'error' }); return }
+              applyCompactPayload(out.data)
+              setPreserveEditing(false)
+              setConfirm(function (cur) { return cur && cur.kind === 'clearPreserve' ? null : cur })
+              notify(text.trim() === '' ? '已移除自定义保留要求' : '保留要求已保存，之后每次压缩自动追加', { kind: 'ok' })
+            }, function (caught) { setPreserveErr(formatRemoteError(caught)); notify(formatRemoteError(caught), { kind: 'error' }) })
+          })
+        }
+
+        function copyPreservePath() {
+          if (!compactCfg || !compactCfg.preservePath) return
+          var p = compactCfg.preservePath
+          if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            navigator.clipboard.writeText(p).then(function () {
+              setCopied(true)
+              if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+              copyTimerRef.current = setTimeout(function () { setCopied(false) }, 1800)
+            }, function () { notify('复制失败，请手动选择路径复制', { kind: 'warn' }) })
+          }
+        }
+
+        function updatePolicyRaw(key, value) {
+          setPolicyRaw(function (cur) { var next = Object.assign({}, cur || {}); next[key] = value; return next })
+          setPolicyErrors(function (cur) { if (!cur || !cur[key]) return cur || {}; var next = Object.assign({}, cur); delete next[key]; return next })
+        }
+
+        function saveGlobalPolicy(overridePolicy, opts) {
+          var o = opts || {}
+          var target = overridePolicy
+          if (!target) {
+            var res = validateTidyPolicyDraft(policyRaw || {})
+            if (!res.ok) {
+              setPolicyErrors(res.errors)
+              setAdvancedOpen(true)
+              setError('策略参数有误，请检查标红的输入框（当前输入已保留）')
+              setTimeout(function () {
+                if (!rootRef.current || typeof rootRef.current.querySelector !== 'function') return
+                var firstKey = Object.keys(res.errors)[0]
+                var el = rootRef.current.querySelector('[data-kt-rewind-tidy-field="' + firstKey + '"]')
+                if (el && typeof el.focus === 'function') el.focus()
+              }, 30)
+              return Promise.resolve(false)
+            }
+            setPolicyErrors({})
+            target = res.policy
+            if (data && data.state && data.state.global && isSamePolicy(target, data.state.global)) {
+              notify('当前策略已是最新，无需重复保存', { kind: 'ok' })
+              return Promise.resolve(true)
+            }
+          }
+          setError(null)
+          setMessage(null)
+          return runWithPending(o.pendingKey || 'global-save', function () {
+            return callTidy('tidySavePolicy', [JSON.stringify({ global: target })]).then(function (raw) {
+              var out = parseTidyInner(raw)
+              if (!out.ok) { setError(out.error); notify(out.error, { kind: 'error' }); return false }
+              return refresh().then(function () {
+                if (!target || !overridePolicy) {
+                  // refresh 已把服务端策略写回 policyRaw
+                } else {
+                  setPolicyRaw(policyToRaw(target))
+                }
+                setMessage(null)
+                if (o.toastText) {
+                  notify(o.toastText, o.undoPolicy ? {
+                    kind: 'ok',
+                    actionLabel: '撤销',
+                    holdMs: 8000,
+                    onAction: function () {
+                      return callTidy('tidySavePolicy', [JSON.stringify({ global: o.undoPolicy })]).then(function (r2) {
+                        var out2 = parseTidyInner(r2)
+                        if (!out2.ok) { notify(out2.error, { kind: 'error' }); return }
+                        return refresh().then(function () { notify('已恢复之前的整理策略', { kind: 'ok' }) })
+                      }, function (caught) { notify(formatRemoteError(caught), { kind: 'error' }) })
+                    },
+                  } : { kind: 'ok' })
+                } else {
+                  notify('整理策略已保存并生效', { kind: 'ok' })
+                }
+                return true
+              })
+            }, function (caught) { setError(formatRemoteError(caught)); notify(formatRemoteError(caught), { kind: 'error' }); return false })
+          })
+        }
+
+        function applyPreset(preset) {
+          if (!data || !data.state || !data.state.global) return
+          var previous = Object.assign({}, data.state.global)
+          if (matchTidyPreset(data.state.global) === preset.id && policyRaw && isSamePolicy(validateTidyPolicyDraft(policyRaw).policy, preset.policy)) {
+            notify('当前已是「' + preset.label + '」策略', { kind: 'ok' })
+            return
+          }
+          void saveGlobalPolicy(Object.assign({}, preset.policy), {
+            pendingKey: 'preset-' + preset.id,
+            toastText: '已应用「' + preset.label + '」策略',
+            undoPolicy: previous,
+          })
+        }
+
+        function openWorkspaceEditor(workspace) {
+          if (!data || !data.state) return
+          var effective = effectivePolicyFor(data.state, workspace.id)
+          setWsErrors({})
+          setWsSaveErr(null)
+          setError(null)
+          setWsEdit({
+            workspaceId: workspace.id,
+            title: workspace.title || workspace.path || shortIdText(workspace.id),
+            raw: policyToRaw(effective),
+            wasOverridden: !!(data.state.workspaces && data.state.workspaces[workspace.id]),
+          })
+        }
+
+        function saveWorkspacePolicy(workspaceId, policyObj) {
+          if (!data || !data.state) return Promise.resolve(false)
+          var toSave = policyObj
+          if (policyObj !== null) {
+            var globalPolicy = data.state.global || {}
             var diff = {}
-            Object.keys(patch).forEach(function (key) {
-              if (patch[key] !== globalPolicy[key]) diff[key] = patch[key]
+            TIDY_POLICY_KEYS.forEach(function (k) {
+              if (policyObj[k] !== globalPolicy[k]) diff[k] = policyObj[k]
             })
             toSave = Object.keys(diff).length > 0 ? diff : null
           }
-          var payload = { workspaces: {} }
-          payload.workspaces[workspaceId] = toSave
-          callTidy('tidySavePolicy', [JSON.stringify(payload)]).then(function (raw) {
-            var out = parseTidyInner(raw)
-            setBusy(false)
-            if (!out.ok) { setError(out.error); return }
-            setWsEdit(null)
-            setMessage({ kind: 'ok', text: patch === null ? '已移除工作区覆盖' : (toSave === null ? '已保存（与全局一致，无覆盖项）' : '工作区覆盖已保存') })
-            void refresh()
-          }, function (caught) { setBusy(false); setError(formatRemoteError(caught)) })
-        }
-
-        function runOp(op, okText) {
-          if (busy) return
-          setBusy(true)
-          setMessage(null)
-          setError(null)
-          callTidy('tidyCall', [JSON.stringify(op)]).then(function (raw) {
-            var out = parseTidyInner(raw)
-            if (!out.ok) { setBusy(false); setConfirm(null); setError(out.error); return }
-            return refresh().then(function () {
-              setBusy(false)
-              setConfirm(null)
-              setMessage({ kind: 'ok', text: typeof okText === 'function' ? okText(out.data || {}) : okText })
-            })
-          }, function (caught) { setBusy(false); setError(formatRemoteError(caught)) })
-        }
-
-        function purgeAll(ids) {
-          if (busy) return
-          setBusy(true)
-          setMessage(null)
-          setError(null)
-          var chain = Promise.resolve()
-          var purged = 0
-          ids.forEach(function (trashId) {
-            chain = chain.then(function () {
-              return callTidy('tidyCall', [JSON.stringify({ op: 'purge', trashId: trashId })]).then(function (raw) {
-                var out = parseTidyInner(raw)
-                if (out.ok) purged += 1
+          return runWithPending('ws-save', function () {
+            var payload = { workspaces: {} }
+            payload.workspaces[workspaceId] = toSave
+            return callTidy('tidySavePolicy', [JSON.stringify(payload)]).then(function (raw) {
+              var out = parseTidyInner(raw)
+              if (!out.ok) { notify(out.error, { kind: 'error' }); setWsSaveErr(out.error); return false }
+              setWsEdit(null)
+              setWsSaveErr(null)
+              return refresh().then(function () {
+                notify(toSave === null ? '已恢复跟随全局规则' : '工作区独立规则已保存', { kind: 'ok' })
+                return true
               })
-            })
+            }, function (caught) { notify(formatRemoteError(caught), { kind: 'error' }); return false })
           })
-          chain.then(function () {
-            return refresh().then(function () {
-              setBusy(false)
-              setConfirm(null)
-              setMessage({ kind: 'ok', text: '已永久清理 ' + purged + ' 个回收站条目' })
-            })
-          }, function (caught) { setBusy(false); setError(formatRemoteError(caught)) })
         }
 
         function wsTitle(workspaceId) {
@@ -1962,250 +3945,963 @@
           return shortIdText(workspaceId)
         }
 
-        function candidateRow(item) {
-          return createElement('li', { key: item.sessionId, className: 'kt-rewind-tidy-row' },
-            createElement('span', { className: 'kt-rewind-tidy-meta' }, shortIdText(item.sessionId) + ' · 闲置 ' + Number(item.idleDays || 0).toFixed(1) + ' 天 · ' + formatBytesText(item.bytes) + (item.workspaceId ? ' · ' + wsTitle(item.workspaceId) : '')))
-        }
-
-        function confirmBox(kind, lines, confirmLabel, danger, onConfirm) {
-          if (!confirmState || confirmState.kind !== kind) return null
-          return createElement('div', { className: 'kt-rewind-tidy-confirm', 'data-kt-rewind-tidy-confirm': kind },
-            lines.map(function (line, index) { return createElement('div', { key: index }, line) }),
-            createElement('div', { className: 'kt-rewind-tidy-actions' },
-              createElement('button', {
-                type: 'button',
-                className: 'kt-rewind-btn ' + (danger ? 'kt-rewind-btn-danger' : 'kt-rewind-btn-primary'),
-                'data-kt-rewind-tidy-confirm-yes': kind,
-                disabled: busy,
-                onClick: onConfirm,
-              }, busy ? '处理中…' : confirmLabel),
-              createElement('button', {
-                type: 'button',
-                className: 'kt-rewind-btn',
-                'data-kt-rewind-tidy-confirm-no': kind,
-                disabled: busy,
-                onClick: function () { setConfirm(null) },
-              }, '取消')))
-        }
-
-        var children = []
-        children.push(createElement('h3', { key: 'title' }, '对话整理'))
-        if (error) children.push(createElement('p', { key: 'err', className: 'kt-rewind-tidy-error', role: 'alert', 'data-kt-rewind-tidy-error': '' }, error))
-        if (message) children.push(createElement('p', { key: 'msg', className: message.kind === 'ok' ? 'kt-rewind-tidy-ok' : 'kt-rewind-tidy-error', 'data-kt-rewind-tidy-message': '' }, message.text))
-        if (!data) {
-          if (!error) children.push(createElement('p', { key: 'loading', className: 'kt-rewind-tidy-meta' }, '加载中…'))
-          return createElement(react.Fragment, null,
-            createElement('div', { className: 'kt-rewind-tidy', 'data-kt-rewind-tidy': '' }, children),
-            createElement(GlobalDialogsHost, { onClose: closeGlobalDialog, onOpenSession: function (id) { runtime.openSession(id) } }))
-        }
-
-        // 上下文压缩：接管开关（替代原生压缩器摘要提示词）
-        if (compactCfg) {
-          children.push(createElement('div', { key: 'compact', className: 'kt-rewind-tidy-section' },
-            createElement('h3', null, '上下文压缩'),
-            createElement('label', { className: 'kt-rewind-tidy-field' },
-              createElement('input', {
-                type: 'checkbox',
-                'data-kt-rewind-compact-replace': '',
-                checked: compactCfg.replaceNative === true,
-                disabled: busy,
-                onChange: function (event) { toggleReplaceNative(!!(event && event.target && event.target.checked)) },
-              }),
-              createElement('span', null, '用本插件替代原生压缩（自动压缩、溢出恢复与 /compact）')),
-            createElement('label', { className: 'kt-rewind-tidy-field' },
-              createElement('span', null, '触发压缩的上下文占比（%）'),
-              createElement('input', {
-                type: 'number',
-                min: 1,
-                max: 99,
-                step: 1,
-                className: 'kt-rewind-tidy-input',
-                'data-kt-rewind-compact-threshold': '',
-                placeholder: '留空用原生',
-                value: thresholdDraft,
-                disabled: busy,
-                onChange: function (event) { setThresholdDraft(event && event.target ? String(event.target.value) : '') },
-                onBlur: saveThreshold,
-                onKeyDown: function (event) { if (event && event.key === 'Enter') { event.preventDefault?.(); saveThreshold() } },
-              })),
-            createElement('p', { className: 'kt-rewind-tidy-meta' },
-              '保留要求文档：' + compactCfg.preservePath + (compactCfg.preserveExists ? '（已存在，会追加到内置指南）' : '（未创建；新建此文件写入必须保留的内容）'))))
-        }
-
-        // 全局策略
-        if (draft) {
-          children.push(createElement('div', { key: 'policy', className: 'kt-rewind-tidy-section' },
-            createElement('h3', null, '全局策略'),
-            createElement(TidyPolicyFields, {
-              policy: draft,
-              onChange: function (key, value) {
-                setDraft(function (current) {
-                  var next = Object.assign({}, current || {})
-                  next[key] = value
-                  return next
-                })
-              },
-            }),
-            createElement('p', { className: 'kt-rewind-tidy-meta' }, '归档候选 = 未归档且闲置超过归档阈值；删除候选 = 已归档且闲置超过删除阈值。使用中、置顶、受保护、当前会话永不自动处理。'),
-            createElement('div', { className: 'kt-rewind-tidy-actions' },
-              createElement('button', { type: 'button', className: 'kt-rewind-btn kt-rewind-btn-primary', 'data-kt-rewind-tidy-save': '', disabled: busy, onClick: saveGlobal }, busy ? '保存中…' : '保存策略'),
-              createElement('button', { type: 'button', className: 'kt-rewind-btn', 'data-kt-rewind-tidy-refresh': '', disabled: busy, onClick: function () { void refresh() } }, '刷新'))))
-        }
-
-        // 工作区覆盖
-        var wsChildren = [createElement('h3', { key: 'h' }, '工作区覆盖')]
-        ;(data.workspaces || []).forEach(function (workspace) {
-          var overridden = !!(data.state.workspaces && data.state.workspaces[workspace.id])
-          wsChildren.push(createElement('div', { key: workspace.id, className: 'kt-rewind-tidy-row' },
-            createElement('span', null, (workspace.title || workspace.path || shortIdText(workspace.id)) + ' ', createElement('span', { className: 'kt-rewind-tidy-meta' }, workspace.count + ' 个会话' + (overridden ? ' · 已覆盖' : ''))),
-            createElement('button', {
-              type: 'button',
-              className: 'kt-rewind-btn',
-              'data-kt-rewind-tidy-ws-edit': workspace.id,
-              disabled: busy,
-              onClick: function () {
-                var effective = Object.assign({}, data.state.global)
-                var patch = data.state.workspaces && data.state.workspaces[workspace.id]
-                if (patch) Object.assign(effective, patch)
-                setWsEdit({ workspaceId: workspace.id, title: workspace.title || workspace.path || workspace.id, policy: effective })
-              },
-            }, overridden ? '编辑覆盖' : '覆盖设置')))
-          if (wsEdit && wsEdit.workspaceId === workspace.id) {
-            wsChildren.push(createElement('div', { key: workspace.id + ':edit', className: 'kt-rewind-tidy-confirm' },
-              createElement(TidyPolicyFields, {
-                policy: wsEdit.policy,
-                onChange: function (key, value) {
-                  setWsEdit(function (current) {
-                    if (!current) return current
-                    var policy = Object.assign({}, current.policy)
-                    policy[key] = value
-                    return { workspaceId: current.workspaceId, title: current.title, policy: policy }
-                  })
-                },
-              }),
-              createElement('div', { className: 'kt-rewind-tidy-actions' },
-                createElement('button', { type: 'button', className: 'kt-rewind-btn kt-rewind-btn-primary', disabled: busy, onClick: function () { saveWorkspace(workspace.id, wsEdit.policy) } }, '保存覆盖'),
-                overridden ? createElement('button', { type: 'button', className: 'kt-rewind-btn', disabled: busy, onClick: function () { saveWorkspace(workspace.id, null) } }, '移除覆盖') : null,
-                createElement('button', { type: 'button', className: 'kt-rewind-btn', disabled: busy, onClick: function () { setWsEdit(null) } }, '取消'))))
-          }
-        })
-        children.push(createElement('div', { key: 'workspaces', className: 'kt-rewind-tidy-section' }, wsChildren))
-
-        // 待处理（预览 → 确认 → 执行）
-        var archivePlan = data.plan && Array.isArray(data.plan.archive) ? data.plan.archive : []
-        var deletePlan = data.plan && Array.isArray(data.plan.delete) ? data.plan.delete : []
-        var pendingChildren = [
-          createElement('h3', { key: 'h' }, '待处理'),
-          createElement('div', { key: 'a-row', className: 'kt-rewind-tidy-row' },
-            createElement('span', null, '待归档：' + archivePlan.length + ' 个' + (archivePlan.length ? '（' + formatBytesText(data.plan.archiveBytes) + '）' : '')),
-            createElement('button', {
-              type: 'button', className: 'kt-rewind-btn', 'data-kt-rewind-tidy-archive': '',
-              disabled: busy || archivePlan.length === 0,
-              onClick: function () { setConfirm({ kind: 'archive', ids: archivePlan.map(function (item) { return item.sessionId }), count: archivePlan.length, bytes: data.plan.archiveBytes || 0 }) },
-            }, '归档…')),
-          archivePlan.length ? createElement('ul', { key: 'a-list', className: 'kt-rewind-tidy-list' }, archivePlan.slice(0, 50).map(candidateRow)) : null,
-          confirmBox('archive', [
-            '将调用 DSH 官方归档 ' + (confirmState ? confirmState.count : 0) + ' 个对话（共 ' + formatBytesText(confirmState ? confirmState.bytes : 0) + '）。',
-            '归档后侧栏默认隐藏、可随时取消归档，不删除日志。',
-          ], '确认归档', false, function () {
-            if (!confirmState) return
-            runOp({ op: 'batchArchive', sessionIds: confirmState.ids }, function (result) {
-              var skipped = Array.isArray(result.skipped) ? result.skipped.length : 0
-              return '已归档 ' + (result.count || 0) + ' 个对话' + (skipped ? '，跳过 ' + skipped + ' 个' : '')
+        function runTidyOp(body, pendingKey) {
+          return runWithPending(pendingKey || ('op-' + body.op), function () {
+            return callTidy('tidyCall', [JSON.stringify(body)]).then(function (raw) {
+              var out = parseTidyInner(raw)
+              if (!out.ok) {
+                if (pendingKey === 'confirm') setConfirmErr(out.error)
+                setError(out.error)
+                notify(out.error, { kind: 'error' })
+                return null
+              }
+              return refresh().then(function () { return out.data || {} }, function () { return out.data || {} })
+            }, function (caught) {
+              var msg = formatRemoteError(caught)
+              if (pendingKey === 'confirm') setConfirmErr(msg)
+              setError(msg)
+              notify(msg, { kind: 'error' })
+              return null
             })
-          }),
-          createElement('div', { key: 'd-row', className: 'kt-rewind-tidy-row' },
-            createElement('span', null, '待移入回收站：' + deletePlan.length + ' 个' + (deletePlan.length ? '（' + formatBytesText(data.plan.deleteBytes) + '）' : '')),
-            createElement('button', {
-              type: 'button', className: 'kt-rewind-btn', 'data-kt-rewind-tidy-trash': '',
-              disabled: busy || deletePlan.length === 0,
-              onClick: function () { setConfirm({ kind: 'trash', ids: deletePlan.map(function (item) { return item.sessionId }), count: deletePlan.length, bytes: data.plan.deleteBytes || 0 }) },
-            }, '移入回收站…')),
-          deletePlan.length ? createElement('ul', { key: 'd-list', className: 'kt-rewind-tidy-list' }, deletePlan.slice(0, 50).map(candidateRow)) : null,
-          confirmBox('trash', [
-            '将把 ' + (confirmState ? confirmState.count : 0) + ' 个已归档对话移入回收站（共 ' + formatBytesText(confirmState ? confirmState.bytes : 0) + '）。',
-            '回收站默认保留 ' + data.state.global.trashRetentionDays + ' 天，期间可恢复；到期后物理清理。',
-          ], '确认移入回收站', true, function () {
-            if (!confirmState) return
-            runOp({ op: 'batchTrash', sessionIds: confirmState.ids }, function (result) {
-              var skipped = Array.isArray(result.skipped) ? result.skipped.length : 0
-              return '已移入回收站 ' + (result.count || 0) + ' 个对话' + (skipped ? '，跳过 ' + skipped + ' 个' : '')
-            })
-          }),
-        ]
-        children.push(createElement('div', { key: 'pending', className: 'kt-rewind-tidy-section' }, pendingChildren))
-
-        // 回收站
-        var trashItems = Array.isArray(data.trash) ? data.trash : []
-        var expiredItems = trashItems.filter(function (item) { return item.expired === true })
-        var trashBytes = trashItems.reduce(function (sum, item) { return sum + (isFiniteNumber(item.bytes) ? item.bytes : 0) }, 0)
-        var trashChildren = [
-          createElement('h3', { key: 'h' }, '回收站'),
-          createElement('div', { key: 't-head', className: 'kt-rewind-tidy-row' },
-            createElement('span', null, '回收站：' + trashItems.length + ' 个' + (trashItems.length ? '（' + formatBytesText(trashBytes) + '）' : '') + (expiredItems.length ? '，其中 ' + expiredItems.length + ' 个已到期' : '')),
-            createElement('span', { className: 'kt-rewind-tidy-actions' },
-              expiredItems.length ? createElement('button', {
-                type: 'button', className: 'kt-rewind-btn', 'data-kt-rewind-tidy-purge-expired': '', disabled: busy,
-                onClick: function () { setConfirm({ kind: 'purgeExpired', ids: expiredItems.map(function (item) { return item.id }), count: expiredItems.length, bytes: expiredItems.reduce(function (sum, item) { return sum + (item.bytes || 0) }, 0) }) },
-              }, '清理到期条目…') : null,
-              trashItems.length ? createElement('button', {
-                type: 'button', className: 'kt-rewind-btn', 'data-kt-rewind-tidy-purge-all': '', disabled: busy,
-                onClick: function () { setConfirm({ kind: 'purgeAll', ids: trashItems.map(function (item) { return item.id }), count: trashItems.length, bytes: trashBytes }) },
-              }, '清空回收站…') : null)),
-          confirmBox('purgeExpired', [
-            '将永久删除 ' + (confirmState ? confirmState.count : 0) + ' 个已到期的回收站条目（' + formatBytesText(confirmState ? confirmState.bytes : 0) + '）。',
-            '物理删除后无法恢复。',
-          ], '永久清理', true, function () {
-            runOp({ op: 'purgeExpired' }, function (result) { return '已永久清理 ' + (Array.isArray(result.purged) ? result.purged.length : 0) + ' 个到期条目' })
-          }),
-          confirmBox('purgeAll', [
-            '将清空回收站全部 ' + (confirmState ? confirmState.count : 0) + ' 个条目（' + formatBytesText(confirmState ? confirmState.bytes : 0) + '）。',
-            '物理删除后无法恢复。',
-          ], '清空回收站', true, function () { if (confirmState) purgeAll(confirmState.ids) }),
-          confirmBox('purgeOne', [
-            '将永久删除该回收站条目（' + formatBytesText(confirmState ? confirmState.bytes : 0) + '）。',
-            '物理删除后无法恢复。',
-          ], '永久删除', true, function () { if (confirmState) runOp({ op: 'purge', trashId: confirmState.trashId }, '已永久清理该条目') }),
-        ]
-        trashItems.slice(0, 50).forEach(function (item) {
-          trashChildren.push(createElement('div', { key: item.id, className: 'kt-rewind-tidy-row' },
-            createElement('span', null,
-              shortIdText(item.sessionId),
-              item.title ? ' ' + item.title : '',
-              createElement('span', { className: 'kt-rewind-tidy-meta' }, ' · ' + formatBytesText(item.bytes) + ' · ' + formatTimeText(item.trashedAt)),
-              item.expired ? createElement('span', { className: 'kt-rewind-tidy-badge' }, '已到期') : null),
-            createElement('span', { className: 'kt-rewind-tidy-actions' },
-              createElement('button', { type: 'button', className: 'kt-rewind-btn', 'data-kt-rewind-tidy-restore': item.id, disabled: busy, onClick: function () { runOp({ op: 'restore', trashId: item.id }, '已恢复该对话') } }, '恢复'),
-              createElement('button', { type: 'button', className: 'kt-rewind-btn', 'data-kt-rewind-tidy-purge-one': item.id, disabled: busy, onClick: function () { setConfirm({ kind: 'purgeOne', trashId: item.id, bytes: item.bytes || 0 }) } }, '永久删除'))))
-        })
-        children.push(createElement('div', { key: 'trash', className: 'kt-rewind-tidy-section' }, trashChildren))
-
-        // 受保护会话
-        var protectedIds = Array.isArray(data.state.protectedSessionIds) ? data.state.protectedSessionIds : []
-        if (protectedIds.length > 0) {
-          var protectedChildren = [createElement('h3', { key: 'h' }, '受保护的对话（' + protectedIds.length + '）')]
-          protectedIds.forEach(function (sessionId) {
-            protectedChildren.push(createElement('div', { key: sessionId, className: 'kt-rewind-tidy-row' },
-              createElement('span', { className: 'kt-rewind-tidy-meta' }, sessionId),
-              createElement('button', { type: 'button', className: 'kt-rewind-btn', disabled: busy, onClick: function () { runOp({ op: 'unprotect', sessionId: sessionId }, '已取消保护') } }, '取消保护')))
           })
-          children.push(createElement('div', { key: 'protected', className: 'kt-rewind-tidy-section' }, protectedChildren))
         }
 
-        // 审计
-        var audit = Array.isArray(data.audit) ? data.audit : []
-        var auditChildren = [createElement('h3', { key: 'h' }, '最近操作')]
-        if (audit.length === 0) auditChildren.push(createElement('p', { key: 'empty', className: 'kt-rewind-tidy-meta' }, '暂无记录'))
-        audit.slice(0, 15).forEach(function (entry, index) {
-          var count = isFiniteNumber(entry.count) ? ' ' + entry.count + ' 个' : ''
-          var bytes = isFiniteNumber(entry.bytes) && entry.bytes > 0 ? ' ' + formatBytesText(entry.bytes) : ''
-          auditChildren.push(createElement('div', { key: String(entry.at) + ':' + index, className: 'kt-rewind-tidy-row' },
-            createElement('span', { className: 'kt-rewind-tidy-meta' }, formatTimeText(entry.at) + ' · ' + String(entry.action || '') + (entry.actor ? ' · ' + entry.actor : '') + count + bytes)))
-        })
-        children.push(createElement('div', { key: 'audit', className: 'kt-rewind-tidy-section' }, auditChildren))
+        function undoBatch(kind, items) {
+          var ids = (items || []).map(function (x) { return kind === 'restore' ? x.trashId : x.sessionId }).filter(Boolean)
+          if (ids.length === 0) return Promise.resolve()
+          var chain = Promise.resolve(0)
+          ids.forEach(function (id) {
+            chain = chain.then(function (acc) {
+              var body = kind === 'restore' ? { op: 'restore', trashId: id } : { op: 'unarchive', sessionId: id }
+              return callTidy('tidyCall', [JSON.stringify(body)]).then(function (raw) {
+                var out = parseTidyInner(raw)
+                return acc + (out.ok ? 1 : 0)
+              }, function () { return acc })
+            })
+          })
+          return chain.then(function (okCount) {
+            return refresh().then(function () {
+              notify(kind === 'restore' ? ('已从回收站恢复 ' + okCount + ' 个对话') : ('已撤销归档，找回 ' + okCount + ' 个对话'), { kind: 'ok' })
+            })
+          })
+        }
+
+        function executeConfirmedAction() {
+          if (!confirmState) return
+          var c = confirmState
+          setConfirmErr(null)
+          if (c.kind === 'archive') {
+            void runTidyOp({ op: 'batchArchive', sessionIds: c.ids }, 'confirm').then(function (result) {
+              if (!result) return
+              setConfirm(null)
+              var archivedList = Array.isArray(result.archived) ? result.archived : []
+              var skipped = Array.isArray(result.skipped) ? result.skipped.length : 0
+              var ok = isFiniteNumber(result.count) ? result.count : archivedList.length
+              notify('已归档 ' + ok + ' 个对话' + (skipped ? '（跳过 ' + skipped + ' 个）' : ''), {
+                kind: 'ok',
+                actionLabel: archivedList.length > 0 ? '撤销' : undefined,
+                onAction: archivedList.length > 0 ? function () { return undoBatch('unarchive', archivedList) } : undefined,
+              })
+            })
+            return
+          }
+          if (c.kind === 'trash') {
+            void runTidyOp({ op: 'batchTrash', sessionIds: c.ids }, 'confirm').then(function (result) {
+              if (!result) return
+              setConfirm(null)
+              var trashedList = Array.isArray(result.trashed) ? result.trashed : []
+              var skipped = Array.isArray(result.skipped) ? result.skipped.length : 0
+              var ok = isFiniteNumber(result.count) ? result.count : trashedList.length
+              notify('已移入回收站 ' + ok + ' 个对话' + (skipped ? '（跳过 ' + skipped + ' 个）' : ''), {
+                kind: 'ok',
+                actionLabel: trashedList.length > 0 ? '撤销' : undefined,
+                onAction: trashedList.length > 0 ? function () { return undoBatch('restore', trashedList) } : undefined,
+              })
+            })
+            return
+          }
+          if (c.kind === 'purgeExpired') {
+            void runTidyOp({ op: 'purgeExpired' }, 'confirm').then(function (result) {
+              if (!result) return
+              setConfirm(null)
+              var n = Array.isArray(result.purged) ? result.purged.length : 0
+              notify('已永久清理 ' + n + ' 个到期条目', { kind: 'ok' })
+            })
+            return
+          }
+          if (c.kind === 'purgeAll') {
+            var chain = Promise.resolve()
+            var purged = 0
+            c.ids.forEach(function (trashId) {
+              chain = chain.then(function () {
+                return callTidy('tidyCall', [JSON.stringify({ op: 'purge', trashId: trashId })]).then(function (raw) {
+                  if (parseTidyInner(raw).ok) purged += 1
+                }, function () {})
+              })
+            })
+            void runWithPending('confirm', function () {
+              return chain.then(function () { return refresh() }).then(function () {
+                setConfirm(null)
+                notify('已永久清理 ' + purged + ' 个回收站条目', { kind: 'ok' })
+              })
+            })
+            return
+          }
+          if (c.kind === 'purgeOne') {
+            void runTidyOp({ op: 'purge', trashId: c.trashId }, 'confirm').then(function (result) {
+              if (!result) return
+              setConfirm(null)
+              notify('已永久删除该条目', { kind: 'ok' })
+            })
+          }
+        }
+
+        function candidateListView(items) {
+          var list = Array.isArray(items) ? items : []
+          if (list.length === 0) return null
+          var shown = list.slice(0, 100)
+          var titles = data && data.titles ? data.titles : {}
+          return createElement('div', { className: 'kt-r-preview-list' },
+            createElement('div', { className: 'kt-r-row-list' },
+              shown.map(function (item) {
+                var idle = Number(item.idleDays || 0)
+                var idleText = idle >= 1 ? (Math.round(idle * 10) / 10) + ' 天' : '不足 1 天'
+                return createElement('div', { key: item.sessionId, className: 'kt-r-item-row' },
+                  createElement('div', { className: 'kt-r-item-main' },
+                    createElement('span', { className: 'kt-r-icon-tile kt-r-icon-tile-neutral', style: { width: '26px', height: '26px' } }, ktIcon(item.title || titles[item.sessionId] ? 'folder' : 'clock', 13)),
+                    createElement('div', { className: 'kt-r-item-text' },
+                      createElement('div', { className: 'kt-r-item-title', title: sessionDisplayTitle(item, titles) }, sessionDisplayTitle(item, titles)),
+                      createElement('div', { className: 'kt-r-item-meta' }, (item.workspaceId ? wsTitle(item.workspaceId) + ' · ' : '') + '闲置 ' + idleText))),
+                  createElement('span', { style: { fontSize: '11.5px', color: 'var(--kt-r-text-muted)', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap', flex: 'none' } }, formatBytesText(item.bytes)))
+              })),
+            list.length > shown.length ? createElement('div', { className: 'kt-r-item-meta', style: { padding: '6px 0' } }, '… 其余 ' + (list.length - shown.length) + ' 个将一并处理') : null)
+        }
+
+        // ---------------- Tab 1：智能压缩 ----------------
+        function renderCompactTab() {
+          if (!compactCfg) {
+            return createElement('div', { className: 'kt-r-card' }, createElement('div', { className: 'kt-r-loading' }, ktSpin(), '正在读取压缩设置…'))
+          }
+          var replaceOn = compactCfg.replaceNative === true
+          var modeBusy = isPending('compact-mode')
+          var percent = compactCfg.thresholdPercent || 0
+          var baseMeta = compactThresholdMeta(percent)
+          var shownMeta = sliderPreview !== null ? compactThresholdMeta(sliderPreview) : baseMeta
+          var pctFill = ((shownMeta.sliderValue - 20) / 75) * 100
+          var chips = [
+            { label: '原生默认', value: 0 },
+            { label: '40% 省流', value: 40 },
+            { label: '50% 均衡', value: 50 },
+            { label: '67% 晚压', value: 67 },
+            { label: '80% 极限', value: 80 },
+          ]
+          var preserveText = typeof compactCfg.preserveContent === 'string' ? compactCfg.preserveContent : ''
+          var preserveActive = compactCfg.preserveExists === true && (typeof compactCfg.preserveContent !== 'string' || preserveText.trim() !== '')
+          var hasPreserveFile = compactCfg.preserveExists === true
+          var thresholdStatus = isPending('threshold')
+            ? createElement('span', { className: 'kt-r-badge kt-r-badge-neutral' }, ktSpin(), '保存中…')
+            : thresholdSaved
+              ? createElement('span', { className: 'kt-r-badge kt-r-badge-good' }, ktIcon('check', 12), '已生效')
+              : createElement('span', { className: 'kt-r-badge ' + badgeToneClass(shownMeta.tone === 'warn' ? 'warn' : shownMeta.tone === 'good' ? 'accent' : 'neutral') }, shownMeta.badge)
+
+          return createElement('div', { className: 'kt-r-panel', role: 'tabpanel', id: 'kt-r-panel-compact', 'aria-labelledby': 'kt-r-tab-compact', 'data-kt-r-tabpanel': 'compact' },
+            // 卡片 1：压缩引擎
+            createElement(KtCard, {
+              title: '压缩引擎',
+              icon: 'layers',
+              iconTone: replaceOn ? 'accent' : 'neutral',
+              right: replaceOn ? createElement(KtBadge, { tone: 'accent' }, ktIcon('check', 11), 'KT 接管中') : createElement(KtBadge, { tone: 'neutral' }, 'DSH 原生'),
+            },
+              createElement('div', { className: 'kt-r-mode-grid', role: 'radiogroup', 'aria-label': '压缩引擎' },
+                createElement('button', {
+                  type: 'button', role: 'radio', className: 'kt-r-mode-card', 'aria-checked': replaceOn ? 'false' : 'true', 'data-active': replaceOn ? 'false' : 'true',
+                  'data-kt-r-engine': 'native', disabled: modeBusy, onClick: function () { selectCompactMode(false) },
+                },
+                  createElement('div', { className: 'kt-r-mode-top' },
+                    createElement('div', { className: 'kt-r-mode-name' }, '原生摘要'),
+                    createElement('span', { className: 'kt-r-radio', 'aria-hidden': 'true' })),
+                  createElement('div', { className: 'kt-r-mode-desc' }, '使用 DSH 自带摘要提示词，逻辑不变')),
+                createElement('button', {
+                  type: 'button', role: 'radio', className: 'kt-r-mode-card', 'aria-checked': replaceOn ? 'true' : 'false', 'data-active': replaceOn ? 'true' : 'false',
+                  'data-kt-r-engine': 'kt', disabled: modeBusy, onClick: function () { selectCompactMode(true) },
+                },
+                  createElement('div', { className: 'kt-r-mode-top' },
+                    createElement('div', { className: 'kt-r-mode-name' }, 'KT 交接压缩', createElement('span', { className: 'kt-r-badge kt-r-badge-accent', style: { minHeight: '18px', lineHeight: '16px', fontSize: '10.5px' } }, '推荐')),
+                    createElement('span', { className: 'kt-r-radio', 'aria-hidden': 'true' })),
+                  createElement('div', { className: 'kt-r-mode-desc' }, '按交接指南整理记忆，细节可用 kt_recall 取回'))),
+              createElement('div', { className: 'kt-r-fact-row' },
+                createElement('span', { style: { color: 'var(--kt-r-text)' } }, replaceOn ? 'KT 摘要已接管以下入口：' : '开启 KT 交接后将接管：'),
+                ['自动压缩', '上下文溢出恢复', '/compact'].map(function (t) {
+                  return createElement('span', { key: t, className: 'kt-r-fact' }, ktIcon(replaceOn ? 'checkCircle' : 'clock', 12), t)
+                }),
+                isFiniteNumber(compactCfg.activeEngines) ? createElement('span', { style: { marginLeft: 'auto', fontSize: '11px', color: 'var(--kt-r-text-dim)' }, title: '当前已挂载压缩钩子的引擎实例数' }, '已挂载 ' + compactCfg.activeEngines + ' 个引擎') : null)),
+
+            // 卡片 2：触发时机
+            createElement(KtCard, {
+              title: '触发时机',
+              icon: 'zap',
+              iconTone: 'accent',
+              right: thresholdStatus,
+            },
+              createElement('div', { className: 'kt-r-threshold-hero' },
+                createElement('div', { style: { minWidth: 0 } },
+                  createElement('div', { style: { fontSize: '13px', fontWeight: 600, color: 'var(--kt-r-text-strong)', textWrap: 'balance' } }, shownMeta.headline),
+                  createElement('div', { style: { fontSize: '11.5px', color: 'var(--kt-r-text-muted)', marginTop: '3px', lineHeight: '17px' } }, shownMeta.detail)),
+                createElement('div', { className: 'kt-r-big-num' }, shownMeta.isNative && sliderPreview === null ? '原生' : shownMeta.sliderValue + '%')),
+              createElement('div', { className: 'kt-r-gauge-box' },
+                createElement('input', {
+                  type: 'range',
+                  className: 'kt-r-range',
+                  min: 20,
+                  max: 95,
+                  step: 1,
+                  'aria-label': '触发压缩的上下文占比滑块（20%–95%）',
+                  'data-kt-rewind-compact-slider': '',
+                  'data-native': shownMeta.isNative ? 'true' : 'false',
+                  value: shownMeta.sliderValue,
+                  style: { '--kt-r-pct': pctFill.toFixed(2) + '%' },
+                  onChange: function (event) { onSliderInput(event && event.target ? event.target.value : 50) },
+                  onPointerUp: commitSliderNow,
+                  onKeyUp: commitSliderNow,
+                }),
+                createElement('div', { className: 'kt-r-scale', 'aria-hidden': 'true' },
+                  ['20%', '40%', '50%', '67%', '80%', '95%'].map(function (t, i) { return createElement('span', { key: i }, t) }))),
+              createElement('div', { className: 'kt-r-chip-row', role: 'group', 'aria-label': '快捷触发档位' },
+                chips.map(function (chip) {
+                  var active = shownMeta.isNative ? chip.value === 0 : shownMeta.percent === chip.value
+                  return createElement('button', {
+                    key: chip.value,
+                    type: 'button',
+                    className: 'kt-r-chip',
+                    'aria-pressed': active ? 'true' : 'false',
+                    disabled: isPending('threshold'),
+                    'data-kt-r-threshold-chip': String(chip.value),
+                    onClick: function () {
+                      setThresholdDraft(chip.value > 0 ? String(chip.value) : '')
+                      void commitThreshold(String(chip.value))
+                    },
+                  }, chip.label)
+                })),
+              createElement('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
+                createElement('div', { className: 'kt-r-num-inline' },
+                  createElement('label', { htmlFor: 'kt-r-threshold-input', style: { fontSize: '12px', color: 'var(--kt-r-text-muted)' } }, '精确设置'),
+                  createElement('input', {
+                    id: 'kt-r-threshold-input',
+                    type: 'number',
+                    inputMode: 'numeric',
+                    min: 0,
+                    max: 99,
+                    step: 1,
+                    autoComplete: 'off',
+                    name: 'kt-compact-threshold',
+                    placeholder: '原生…',
+                    className: 'kt-r-input kt-r-input-num',
+                    'data-kt-rewind-compact-threshold': '',
+                    'aria-invalid': thresholdFieldErr ? 'true' : 'false',
+                    value: thresholdDraft,
+                    onFocus: function () { thresholdInputFocusedRef.current = true },
+                    onBlur: function () {
+                      thresholdInputFocusedRef.current = false
+                      var parsed = parseCompactThreshold(thresholdDraft)
+                      if (parsed.ok && parsed.percent !== (compactCfg.thresholdPercent || 0)) void commitThreshold(thresholdDraft)
+                      else if (!parsed.ok && thresholdDraft.trim() !== '') { /* 保留输入并提示，不覆盖 */ }
+                      else setThresholdDraft(compactCfg.thresholdPercent > 0 ? String(compactCfg.thresholdPercent) : '')
+                    },
+                    onChange: function (event) { setThresholdDraft(event && event.target ? String(event.target.value) : ''); if (thresholdFieldErr) setThresholdFieldErr(null) },
+                    onKeyDown: function (event) {
+                      if (event && event.key === 'Enter') { event.preventDefault(); void commitThreshold(thresholdDraft) }
+                    },
+                  }),
+                  createElement('span', { className: 'kt-r-input-suffix' }, '%'),
+                  createElement(KtBtn, { size: 'sm', variant: 'outline', minWidth: 56, loading: isPending('threshold'), onClick: function () { void commitThreshold(thresholdDraft) } }, isPending('threshold') ? '…' : '应用')),
+                createElement('span', { style: { fontSize: '11px', color: 'var(--kt-r-text-dim)' } }, '0 或留空 = 原生（1–99 整数）')),
+              thresholdFieldErr ? createElement('div', { className: 'kt-r-field-err', role: 'alert', style: { marginTop: '-4px' } }, thresholdFieldErr) : null,
+              createElement('div', { style: { fontSize: '11px', lineHeight: '16px', color: 'var(--kt-r-text-dim)' } }, '提示：自定义触发占比独立生效（即使选「原生摘要」也会调整自动压缩时机）；手动 /compact 立即执行，不受占比限制。')),
+
+            // 卡片 3：保留要求文档
+            createElement(KtCard, {
+              title: '必须保留的内容',
+              icon: 'lock',
+              iconTone: preserveActive ? 'good' : 'neutral',
+              subtitle: '压缩时会逐字追加到交接指南末尾，不参与删减',
+              right: createElement(KtBadge, { tone: preserveActive ? 'good' : (hasPreserveFile ? 'warn' : 'neutral') },
+                preserveActive ? '已启用' : (hasPreserveFile ? '空文件（未生效）' : '未设置')),
+            },
+              !preserveEditing
+                ? createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+                    preserveActive
+                      ? (preserveText.trim() !== ''
+                          ? createElement('div', { className: 'kt-r-preview-box' }, preserveText, preserveText.length > 120 ? createElement('div', { className: 'kt-r-preview-fade' }) : null)
+                          : createElement('div', { style: { fontSize: '12px', color: 'var(--kt-r-text-muted)' } }, '保留要求文件已存在；重启 DSH 后可直接在页面内预览与编辑全文。'))
+                      : createElement('div', { style: { fontSize: '12px', color: 'var(--kt-r-text-muted)', lineHeight: '18px' } }, '比如「验收数字一个字都不能改」「保留当前未提交文件清单」——点下面模板一键起步，或自己写。'),
+                    createElement('div', { className: 'kt-r-chip-row' },
+                      PRESERVE_TEMPLATES.map(function (tpl) {
+                        return createElement('button', {
+                          key: tpl.id, type: 'button', className: 'kt-r-chip', style: { fontSize: '11.5px', height: '26px' },
+                          onClick: function () { openPreserveEditor(tpl.content) },
+                        }, ktIcon('plus', 11), tpl.label)
+                      })),
+                    createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' } },
+                      createElement(KtBtn, { variant: 'primary', size: 'sm', icon: preserveActive ? 'edit' : 'plus', onClick: function () { openPreserveEditor() } }, preserveActive ? '编辑保留要求' : '添加保留要求'),
+                      createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '4px' } },
+                        preserveActive ? createElement(KtBtn, { variant: 'ghost', size: 'sm', onClick: function () { setConfirmErr(null); setConfirm({ kind: 'clearPreserve' }) } }, '清空停用') : null,
+                        createElement('button', { type: 'button', className: 'kt-r-icon-btn', 'aria-label': '复制保留文档路径', title: '复制文件路径，用外部编辑器修改', onClick: copyPreservePath }, ktIcon(copied ? 'check' : 'copy', 14)))))
+                : createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+                    createElement('label', { htmlFor: 'kt-r-preserve-textarea', style: { fontSize: '12px', color: 'var(--kt-r-text-muted)' } }, '每行一条规则，保存后立即写入保留要求文档'),
+                    createElement('textarea', {
+                      id: 'kt-r-preserve-textarea',
+                      ref: preserveTextareaRef,
+                      className: 'kt-r-textarea',
+                      value: preserveDraft,
+                      placeholder: '- 必须逐字保留…',
+                      'data-kt-rewind-preserve-input': '',
+                      onChange: function (event) { setPreserveDraft(event && event.target ? event.target.value : ''); if (preserveErr) setPreserveErr(null) },
+                    }),
+                    createElement('div', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '11px', color: 'var(--kt-r-text-dim)' } },
+                      createElement('span', null, preserveDraft.length + ' 字（上限 128 KB）'),
+                      preserveDraft.trim() === '' ? createElement('span', null, '清空保存即停用') : null),
+                    preserveErr ? createElement('div', { className: 'kt-r-field-err', role: 'alert' }, preserveErr) : null,
+                    createElement('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '8px' } },
+                      createElement(KtBtn, { size: 'sm', variant: 'ghost', disabled: isPending('preserve-doc'), onClick: function () { setPreserveEditing(false); setPreserveErr(null) } }, '取消'),
+                      createElement(KtBtn, { size: 'sm', variant: 'primary', minWidth: 96, loading: isPending('preserve-doc'), onClick: function () { savePreserveDoc(preserveDraft) } }, isPending('preserve-doc') ? '保存中…' : '保存保留要求'))),
+              createElement('div', { className: 'kt-r-path-bar' },
+                createElement('span', { className: 'kt-r-path-text', title: compactCfg.preservePath }, compactCfg.preservePath),
+                copied ? createElement('span', { style: { fontSize: '11px', color: 'var(--kt-r-success)', flex: 'none' } }, '已复制') : null)),
+
+            // 卡片 4：交接偏好（原来只能改 JSON 的配置）
+            createElement(KtCard, {
+              title: '对话交接偏好',
+              icon: 'undo',
+              iconTone: 'info',
+              subtitle: '对应 /kt-handoff、kt_handoff 工具与侧栏右键「交接…」',
+            },
+              createElement('div', { className: 'kt-r-switch-list' },
+                createElement(KtSwitchRow, {
+                  fieldKey: 'handoffEnabled',
+                  label: '启用对话交接',
+                  description: '允许把当前对话整理成新会话的第一条消息（需要宿主支持）',
+                  checked: compactCfg.handoffEnabled !== false,
+                  disabled: isPending('handoffEnabled'),
+                  onChange: function (next) { toggleCompactFlag('handoffEnabled', next) },
+                }),
+                createElement(KtSwitchRow, {
+                  fieldKey: 'handoffAutoOpen',
+                  label: '交接后自动跳转到新会话',
+                  description: '开启时创建交接会话后自动切换界面；关闭则留在原会话',
+                  checked: compactCfg.handoffAutoOpen !== false,
+                  disabled: isPending('handoffAutoOpen'),
+                  onChange: function (next) { toggleCompactFlag('handoffAutoOpen', next) },
+                })))
+          )
+        }
+
+        // ---------------- Tab 2：会话整理 ----------------
+        function renderTidyTab() {
+          if (!data || !data.state || !policyRaw) {
+            return createElement('div', { className: 'kt-r-card' }, createElement('div', { className: 'kt-r-loading' }, loadError ? '加载失败' : ktSpin(), loadError ? '点击下方重试' : '正在扫描对话…'))
+          }
+          var globalPolicy = data.state.global || {}
+          var validation = validateTidyPolicyDraft(policyRaw)
+          var effectivePreview = Object.assign({}, globalPolicy, validation.policy)
+          var dirty = !validation.ok || !isSamePolicy(validation.policy, globalPolicy)
+          var presetId = matchTidyPreset(globalPolicy)
+          var archivePlan = data.plan && Array.isArray(data.plan.archive) ? data.plan.archive : []
+          var deletePlan = data.plan && Array.isArray(data.plan.delete) ? data.plan.delete : []
+          var trashItems = Array.isArray(data.trash) ? data.trash : []
+          var stats = data.stats || {}
+          var skipped = data.plan && data.plan.skipped ? data.plan.skipped : {}
+          var skippedSummary = []
+          if (skipped.live > 0) skippedSummary.push(skipped.live + ' 个使用中')
+          if (skipped.pinned > 0) skippedSummary.push(skipped.pinned + ' 个置顶')
+          if (skipped.protected > 0) skippedSummary.push(skipped.protected + ' 个受保护')
+
+          // 生命周期流水线节点
+          function pipeNode(name, icon, countText, modeTag, modeTone) {
+            return createElement('div', { className: 'kt-r-pipe-node' },
+              createElement('span', { style: { color: 'var(--kt-r-text-muted)', display: 'inline-flex' }, 'aria-hidden': 'true' }, ktIcon(icon, 14)),
+              createElement('span', { className: 'kt-r-pipe-node-name' }, name),
+              createElement('span', { className: 'kt-r-pipe-node-count' }, countText),
+              modeTag ? createElement('span', { className: 'kt-r-pipe-mode kt-r-pipe-mode-' + modeTone }, modeTag) : null)
+          }
+          function pipeLink(valText, label) {
+            return createElement('div', { className: 'kt-r-pipe-link', title: label },
+              createElement(KtPipePill, null, valText),
+              createElement('div', { className: 'kt-r-pipe-line', 'aria-hidden': 'true' }))
+          }
+
+          var effectTone = effectivePreview.autoDelete ? 'warn' : (effectivePreview.autoArchive ? 'info' : 'neutral')
+
+          return createElement('div', { className: 'kt-r-panel', role: 'tabpanel', id: 'kt-r-panel-tidy', 'aria-labelledby': 'kt-r-tab-tidy', 'data-kt-r-tabpanel': 'tidy' },
+            // 一键整理 Hero
+            createElement(KtCard, {
+              hero: true,
+              heroPending: archivePlan.length + deletePlan.length > 0,
+              title: archivePlan.length + deletePlan.length > 0 ? '有对话等待整理' : '会话库很干净',
+              icon: archivePlan.length + deletePlan.length > 0 ? 'sparkle' : 'checkCircle',
+              iconTone: archivePlan.length + deletePlan.length > 0 ? 'accent' : 'good',
+              subtitle: archivePlan.length + deletePlan.length > 0
+                ? '按当前策略测算的候选（已排除使用中、置顶与受保护对话）'
+                : '当前没有达到整理条件的候选对话',
+              right: createElement('button', {
+                type: 'button', className: 'kt-r-icon-btn', 'aria-label': '刷新整理状态', title: '重新扫描对话与回收站',
+                disabled: isPending('refresh'), 'data-kt-rewind-tidy-refresh': '',
+                onClick: function () { void runWithPending('refresh', function () { return refresh().then(function () { void refreshCompact() }) }) },
+              }, isPending('refresh') ? ktSpin() : ktIcon('refresh', 15)),
+            },
+              createElement('div', { className: 'kt-r-hero-stats' },
+                createElement('div', { className: 'kt-r-stat-tile' },
+                  createElement('div', { className: 'kt-r-stat-label' }, '待归档'),
+                  createElement('div', { className: 'kt-r-stat-value' }, archivePlan.length + ' 个'),
+                  createElement('div', { className: 'kt-r-stat-sub' }, archivePlan.length ? formatBytesText(data.plan.archiveBytes) : '无候选')),
+                createElement('div', { className: 'kt-r-stat-tile' },
+                  createElement('div', { className: 'kt-r-stat-label' }, '待移入回收站'),
+                  createElement('div', { className: 'kt-r-stat-value' }, deletePlan.length + ' 个'),
+                  createElement('div', { className: 'kt-r-stat-sub' }, deletePlan.length ? formatBytesText(data.plan.deleteBytes) : '无候选')),
+                createElement('div', { className: 'kt-r-stat-tile' },
+                  createElement('div', { className: 'kt-r-stat-label' }, '回收站现存'),
+                  createElement('div', { className: 'kt-r-stat-value' }, trashItems.length + ' 个'),
+                  createElement('div', { className: 'kt-r-stat-sub' }, trashItems.length ? formatBytesText(trashItems.reduce(function (s, t) { return s + (isFiniteNumber(t.bytes) ? t.bytes : 0) }, 0)) : '空的'))),
+              (archivePlan.length > 0 || deletePlan.length > 0)
+                ? createElement('div', { className: 'kt-r-hero-actions' },
+                    archivePlan.length > 0 ? createElement(KtBtn, {
+                      variant: 'primary', icon: 'archive', minWidth: 104,
+                      'data-kt-rewind-tidy-archive': '',
+                      onClick: function () {
+                        setConfirmErr(null)
+                        setConfirm({ kind: 'archive', ids: archivePlan.map(function (i) { return i.sessionId }), count: archivePlan.length, bytes: data.plan.archiveBytes || 0 })
+                      },
+                    }, '归档 ' + archivePlan.length + ' 个…') : null,
+                    deletePlan.length > 0 ? createElement(KtBtn, {
+                      variant: archivePlan.length > 0 ? 'outline' : 'warnOutline', icon: 'trash', minWidth: 120,
+                      'data-kt-rewind-tidy-trash': '',
+                      onClick: function () {
+                        setConfirmErr(null)
+                        setConfirm({ kind: 'trash', ids: deletePlan.map(function (i) { return i.sessionId }), count: deletePlan.length, bytes: data.plan.deleteBytes || 0 })
+                      },
+                    }, '移入回收站 ' + deletePlan.length + ' 个…') : null,
+                    skippedSummary.length ? createElement('span', { style: { fontSize: '11px', color: 'var(--kt-r-text-muted)' }, title: '这些对话已被安全护栏排除，不会被自动处理' }, '已安全跳过：' + skippedSummary.join(' · ')) : null)
+                : createElement('div', { className: 'kt-r-fact-row', style: { borderTop: 0, paddingTop: '2px' } },
+                    createElement('span', { className: 'kt-r-fact' }, ktIcon('shield', 12), '护栏生效：使用中、置顶、受保护的对话不会被自动处理'),
+                    skippedSummary.length ? createElement('span', { style: { fontSize: '11px', color: 'var(--kt-r-text-dim)' } }, '本次已跳过 ' + skippedSummary.join('、')) : null,
+                    createElement('span', { style: { fontSize: '11px', color: 'var(--kt-r-text-dim)' } }, '单条对话可在左侧列表右键操作'))),
+
+            // 策略卡：预设 + 生命周期流水线 + 开关 + 精细参数
+            createElement(KtCard, {
+              title: '自动整理策略',
+              icon: 'sliders',
+              iconTone: 'accent',
+              right: presetId === 'custom' ? createElement(KtBadge, { tone: 'info' }, '自定义参数') : null,
+            },
+              createElement('div', { className: 'kt-r-preset-grid', role: 'group', 'aria-label': '智能策略预设' },
+                TIDY_PRESETS.map(function (preset) {
+                  var active = presetId === preset.id
+                  var busyThis = isPending('preset-' + preset.id)
+                  return createElement('button', {
+                    key: preset.id,
+                    type: 'button',
+                    className: 'kt-r-preset-card',
+                    'data-active': active ? 'true' : 'false',
+                    'aria-pressed': active ? 'true' : 'false',
+                    disabled: isPending('global-save') || busyThis,
+                    'data-kt-r-preset': preset.id,
+                    onClick: function () { applyPreset(preset) },
+                  },
+                    busyThis ? createElement('span', { className: 'kt-r-preset-check' }, ktSpin()) : (active ? createElement('span', { className: 'kt-r-preset-check' }, ktIcon('checkCircle', 13)) : (preset.badge ? createElement('span', { className: 'kt-r-preset-tag' }, preset.badge) : null)),
+                    createElement('span', { className: 'kt-r-preset-name', style: { paddingRight: active || preset.badge ? '20px' : 0 } }, preset.label),
+                    createElement('span', { className: 'kt-r-preset-tagline' }, preset.tagline))
+                })),
+              createElement('div', { className: 'kt-r-effect-bar', 'data-tone': effectTone },
+                createElement('span', { className: 'kt-r-effect-icon', 'aria-hidden': 'true' }, ktIcon(effectTone === 'warn' ? 'alert' : 'info', 14)),
+                createElement(KtFadeText, null, describeTidyEffect(validation.ok ? validation.policy : effectivePreview))),
+
+              // 生命周期流水线（随输入实时联动）
+              createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px' } },
+                createElement('div', { style: { display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: 'var(--kt-r-text-muted)' } },
+                  createElement('span', null, '对话生命周期流向'),
+                  isFiniteNumber(stats.total) ? createElement('span', { style: { fontVariantNumeric: 'tabular-nums' } }, '共管理 ' + stats.total + ' 个会话') : null),
+                createElement('div', { className: 'kt-r-pipe', 'data-kt-r-pipeline': '' },
+                  pipeNode('活跃', 'folder', isFiniteNumber(stats.active) ? stats.active + ' 个' : '—', null, ''),
+                  pipeLink((validation.errors.archiveAfterDays ? globalPolicy.archiveAfterDays : (validation.policy.archiveAfterDays || '?')) + '天', '未归档且闲置满该天数后归档'),
+                  pipeNode('已归档', 'archive', isFiniteNumber(stats.archived) ? stats.archived + ' 个' : '—', effectivePreview.autoArchive ? '自动' : '手动', effectivePreview.autoArchive ? 'auto' : 'manual'),
+                  pipeLink((validation.errors.deleteAfterDays ? globalPolicy.deleteAfterDays : (validation.policy.deleteAfterDays || '?')) + '天', '已归档且闲置满该天数后移入回收站'),
+                  pipeNode('回收站', 'trash', trashItems.length + ' 个', effectivePreview.autoDelete ? '自动' : '手动', effectivePreview.autoDelete ? 'warn' : 'manual'),
+                  pipeLink((validation.errors.trashRetentionDays ? globalPolicy.trashRetentionDays : (validation.policy.trashRetentionDays || '?')) + '天', '回收站保留满该天数后物理删除'),
+                  pipeNode('已清理', 'eraser', '释放磁盘', '不可恢复', 'warn'))),
+
+              // 两个核心开关
+              createElement('div', { className: 'kt-r-switch-list' },
+                createElement(KtSwitchRow, {
+                  fieldKey: 'autoArchive',
+                  label: '自动归档闲置对话',
+                  description: '未归档且闲置满 ' + (policyRaw.archiveAfterDays || '?') + ' 天自动收起（不删数据，可随时找回）',
+                  checked: policyRaw.autoArchive === true,
+                  onChange: function (next) { updatePolicyRaw('autoArchive', next) },
+                }),
+                createElement(KtSwitchRow, {
+                  fieldKey: 'autoDelete',
+                  label: '自动移入回收站并清理到期项',
+                  description: policyRaw.autoDelete
+                    ? '注意：已归档满 ' + (policyRaw.deleteAfterDays || '?') + ' 天自动入站，且回收站满 ' + (policyRaw.trashRetentionDays || '?') + ' 天的条目会自动物理删除，不可恢复！'
+                    : '关闭后，移入回收站与清空回收站都必须由你手动确认',
+                  tone: policyRaw.autoDelete ? 'warn' : undefined,
+                  checked: policyRaw.autoDelete === true,
+                  onChange: function (next) { updatePolicyRaw('autoDelete', next) },
+                })),
+
+              // 精细参数折叠区
+              createElement('div', { style: { borderTop: '0.5px solid var(--kt-r-border)', paddingTop: '4px' } },
+                createElement('button', {
+                  type: 'button', className: 'kt-r-disclosure', 'aria-expanded': advancedOpen ? 'true' : 'false', onClick: function () { setAdvancedOpen(!advancedOpen) },
+                },
+                  createElement('span', { className: 'kt-r-disclosure-left' },
+                    createElement('span', { className: 'kt-r-chev', 'data-open': advancedOpen ? 'true' : 'false' }, ktIcon('chevronRight', 14)),
+                    createElement('span', null, '自定义天数与检查间隔')),
+                  Object.keys(policyErrors).length > 0 ? createElement(KtBadge, { tone: 'danger' }, '有参数待修正') : (isSamePolicy(validation.policy, globalPolicy) ? createElement('span', { style: { fontSize: '11.5px', color: 'var(--kt-r-text-muted)' } }, '跟随当前策略') : createElement(KtBadge, { tone: 'accent' }, '已修改'))),
+                createElement(KtCollapse, { open: advancedOpen },
+                  createElement('div', { className: 'kt-r-collapse-body' },
+                    createElement(KtPolicyGrid, {
+                      values: policyRaw, errors: policyErrors, namePrefix: 'kt-global',
+                      disabled: isPending('global-save'), onChange: updatePolicyRaw,
+                    })))),
+
+              // 固定高度保存栏（Clean / Dirty 同构不跳动）
+              createElement('div', { className: 'kt-r-savebar', 'data-dirty': dirty ? 'true' : 'false' },
+                createElement('div', { className: 'kt-r-savebar-status' },
+                  createElement('span', { className: 'kt-r-dot ' + (dirty ? 'kt-r-dot-accent' : 'kt-r-dot-good'), 'aria-hidden': 'true' }),
+                  createElement('span', null, dirty ? (validation.ok ? '有未保存的修改' : '参数有误（未改动已保存策略）') : '策略已生效')),
+                createElement('div', { className: 'kt-r-savebar-actions' },
+                  dirty
+                    ? createElement(KtBtn, {
+                        size: 'sm', variant: 'ghost', disabled: isPending('global-save'),
+                        onClick: function () { setPolicyRaw(policyToRaw(globalPolicy)); setPolicyErrors({}); setError(null) },
+                      }, '放弃')
+                    : createElement(KtBtn, {
+                        size: 'sm', variant: 'ghost', disabled: isPending('global-save') || presetId === 'balanced',
+                        onClick: function () { void saveGlobalPolicy(Object.assign({}, TIDY_PRESETS[0].policy), { toastText: '已恢复默认策略' }) },
+                      }, '恢复默认'),
+                  createElement(KtBtn, {
+                    variant: 'primary', size: 'sm', minWidth: 88, loading: isPending('global-save'), dataSave: true,
+                    onClick: function () { void saveGlobalPolicy() },
+                  }, isPending('global-save') ? '保存中…' : '保存策略')))),
+
+            // 工作区覆盖
+            (function () {
+              var workspaces = Array.isArray(data.workspaces) ? data.workspaces : []
+              var overrides = data.state.workspaces || {}
+              var overrideCount = Object.keys(overrides).length
+              var shownWs = wsExpand ? workspaces : workspaces.slice(0, 5)
+              return createElement(KtCard, {
+                title: '工作区独立规则',
+                icon: 'folder',
+                iconTone: 'cyan',
+                subtitle: overrideCount > 0 ? overrideCount + ' 个工作区正在使用独立规则，其余跟随全局' : '所有工作区当前跟随全局策略',
+              },
+                workspaces.length === 0
+                  ? createElement('div', { className: 'kt-r-empty' },
+                      createElement('div', { className: 'kt-r-empty-title' }, '暂未读取到工作区'),
+                      createElement('div', { className: 'kt-r-empty-desc' }, '在 DSH 中添加工作区并产生对话后，可为单个项目设置不同的整理周期。'))
+                  : createElement('div', { className: 'kt-r-row-list' },
+                      shownWs.map(function (workspace) {
+                        var patch = overrides[workspace.id]
+                        var overridden = !!patch
+                        var diffs = overridden ? diffPolicyFields(patch, globalPolicy) : []
+                        var effective = effectivePolicyFor(data.state, workspace.id)
+                        return createElement('div', { key: workspace.id, className: 'kt-r-item-row' },
+                          createElement('div', { className: 'kt-r-item-main' },
+                            createElement('span', { className: 'kt-r-icon-tile kt-r-icon-tile-neutral', style: { width: '26px', height: '26px' } }, ktIcon('folder', 13)),
+                            createElement('div', { className: 'kt-r-item-text' },
+                              createElement('div', { className: 'kt-r-item-title', title: workspace.path || workspace.title || workspace.id }, workspace.title || workspace.path || shortIdText(workspace.id)),
+                              createElement('div', { className: 'kt-r-item-meta' },
+                                overridden
+                                  ? (diffs.length ? diffs.slice(0, 2).map(function (d) { return d.text }).join(' · ') + (diffs.length > 2 ? ' 等' : '') : '已覆盖')
+                                  : '跟随全局 · 闲置 ' + effective.archiveAfterDays + ' 天归档'))),
+                          createElement('div', { className: 'kt-r-item-actions' },
+                            overridden ? createElement(KtBadge, { tone: 'accent' }, '独立') : null,
+                            createElement(KtBtn, {
+                              size: 'sm', variant: 'outline', disabled: isPending('ws-save'),
+                              'data-kt-rewind-tidy-ws-edit': workspace.id,
+                              onClick: function () { openWorkspaceEditor(workspace) },
+                            }, overridden ? '调整' : '覆盖')))
+                      }),
+                workspaces.length > 5
+                  ? createElement(KtBtn, { variant: 'ghost', size: 'sm', className: 'kt-r-more-btn', onClick: function () { setWsExpand(!wsExpand) } }, wsExpand ? '收起列表' : '展开其余 ' + (workspaces.length - 5) + ' 个工作区')
+                  : null))
+          })())
+        }
+
+        // ---------------- Tab 3：回收站、保护与审计 ----------------
+        function renderTrashTab() {
+          if (!data || !data.state) {
+            return createElement('div', { className: 'kt-r-card' }, createElement('div', { className: 'kt-r-loading' }, ktSpin(), '正在加载回收站…'))
+          }
+          var trashItems = Array.isArray(data.trash) ? data.trash : []
+          var now = isFiniteNumber(data.now) ? data.now : Date.now()
+          var expiredItems = trashItems.filter(function (item) { return trashDaysLeft(item, data.state, now).expired })
+          var trashBytes = trashItems.reduce(function (sum, item) { return sum + (isFiniteNumber(item.bytes) ? item.bytes : 0) }, 0)
+          var protectedIds = Array.isArray(data.state.protectedSessionIds) ? data.state.protectedSessionIds : []
+          var titles = data.titles || {}
+          var shownTrash = trashExpand ? trashItems : trashItems.slice(0, 20)
+          var shownProtected = protectedExpand ? protectedIds : protectedIds.slice(0, 10)
+          var audit = Array.isArray(data.audit) ? data.audit : []
+          var shownAudit = auditExpand ? audit : audit.slice(0, 6)
+
+          var trashHeaderRight = createElement('div', { className: 'kt-r-card-right' },
+            expiredItems.length ? createElement(KtBtn, {
+              size: 'sm', variant: 'warnOutline', disabled: isPending('op-purgeExpired'),
+              'data-kt-rewind-tidy-purge-expired': '',
+              onClick: function () {
+                setConfirmErr(null)
+                setConfirm({ kind: 'purgeExpired', ids: expiredItems.map(function (i) { return i.id }), count: expiredItems.length, bytes: expiredItems.reduce(function (s, i) { return s + (i.bytes || 0) }, 0) })
+              },
+            }, '清理已到期') : null,
+            trashItems.length ? createElement(KtBtn, {
+              size: 'sm', variant: 'dangerGhost', disabled: isPending('confirm'),
+              'data-kt-rewind-tidy-purge-all': '',
+              onClick: function () {
+                setConfirmErr(null)
+                setConfirm({ kind: 'purgeAll', ids: trashItems.map(function (i) { return i.id }), count: trashItems.length, bytes: trashBytes })
+              },
+            }, '清空…') : null)
+
+          var trashBody = trashItems.length === 0
+            ? createElement('div', { className: 'kt-r-empty' },
+                createElement('span', { className: 'kt-r-icon-tile kt-r-icon-tile-good' }, ktIcon('checkCircle', 15)),
+                createElement('div', { className: 'kt-r-empty-title' }, '回收站是空的'),
+                createElement('div', { className: 'kt-r-empty-desc' }, '移入回收站只是软删除，默认保留 ' + data.state.global.trashRetentionDays + ' 天，期间随时可以一键恢复原路径。'))
+            : [
+                createElement('div', { key: 'rows', className: 'kt-r-row-list' }, shownTrash.map(function (item) {
+                  var left = trashDaysLeft(item, data.state, now)
+                  var remainingText = left.expired ? '已到清理期' : ('约剩 ' + left.daysLeft + ' 天可恢复')
+                  var opPending = isPending('restore-' + item.id)
+                  return createElement('div', { key: item.id, className: 'kt-r-item-row' },
+                    createElement('div', { className: 'kt-r-item-main' },
+                      createElement('div', { className: 'kt-r-item-text' },
+                        createElement('div', { className: 'kt-r-item-title', title: sessionDisplayTitle(item, titles) }, sessionDisplayTitle(item, titles)),
+                        createElement('div', { className: 'kt-r-item-meta' }, formatBytesText(item.bytes) + ' · ' + formatRelativeTimeText(item.trashedAt, now) + '移入 · ' + remainingText))),
+                    createElement('div', { className: 'kt-r-item-actions' },
+                      left.expired ? createElement(KtBadge, { tone: 'danger' }, '已到期') : null,
+                      createElement(KtBtn, {
+                        size: 'sm', variant: 'outline', icon: 'undo', disabled: opPending,
+                        'data-kt-rewind-tidy-restore': item.id,
+                        onClick: function () {
+                          setError(null)
+                          void runWithPending('restore-' + item.id, function () {
+                            return callTidy('tidyCall', [JSON.stringify({ op: 'restore', trashId: item.id })]).then(function (raw) {
+                              var out = parseTidyInner(raw)
+                              if (!out.ok) { notify(out.error, { kind: 'error' }); return }
+                              return refresh().then(function () { notify('已恢复对话「' + truncateMiddleText(sessionDisplayTitle(item, titles), 38) + '」', { kind: 'ok' }) })
+                            }, function (caught) { notify(formatRemoteError(caught), { kind: 'error' }) })
+                          })
+                        },
+                      }, '恢复'),
+                      createElement('button', {
+                        type: 'button', className: 'kt-r-icon-btn', 'aria-label': '永久删除此对话', title: '永久删除（不可恢复）', disabled: isPending('confirm'),
+                        'data-kt-rewind-tidy-purge-one': item.id, style: { color: 'var(--kt-r-danger)' },
+                        onClick: function () { setConfirmErr(null); setConfirm({ kind: 'purgeOne', trashId: item.id, bytes: item.bytes || 0, title: sessionDisplayTitle(item, titles) }) },
+                      }, ktIcon('trash', 14))))
+                })),
+                trashItems.length > 20
+                  ? createElement(KtBtn, { key: 'more', variant: 'ghost', size: 'sm', className: 'kt-r-more-btn', onClick: function () { setTrashExpand(!trashExpand) } }, trashExpand ? '收起' : '展开其余 ' + (trashItems.length - 20) + ' 个条目')
+                  : null,
+              ]
+
+          var protectedBody = protectedIds.length === 0
+            ? createElement('div', { style: { fontSize: '12px', color: 'var(--kt-r-text-muted)', lineHeight: '18px' } }, '还没有受保护的对话。在左侧会话上右键选「保护对话」，它就会进入这份白名单。')
+            : [
+                createElement('div', { key: 'rows', className: 'kt-r-row-list' }, shownProtected.map(function (sessionId) {
+                  return createElement('div', { key: sessionId, className: 'kt-r-item-row' },
+                    createElement('div', { className: 'kt-r-item-main' },
+                      createElement('span', { className: 'kt-r-icon-tile kt-r-icon-tile-good', style: { width: '26px', height: '26px' } }, ktIcon('shield', 13)),
+                      createElement('div', { className: 'kt-r-item-text' },
+                        createElement('div', { className: 'kt-r-item-title', title: titles[sessionId] || sessionId }, titles[sessionId] || '受保护对话 · ' + shortIdText(sessionId)),
+                        createElement('div', { className: 'kt-r-item-meta' }, sessionId))),
+                    createElement('div', { className: 'kt-r-item-actions' },
+                      createElement(KtBtn, {
+                        size: 'sm', variant: 'ghost', disabled: isPending('unprotect-' + sessionId),
+                        onClick: function () {
+                          void runWithPending('unprotect-' + sessionId, function () {
+                            return callTidy('tidyCall', [JSON.stringify({ op: 'unprotect', sessionId: sessionId })]).then(function (raw) {
+                              var out = parseTidyInner(raw)
+                              if (!out.ok) { notify(out.error, { kind: 'error' }); return }
+                              return refresh().then(function () { notify('已取消保护（此后将按普通对话参与整理策略）', { kind: 'ok' }) })
+                            }, function (caught) { notify(formatRemoteError(caught), { kind: 'error' }) })
+                          })
+                        },
+                      }, '取消保护')))
+                })),
+                protectedIds.length > 10
+                  ? createElement(KtBtn, { key: 'more', variant: 'ghost', size: 'sm', className: 'kt-r-more-btn', onClick: function () { setProtectedExpand(!protectedExpand) } }, protectedExpand ? '收起' : '展开其余 ' + (protectedIds.length - 10) + ' 个')
+                  : null,
+              ]
+
+          var auditBody = audit.length === 0
+            ? createElement('div', { style: { fontSize: '12px', color: 'var(--kt-r-text-muted)' } }, '暂无整理操作记录')
+            : [
+                createElement('div', { key: 'rows', className: 'kt-r-row-list' }, shownAudit.map(function (entry, index) {
+                  var info = describeAuditEntry(entry, titles, Date.now())
+                  var toneKey = info.tone === 'good' ? 'good' : info.tone === 'warn' ? 'warn' : info.tone === 'danger' ? 'danger' : info.tone === 'info' ? 'info' : info.tone === 'accent' ? 'accent' : 'neutral'
+                  return createElement('div', { key: String(entry.at) + ':' + index, className: 'kt-r-item-row' },
+                    createElement('div', { className: 'kt-r-item-main' },
+                      createElement('span', { className: 'kt-r-audit-ico ' + tileToneClass(toneKey) }, ktIcon(info.icon, 14)),
+                      createElement('div', { className: 'kt-r-item-text' },
+                        createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                          createElement('span', { className: 'kt-r-item-title' }, info.title),
+                          info.actorLabel ? createElement(KtBadge, { tone: entry.actor === 'auto' ? 'cyan' : 'neutral' }, info.actorLabel) : null),
+                        info.preview ? createElement('div', { className: 'kt-r-item-meta', title: info.preview }, info.preview) : null)),
+                    createElement('span', { className: 'kt-r-item-meta', style: { flex: 'none' }, title: info.fullTime }, info.timeText))
+                })),
+                audit.length > 6
+                  ? createElement(KtBtn, { key: 'more', variant: 'ghost', size: 'sm', className: 'kt-r-more-btn', onClick: function () { setAuditExpand(!auditExpand) } }, auditExpand ? '收起记录' : '查看最近 ' + Math.min(audit.length, 30) + ' 条记录')
+                  : null,
+              ]
+
+          return createElement('div', { className: 'kt-r-panel', role: 'tabpanel', id: 'kt-r-panel-trash', 'aria-labelledby': 'kt-r-tab-trash', 'data-kt-r-tabpanel': 'trash' },
+            createElement(KtCard, {
+              title: '回收站', icon: 'trash', iconTone: expiredItems.length > 0 ? 'warn' : 'neutral',
+              subtitle: trashItems.length ? trashItems.length + ' 个对话 · 共 ' + formatBytesText(trashBytes) + (expiredItems.length ? ' · ' + expiredItems.length + ' 个已到期' : '') : '被移入回收站的对话会先在这里保留',
+              right: trashHeaderRight,
+            }, trashBody),
+            createElement(KtCard, {
+              title: '受保护的对话', icon: 'shield', iconTone: 'good', subtitle: '受保护的对话永不自动归档或移入回收站',
+              right: createElement(KtBadge, { tone: protectedIds.length ? 'good' : 'neutral' }, protectedIds.length + ' 个'),
+            }, protectedBody),
+            createElement(KtCard, {
+              title: '最近操作', icon: 'clock', iconTone: 'neutral',
+              right: createElement('button', {
+                type: 'button', className: 'kt-r-icon-btn', 'aria-label': '刷新记录', title: '刷新记录', disabled: isPending('refresh'),
+                onClick: function () { void runWithPending('refresh', function () { return refresh() }) },
+              }, ktIcon('refresh', 14)),
+            }, auditBody))
+        }
+
+        // ---------------- 弹窗渲染 ----------------
+        function renderConfirmModal() {
+          if (confirmState !== null) lastConfirmRef.current = confirmState
+          var c = confirmState || lastConfirmRef.current
+          if (!c) return null
+          var modalOpen = confirmState !== null
+          var confirmBusy = isPending('confirm') || isPending('preserve-doc')
+          if (c.kind === 'archive') {
+            return createElement(KtModal, {
+              open: modalOpen, kind: 'archive', title: '归档这 ' + c.count + ' 个对话？', subtitle: '共 ' + formatBytesText(c.bytes) + ' · 调用 DSH 官方归档',
+              icon: 'archive', tone: 'accent', busy: confirmBusy, onClose: function () { setConfirm(null) },
+              footer: createElement('div', { style: { display: 'contents' } },
+                createElement(KtBtn, { variant: 'outline', modalAutofocus: true, disabled: confirmBusy, onClick: function () { setConfirm(null) } }, '取消'),
+                createElement(KtBtn, { variant: 'primary', minWidth: 96, loading: confirmBusy, 'data-kt-rewind-tidy-confirm-yes': 'archive', onClick: executeConfirmedAction }, confirmBusy ? '归档中…' : '确认归档')),
+            },
+              createElement('ul', { className: 'kt-r-bullet-list' },
+                ['归档后侧栏默认隐藏，日志与文件原样保留，不删除任何数据。', '执行后底部会弹出「撤销」按钮；平时也可随时取消归档找回。'].map(function (t, i) {
+                  return createElement('li', { key: i, className: 'kt-r-bullet' }, createElement('span', { className: 'kt-r-bullet-ico' }, ktIcon('checkCircle', 14)), createElement('span', null, t))
+                })),
+              candidateListView(data && data.plan ? data.plan.archive : []),
+              confirmErr ? createElement(KtNotice, { kind: 'error', text: confirmErr }) : null)
+          }
+          if (c.kind === 'trash') {
+            var retention = data && data.state && data.state.global ? data.state.global.trashRetentionDays : 7
+            return createElement(KtModal, {
+              open: modalOpen, kind: 'trash', title: '移入回收站这 ' + c.count + ' 个对话？', subtitle: '已归档且超过删除阈值的对话 · 共 ' + formatBytesText(c.bytes),
+              icon: 'trash', tone: 'warn', busy: confirmBusy, onClose: function () { setConfirm(null) },
+              footer: createElement('div', { style: { display: 'contents' } },
+                createElement(KtBtn, { variant: 'outline', modalAutofocus: true, disabled: confirmBusy, onClick: function () { setConfirm(null) } }, '取消'),
+                createElement(KtBtn, { variant: 'primary', minWidth: 110, loading: confirmBusy, 'data-kt-rewind-tidy-confirm-yes': 'trash', onClick: executeConfirmedAction }, confirmBusy ? '处理中…' : '移入回收站')),
+            },
+              createElement('ul', { className: 'kt-r-bullet-list' },
+                ['会话文件从会话列表移出，转入插件回收站目录，不占侧栏视线。', '默认保留 ' + retention + ' 天，期间可一键恢复原路径；若开启「自动移入回收站并清理到期项」，到期会被物理删除。', '确认后底部会出现「撤销」按钮，可立即整批恢复。'].map(function (t, i) {
+                  return createElement('li', { key: i, className: 'kt-r-bullet' }, createElement('span', { className: 'kt-r-bullet-ico', style: { color: 'var(--kt-r-warn)' } }, ktIcon('info', 14)), createElement('span', null, t))
+                })),
+              candidateListView(data && data.plan ? data.plan.delete : []),
+              confirmErr ? createElement(KtNotice, { kind: 'error', text: confirmErr }) : null)
+          }
+          if (c.kind === 'clearPreserve') {
+            return createElement(KtModal, {
+              open: modalOpen, kind: 'clearPreserve', title: '清空并停用自定义保留要求？', subtitle: '只移除你自己的附加规则，不影响内置交接指南',
+              icon: 'trash', tone: 'warn', busy: confirmBusy, onClose: function () { setConfirm(null) },
+              footer: createElement('div', { style: { display: 'contents' } },
+                createElement(KtBtn, { variant: 'outline', modalAutofocus: true, disabled: confirmBusy, onClick: function () { setConfirm(null) } }, '取消'),
+                createElement(KtBtn, { variant: 'primary', minWidth: 96, loading: isPending('preserve-doc'), onClick: function () { void savePreserveDoc('') } }, '清空停用')),
+            },
+              createElement('p', { style: { margin: 0, fontSize: '12.5px', lineHeight: '20px', color: 'var(--kt-r-text)' } }, '将删除 ' + (compactCfg ? compactCfg.preservePath : '保留要求文档') + '，之后压缩只使用内置交接指南。此操作不可撤销（可先复制内容备份）。'))
+          }
+          // purgeExpired / purgeAll / purgeOne：不可恢复的物理删除
+          var purgeTitle = c.kind === 'purgeOne' ? '永久删除这个对话？' : (c.kind === 'purgeExpired' ? '永久清理 ' + c.count + ' 个已到期条目？' : '清空回收站全部 ' + c.count + ' 个条目？')
+          return createElement(KtModal, {
+            open: modalOpen, kind: c.kind, title: purgeTitle, subtitle: c.title ? c.title : undefined,
+            icon: 'alert', tone: 'danger', busy: confirmBusy, onClose: function () { setConfirm(null) },
+            footer: createElement('div', { style: { display: 'contents' } },
+              createElement(KtBtn, { variant: 'outline', modalAutofocus: true, disabled: confirmBusy, onClick: function () { setConfirm(null) } }, '取消'),
+              createElement(KtBtn, { variant: 'dangerSolid', minWidth: 100, loading: confirmBusy, 'data-kt-rewind-tidy-confirm-yes': c.kind, onClick: executeConfirmedAction }, confirmBusy ? '删除中…' : '永久删除')),
+          },
+            createElement('div', { className: 'kt-r-effect-bar', 'data-tone': 'warn', style: { background: 'var(--kt-r-danger-bg)', borderColor: 'var(--kt-r-danger-border)' } },
+              createElement('span', { className: 'kt-r-effect-icon', style: { color: 'var(--kt-r-danger)' } }, ktIcon('alert', 15)),
+              createElement('span', { style: { color: 'var(--kt-r-danger)' } }, '将物理删除会话文件与日志（共 ' + formatBytesText(c.bytes || 0) + '），不经过系统废纸篓，删除后无法恢复。')),
+            confirmErr ? createElement(KtNotice, { kind: 'error', text: confirmErr }) : null)
+        }
+
+        function renderWsModal() {
+          if (wsEdit !== null) lastWsRef.current = wsEdit
+          var shownWs = wsEdit || lastWsRef.current
+          if (!shownWs || !data || !data.state) return null
+          var modalOpen = wsEdit !== null
+          var globalPolicy = data.state.global || {}
+          var validation = validateTidyPolicyDraft(shownWs.raw)
+          var diffs = validation.ok ? diffPolicyFields(validation.policy, globalPolicy) : []
+          var busySave = isPending('ws-save')
+          function updateWsRaw(key, value) {
+            setWsEdit(function (cur) {
+              if (!cur) return cur
+              var raw = Object.assign({}, cur.raw)
+              raw[key] = value
+              return { workspaceId: cur.workspaceId, title: cur.title, raw: raw, wasOverridden: cur.wasOverridden }
+            })
+            setWsErrors(function (cur) { var next = Object.assign({}, cur || {}); delete next[key]; return next })
+          }
+          var wsPresetId = matchTidyPreset(validation.ok ? validation.policy : {})
+          return createElement(KtModal, {
+            open: modalOpen, kind: 'wsEdit', title: '「' + shownWs.title + '」的整理规则',
+            subtitle: '只保存与全局不同的项；与全局一致的项会继续自动跟随全局',
+            icon: 'folder', tone: 'cyan', busy: busySave, onClose: function () { setWsEdit(null) },
+            footer: createElement('div', { style: { display: 'contents' } },
+              shownWs.wasOverridden
+                ? createElement('div', { className: 'kt-r-modal-foot-left' },
+                    createElement(KtBtn, { variant: 'ghost', disabled: busySave, onClick: function () { void saveWorkspacePolicy(shownWs.workspaceId, null) } }, '移除独立规则'))
+                : null,
+              createElement(KtBtn, { variant: 'outline', modalAutofocus: true, disabled: busySave, onClick: function () { setWsEdit(null) } }, '取消'),
+              createElement(KtBtn, {
+                variant: 'primary', minWidth: 92, loading: busySave,
+                onClick: function () {
+                  if (!wsEdit) return
+                  var res = validateTidyPolicyDraft(shownWs.raw)
+                  if (!res.ok) { setWsErrors(res.errors); return }
+                  setWsErrors({})
+                  void saveWorkspacePolicy(shownWs.workspaceId, res.policy)
+                },
+              }, busySave ? '保存中…' : '保存规则')),
+          },
+            createElement('div', { className: 'kt-r-chip-row', role: 'group', 'aria-label': '套用预设到此工作区' },
+              TIDY_PRESETS.map(function (preset) {
+                return createElement('button', {
+                  key: preset.id, type: 'button', className: 'kt-r-chip', 'aria-pressed': wsPresetId === preset.id ? 'true' : 'false',
+                  onClick: function () { setWsEdit(function (cur) { return cur ? Object.assign({}, cur, { raw: policyToRaw(preset.policy) }) : cur }); setWsErrors({}) },
+                }, preset.label)
+              })),
+            createElement('div', { className: 'kt-r-switch-list' },
+              createElement(KtSwitchRow, {
+                label: '自动归档（当前工作区）', description: '闲置满 ' + (shownWs.raw.archiveAfterDays || '?') + ' 天的未归档对话自动归档',
+                checked: shownWs.raw.autoArchive === true, onChange: function (next) { updateWsRaw('autoArchive', next) },
+              }),
+              createElement(KtSwitchRow, {
+                label: '自动移入回收站与清理', description: shownWs.raw.autoDelete ? '开启后到期回收站条目也会自动物理删除！' : '移入回收站与清空保持手动',
+                tone: shownWs.raw.autoDelete ? 'warn' : undefined,
+                checked: shownWs.raw.autoDelete === true, onChange: function (next) { updateWsRaw('autoDelete', next) },
+              })),
+            createElement(KtPolicyGrid, { values: shownWs.raw, errors: wsErrors, namePrefix: 'kt-ws', disabled: busySave, onChange: updateWsRaw }),
+            createElement('div', { style: { fontSize: '12px', color: 'var(--kt-r-text-muted)' } },
+              diffs.length === 0 ? '当前设置与全局策略完全一致，保存后不产生独立覆盖。' : '将覆盖全局的 ' + diffs.length + ' 项：' + diffs.map(function (d) { return d.text }).join(' · ')),
+            wsSaveErr ? createElement(KtNotice, { kind: 'error', text: wsSaveErr, onDismiss: function () { setWsSaveErr(null) } }) : null)
+        }
+
+        var trashCount = data && Array.isArray(data.trash) ? data.trash.length : 0
+        var tidyPendingCount = data && data.plan ? ((Array.isArray(data.plan.archive) ? data.plan.archive.length : 0) + (Array.isArray(data.plan.delete) ? data.plan.delete.length : 0)) : 0
+
+        function onTabsKeyDown(event) {
+          if (!event) return
+          var next = null
+          if (event.key === 'ArrowRight') next = (selectedIndex + 1) % tabs.length
+          else if (event.key === 'ArrowLeft') next = (selectedIndex - 1 + tabs.length) % tabs.length
+          else if (event.key === 'Home') next = 0
+          else if (event.key === 'End') next = tabs.length - 1
+          if (next !== null) {
+            event.preventDefault()
+            event.stopPropagation()
+            var nextId = tabs[next].id
+            viaKeyboardRef.current = true
+            setTab(nextId)
+            if (rootRef.current) {
+              var btn = rootRef.current.querySelector('#kt-r-tab-' + nextId)
+              if (btn && typeof btn.focus === 'function') btn.focus()
+            }
+          }
+        }
+
+        var autoStatus = (function () {
+          if (!data || !data.state || !data.state.global) return { text: '加载中…', dot: 'kt-r-dot-accent' }
+          var g = data.state.global
+          if (g.autoDelete) return { text: '全自动托管中', dot: 'kt-r-dot-warn' }
+          if (g.autoArchive) return { text: '自动归档已开启', dot: 'kt-r-dot-good' }
+          return { text: '纯手动模式', dot: 'kt-r-dot-accent' }
+        })()
+
+        var rootChildren = [
+          createElement('div', { key: 'topbar', className: 'kt-r-topbar' },
+            createElement('div', { className: 'kt-r-brand' },
+              createElement('span', { className: 'kt-r-brand-mark', 'aria-hidden': 'true' }, ktIcon('compress', 16)),
+              createElement('h2', { className: 'kt-r-title' }, '对话整理')),
+            createElement('span', { className: 'kt-r-status-pill', title: '当前自动整理状态' },
+              createElement('span', { className: 'kt-r-dot ' + autoStatus.dot, 'aria-hidden': 'true' }), autoStatus.text)),
+          createElement('div', {
+            key: 'tabs', ref: tabsBarRef, className: 'kt-r-tabs', role: 'tablist', 'aria-label': '对话整理分区', onKeyDown: onTabsKeyDown,
+          },
+            createElement('span', { ref: tabsIndRef, className: 'kt-r-tabs-ind', 'aria-hidden': 'true' }),
+            tabs.map(function (t) {
+              var selected = tab === t.id
+              var badgeNode = null
+              if (t.id === 'tidy' && tidyPendingCount > 0) badgeNode = createElement(KtCountPop, { value: tidyPendingCount, className: 'kt-r-tab-count', title: tidyPendingCount + ' 个候选待整理' }, tidyPendingCount > 999 ? '999+' : tidyPendingCount)
+              if (t.id === 'trash' && trashCount > 0) badgeNode = createElement(KtCountPop, { value: trashCount, className: 'kt-r-tab-count kt-r-tab-count-neutral', title: '回收站有 ' + trashCount + ' 个条目' }, trashCount > 999 ? '999+' : trashCount)
+              return createElement('button', {
+                key: t.id,
+                id: 'kt-r-tab-' + t.id,
+                type: 'button',
+                role: 'tab',
+                className: 'kt-r-tab',
+                'aria-selected': selected ? 'true' : 'false',
+                'aria-controls': 'kt-r-panel-' + t.id,
+                tabIndex: selected ? 0 : -1,
+                'data-kt-r-tab': t.id,
+                onClick: function () { setTab(t.id) },
+              }, ktIcon(t.icon, 14), createElement('span', null, t.label), badgeNode)
+            })),
+          loadError && !data ? createElement('div', { key: 'load-err', style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+            createElement(KtNotice, { kind: 'error', text: '读取整理数据失败：' + loadError }),
+            createElement('div', null, createElement(KtBtn, { size: 'sm', variant: 'outline', onClick: function () { void refresh(); void refreshCompact() } }, '重试'))) : null,
+          error ? createElement(KtNotice, { key: 'err', kind: 'error', text: error, onDismiss: function () { setError(null) } }) : null,
+          message ? createElement(KtNotice, { key: 'msg', kind: 'info', text: message.text, onDismiss: function () { setMessage(null) } }) : null,
+          createElement(KtTabStage, {
+            key: 'tab-stage',
+            activeKey: tab,
+            order: tabs.map(function (t) { return t.id }),
+            viaKeyboardRef: viaKeyboardRef,
+            renderPanel: function (keyName) {
+              if (keyName === 'tidy') return renderTidyTab()
+              if (keyName === 'trash') return renderTrashTab()
+              return renderCompactTab()
+            },
+          }),
+          createElement('div', { key: 'modals', style: { display: 'contents' } }, renderConfirmModal(), renderWsModal()),
+          toast && uiPrimitives && typeof uiPrimitives.Toast === 'function'
+            ? createElement(uiPrimitives.Toast, {
+                key: 'toast-' + toast.id,
+                text: toast.text,
+                tone: toast.kind === 'ok' ? 'success' : undefined,
+                icon: toast.kind === 'error' || toast.kind === 'warn' ? ktIcon('alert', 15) : undefined,
+                holdMs: toast.holdMs,
+                actions: toast.actionLabel ? [{
+                  label: toast.actionLabel,
+                  onClick: function () {
+                    var fn = toast.onAction
+                    setToast(null)
+                    if (typeof fn === 'function') void fn()
+                  },
+                }] : undefined,
+                onDone: function () {
+                  var id = toast.id
+                  setToast(function (cur) { return cur && cur.id === id ? null : cur })
+                },
+              })
+            : null,
+        ]
 
         return createElement(react.Fragment, null,
-          createElement('div', { className: 'kt-rewind-tidy', 'data-kt-rewind-tidy': '' }, children),
+          createElement('div', { ref: rootRef, className: 'kt-rewind-tidy', 'data-kt-rewind-tidy': '' }, rootChildren),
           createElement(GlobalDialogsHost, { onClose: closeGlobalDialog, onOpenSession: function (id) { runtime.openSession(id) } }))
       }
 

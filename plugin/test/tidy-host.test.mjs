@@ -451,4 +451,31 @@ describe('/kt-rewind tidy 命令与自动检查', () => {
     assert.equal(env.disposers.length, 1)
     env.disposers[0]()
   })
+
+  it('snapshot 附带真实会话标题映射、候选标题与会话统计（读取失败优雅降级）', async (t) => {
+    const env = await makeEnv(t)
+    await env.initState()
+    const titles = {
+      'session-old': '旧项目重构讨论',
+      'session-arch-old': '已归档的超长标题：'.repeat(8) + '结尾',
+      'session-protected': '受保护的核心会话',
+    }
+    const query = {
+      async readTitle(id) {
+        if (id === 'session-protected') throw new Error('index locked')
+        return titles[id] ?? ''
+      },
+    }
+    env.ctx.get = (name) => (name === 'sessionQuery' ? query : name === 'workspaceRegistry' ? env.registry : name === 'sessionPersistence' ? env.persistence : undefined)
+    const data = await env.snapshotData()
+    assert.equal(data.plan.archive.length, 1)
+    assert.equal(data.plan.archive[0].title, '旧项目重构讨论')
+    assert.equal(data.titles['session-old'], '旧项目重构讨论')
+    assert.match(data.titles['session-arch-old'], /结尾$/u)
+    assert.equal(data.titles['session-protected'], undefined)
+    assert.equal(data.stats.total, env.specs.length)
+    assert.equal(data.stats.archived, 2)
+    assert.equal(data.stats.pinned, 1)
+    assert.equal(data.stats.live, 1)
+  })
 })

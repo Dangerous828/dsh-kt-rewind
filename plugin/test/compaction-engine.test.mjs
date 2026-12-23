@@ -439,6 +439,49 @@ describe('设置 ops（tidyCall 转发）：compactSettingsGet / compactSettings
     assert.equal(noSettings.ok, false)
     assert.match(noSettings.error, /settings 服务不可用/u)
   })
+
+  it('保留要求文档在线读写、清空删除文件与交接偏好设置', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kt-preserve-doc-'))
+    t.after(() => fs.rm(dataDir, { recursive: true, force: true }))
+    const updates = []
+    const settings = { async update(ns, patch) { updates.push({ ns, patch }) } }
+    const app = await mountPlugin({ config: { dataDir }, services: { settings } })
+    t.after(() => app.dispose())
+    const remote = app.root.get('ktRewind')
+
+    const initial = JSON.parse((await remote.tidyCall(JSON.stringify({ op: 'compactSettingsGet' }))).json)
+    assert.equal(initial.preserveContent, '')
+    assert.equal(initial.preserveExists, false)
+    assert.equal(initial.handoffEnabled, true)
+    assert.equal(initial.handoffAutoOpen, true)
+
+    const text = '- 必须保留验收标准与端口 65185\n'
+    const saved = await remote.tidyCall(JSON.stringify({ op: 'preserveDocSet', content: text }))
+    assert.equal(saved.ok, true, saved.error)
+    const savedInfo = JSON.parse(saved.json)
+    assert.equal(savedInfo.preserveExists, true)
+    assert.equal(savedInfo.preserveContent, text)
+    assert.equal(await fs.readFile(path.join(dataDir, 'compaction-preserve.md'), 'utf8'), text)
+
+    const cleared = await remote.tidyCall(JSON.stringify({ op: 'preserveDocSet', content: '   \n  ' }))
+    assert.equal(cleared.ok, true)
+    assert.equal(JSON.parse(cleared.json).preserveExists, false)
+    await assert.rejects(fs.access(path.join(dataDir, 'compaction-preserve.md')))
+
+    const badType = await remote.tidyCall(JSON.stringify({ op: 'preserveDocSet', content: 123 }))
+    assert.equal(badType.ok, false)
+    const tooBig = await remote.tidyCall(JSON.stringify({ op: 'preserveDocSet', content: 'x'.repeat(129 * 1024) }))
+    assert.equal(tooBig.ok, false)
+    assert.match(tooBig.error, /128 KB/u)
+
+    const pref = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', handoffEnabled: false, handoffAutoOpen: false }))
+    assert.equal(pref.ok, true, pref.error)
+    assert.deepEqual(updates.at(-1), { ns: 'kt-rewind', patch: { handoffEnabled: false, handoffAutoOpen: false } })
+    assert.equal(JSON.parse(pref.json).handoffEnabled, false)
+    assert.equal(JSON.parse(pref.json).handoffAutoOpen, false)
+    const badPref = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', handoffEnabled: 'yes' }))
+    assert.equal(badPref.ok, false)
+  })
 })
 
 describe('触发百分比设置 op（compactSettingsSet.thresholdPercent）', () => {

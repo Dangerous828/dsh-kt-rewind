@@ -230,16 +230,91 @@ export function createTidyHost(deps) {
     const plan = planTidy({ state, now, sessions: inv.sessions })
     const trash = await trashPlan(state, now)
     const audit = await readTidyAudit(dataDirOf(), 30)
+    const titleIds = []
+    const pushId = (value) => {
+      if (typeof value === 'string' && value !== '' && titleIds.length < 180 && !titleIds.includes(value)) {
+        titleIds.push(value)
+      }
+    }
+    for (const item of plan.archive.slice(0, 60)) pushId(item.sessionId)
+    for (const item of plan.delete.slice(0, 60)) pushId(item.sessionId)
+    for (const item of trash.items.slice(0, 60)) pushId(item.sessionId)
+    for (const id of state.protectedSessionIds) pushId(id)
+    for (const entry of audit.slice(0, 30)) {
+      if (Array.isArray(entry?.items)) {
+        for (const item of entry.items.slice(0, 10)) pushId(item?.sessionId)
+      }
+    }
+    const titles = await readSessionTitles(titleIds, inv)
+    const withTitle = (item) => (item.title ? item : { ...item, title: titles[item.sessionId] || '' })
+    let archived = 0
+    let pinned = 0
+    let live = 0
+    for (const session of inv.sessions) {
+      if (session.archived === true) archived += 1
+      if (session.pinned === true) pinned += 1
+      if (session.live === true) live += 1
+    }
     return {
       state,
       workspaces: inv.workspaces,
-      plan,
-      trash: trash.items,
+      plan: {
+        ...plan,
+        archive: plan.archive.map(withTitle),
+        delete: plan.delete.map(withTitle),
+      },
+      trash: trash.items.map(withTitle),
       audit,
+      titles,
+      stats: {
+        total: inv.sessions.length,
+        active: Math.max(0, inv.sessions.length - archived),
+        archived,
+        pinned,
+        live,
+      },
       scanSource: inv.scanSource,
       goCliPath: inv.goCliPath,
       now,
     }
+  }
+
+  /** 批量读取会话标题（只查快照将展示的少量会话；任何失败都静默降级为空标题）。 */
+  async function readSessionTitles(ids, inv) {
+    const out = {}
+    const query = ctx.get('sessionQuery')
+    const list = Array.isArray(ids) ? ids : []
+    let cursor = 0
+    async function worker() {
+      while (cursor < list.length) {
+        const id = list[cursor++]
+        let title = ''
+        if (query && typeof query.readTitle === 'function') {
+          try {
+            const result = await query.readTitle(id)
+            if (typeof result === 'string') title = result
+            else if (result && typeof result.title === 'string') title = result.title
+          } catch {
+            title = ''
+          }
+        }
+        if (title === '') {
+          try {
+            const liveTitle = ctx.sessions?.get?.(id)?.header?.title
+            const snapTitle = inv?.snapshotsById?.get?.(id)?.header?.title
+            if (typeof liveTitle === 'string' && liveTitle !== '') title = liveTitle
+            else if (typeof snapTitle === 'string' && snapTitle !== '') title = snapTitle
+          } catch {
+            // 标题是辅助信息，读取失败留空
+          }
+        }
+        if (title !== '') out[id] = title
+      }
+    }
+    const workers = []
+    for (let i = 0; i < Math.min(8, list.length); i++) workers.push(worker())
+    await Promise.all(workers)
+    return out
   }
 
   async function snapshot() {

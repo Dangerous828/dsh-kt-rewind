@@ -94,7 +94,7 @@
 
 ### Remote 方法（均为 `{ ok, json?, error? }`，json 为 JSON 字符串）
 
-- `tidyGet()`：返回 `{ state, workspaces, plan, trash, audit, scanSource, now }`。`plan = { archive: Candidate[], delete: Candidate[], archiveBytes, deleteBytes }`；`Candidate = { sessionId, title, workspaceId, bytes, lastActivity, idleDays }`；`trash = [{ id, sessionId, title, bytes, trashedAt, expired, originalPath, workspaceId }]`。
+- `tidyGet()`：返回 `{ state, workspaces, plan, trash, audit, titles, stats, scanSource, now }`。`plan = { archive: Candidate[], delete: Candidate[], archiveBytes, deleteBytes, skipped }`；`Candidate = { sessionId, title, workspaceId, bytes, lastActivity, idleDays }`；`trash = [{ id, sessionId, title, bytes, trashedAt, expired, originalPath, workspaceId }]`。`title` 与 `titles`（`{ [sessionId]: title }`）通过 `sessionQuery.readTitle` 尽力补全（仅查询快照展示的候选/回收站/受保护/审计条目，单条失败或读取不到时回退 header title 或空串，不阻塞快照）；`stats = { total, active, archived, pinned, live }` 为会话库存计数。
 - `tidySavePolicy(policyJson)`：`{"global"?: Partial<Policy>, "workspaces"?: {id: Partial<Policy>}}`；返回更新后的 `{ state }`。
 - `tidyCall(opJson)`：`{op, …}`：
   - `protect` `{sessionId, protect: boolean}`
@@ -112,13 +112,17 @@
 ### 客户端入口
 
 - 右键菜单槽位 `sidebar.workspaces.session.menu.item`：交接… / 保护·取消保护 / 立即归档 / 移入回收站（危险操作弹确认）。
-- 设置页标签 `settings.section` id `kt-rewind-tidy`，label「对话整理」。
+- 设置页标签 `settings.section` id `kt-rewind-tidy`，label「对话整理」。面板内分 3 个子页签（`role="tablist"`，支持方向键切换与滑动指示器）：`智能压缩`（`data-kt-r-tab="compact"`）、`会话整理`（`tidy`）、`回收站`（`trash`，带回收站计数徽标）。
 - `dsh.client.inject` 增补 `@deepseek-ai/dsh-client-ui-workspace` 与 `@deepseek-ai/dsh-client-ui-settings`。
 
 ## 压缩接管设置（0.2.0）
 
 - 配置字段：`compactReplaceNative`（boolean，默认 false；volatile）。设置页「对话整理」通过既有 `tidyCall` 转发 op `compactSettingsGet` / `compactSettingsSet`（`{op:'compactSettingsSet', replaceNative:boolean}`）读写；写入走 DSH `settings.update('kt-rewind', {compactReplaceNative})`。
+- 设置页以两张单选卡（`role="radio"`，`data-kt-r-engine="native" | "kt"`）切换 `replaceNative`；另展示 `compactSettingsGet` 返回的 `activeEngines`（已挂载压缩钩子的引擎实例数）。
 - 用户保留要求文档：`<dataDir>/compaction-preserve.md`，每轮压缩读取追加在 `docs/compaction-guide.md` 之后。
+  - `compactSettingsGet` 返回 `{ replaceNative, thresholdPercent, preservePath, preserveExists, preserveContent, preserveTruncated, activeEngines, handoffEnabled, handoffAutoOpen }`；`preserveContent` 上限 64K 字符（超出时 `preserveTruncated: true` 并截断返回）。
+  - `preserveDocSet` `{ content: string }`：把自定义保留要求写入 `<dataDir>/compaction-preserve.md`（原子写入，上限 128 KB，超出返回结构化错误）；`content` 去空白后为空时删除该文件（即停用附加规则）；成功返回与 `compactSettingsGet` 相同的完整设置载荷。
+  - `compactSettingsSet` 同时支持可选布尔字段 `handoffEnabled`、`handoffAutoOpen`（经 `settings.update('kt-rewind', …)` 持久化并立即回显），返回完整设置载荷；失败返回 `{ ok: false, error }`，客户端保留原开关状态并提示。
 - 原生压缩接管：包装各 `BasicCompactionEngine.summarize(input, agent, signal)`；开关打开时走指南摘要（prefix 保持 `input.messages` + `tools` + `toolHistory`，末尾追加指南 user 消息），失败/不可用回退原生 `summarize`；关闭或卸载时还原。
 
 - 触发阈值：配置字段 `compactThresholdPercent`（0–99 整数，0=原生；1–99 时引擎 `config` getter 返回 `thresholdRatio=p/100, headroomTokens=12288, maxTokens=min(orig,8192), retainRatio=min(orig,p/200)`、去 `retainTokens`，`modelPolicies` 同步）。同一 `tidyCall` op `compactSettingsSet` 可带 `thresholdPercent`（也可与 `replaceNative` 同次）；`compactSettingsGet` 返回 `thresholdPercent`。

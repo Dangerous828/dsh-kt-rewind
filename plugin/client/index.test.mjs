@@ -263,3 +263,121 @@ test('formatBytesText / shortIdText / formatTimeText helpers', () => {
   assert.equal(core.formatTimeText(0), '—')
   assert.match(core.formatTimeText(Date.UTC(2026, 11, 22, 0, 30)), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/u)
 })
+
+test('settings pure helpers: presets, policy validation, threshold parsing and effect copy', () => {
+  assert.equal(core.TIDY_PRESETS.length, 3)
+  assert.equal(core.matchTidyPreset(core.TIDY_PRESETS[0].policy), 'balanced')
+  assert.equal(core.matchTidyPreset({ ...core.TIDY_PRESETS[0].policy, archiveAfterDays: 21 }), 'custom')
+  assert.equal(core.matchTidyPreset(null), 'custom')
+
+  const ok = core.validateTidyPolicyDraft({
+    archiveAfterDays: '14', deleteAfterDays: '45', trashRetentionDays: 7, checkIntervalMinutes: '30', autoArchive: true, autoDelete: false,
+  })
+  assert.equal(ok.ok, true)
+  assert.deepEqual(ok.policy, {
+    archiveAfterDays: 14, deleteAfterDays: 45, trashRetentionDays: 7, checkIntervalMinutes: 30, autoArchive: true, autoDelete: false,
+  })
+
+  const emptyDraft = core.validateTidyPolicyDraft({
+    archiveAfterDays: '', deleteAfterDays: '0', trashRetentionDays: '3.5', checkIntervalMinutes: '2000', autoArchive: true, autoDelete: false,
+  })
+  assert.equal(emptyDraft.ok, false)
+  assert.deepEqual(Object.keys(emptyDraft.errors).sort(), ['archiveAfterDays', 'checkIntervalMinutes', 'deleteAfterDays', 'trashRetentionDays'])
+  assert.equal(core.isSamePolicy(core.TIDY_PRESETS[0].policy, { ...core.TIDY_PRESETS[0].policy }), true)
+  assert.equal(core.isSamePolicy(core.TIDY_PRESETS[0].policy, core.TIDY_PRESETS[1].policy), false)
+
+  assert.deepEqual(core.parseCompactThreshold(''), { ok: true, percent: 0 })
+  assert.deepEqual(core.parseCompactThreshold(' 50 '), { ok: true, percent: 50 })
+  assert.deepEqual(core.parseCompactThreshold('0'), { ok: true, percent: 0 })
+  assert.equal(core.parseCompactThreshold('100').ok, false)
+  assert.equal(core.parseCompactThreshold('-1').ok, false)
+  assert.equal(core.parseCompactThreshold('4.5').ok, false)
+
+  assert.equal(core.compactThresholdMeta(0).isNative, true)
+  assert.equal(core.compactThresholdMeta(0).sliderValue, 80)
+  assert.equal(core.compactThresholdMeta(35).tone, 'warn')
+  assert.equal(core.compactThresholdMeta(50).tone, 'good')
+  assert.equal(core.compactThresholdMeta(75).sliderValue, 75)
+  assert.equal(core.compactThresholdMeta(99).sliderValue, 95)
+
+  assert.match(core.describeTidyEffect(core.TIDY_PRESETS[1].policy), /自动物理删除/)
+  assert.match(core.describeTidyEffect(core.TIDY_PRESETS[0].policy), /手动确认/)
+  assert.match(core.describeTidyEffect(core.TIDY_PRESETS[2].policy), /不会自动/)
+})
+
+test('settings pure helpers: diffs, effective workspace policy, trash remaining days, titles and audit text', () => {
+  const base = core.TIDY_PRESETS[0].policy
+  const diffs = core.diffPolicyFields({ archiveAfterDays: 14, autoArchive: true, trashRetentionDays: 10 }, base)
+  assert.deepEqual(diffs.map((d) => d.key), ['archiveAfterDays', 'trashRetentionDays'])
+
+  const state = {
+    global: base,
+    workspaces: { 'ws-1': { archiveAfterDays: 7, trashRetentionDays: 3 } },
+  }
+  const eff = core.effectivePolicyFor(state, 'ws-1')
+  assert.equal(eff.archiveAfterDays, 7)
+  assert.equal(eff.trashRetentionDays, 3)
+  assert.equal(eff.deleteAfterDays, 30)
+
+  const now = 1700000000000
+  const DAY = 86400000
+  const fresh = core.trashDaysLeft({ trashedAt: now - 0.5 * DAY, workspaceId: 'ws-1' }, state, now)
+  assert.equal(fresh.expired, false)
+  assert.equal(fresh.daysLeft, 3)
+  const expired = core.trashDaysLeft({ trashedAt: now - 5 * DAY, workspaceId: 'ws-1', expired: true }, state, now)
+  assert.equal(expired.expired, true)
+  assert.equal(expired.daysLeft, 0)
+
+  assert.equal(core.formatRelativeTimeText(now - 5000, now), '刚刚')
+  assert.equal(core.formatRelativeTimeText(now - 5 * 60000, now), '5 分钟前')
+  assert.equal(core.formatRelativeTimeText(now - 3 * 3600000, now), '3 小时前')
+  assert.equal(core.formatRelativeTimeText(now - 2 * DAY, now), '2 天前')
+
+  assert.equal(core.sessionDisplayTitle({ sessionId: 'session-abcdef123456', title: '' }, {}), '对话 · abcdef12…')
+  assert.equal(core.sessionDisplayTitle({ sessionId: 'session-abcdef123456', title: ' 真实标题 ' }, {}), ' 真实标题 ')
+  assert.equal(core.sessionDisplayTitle({ sessionId: 's1', title: '' }, { s1: '映射标题' }), '映射标题')
+
+  const audit = core.describeAuditEntry({
+    at: now - 3 * 60000, action: 'trash-batch', actor: 'auto', count: 3, bytes: 2048,
+    items: [{ sessionId: 's1', title: '' }, { sessionId: 's2' }],
+  }, { s1: '前端联调会话' }, now)
+  assert.equal(audit.title, '将 3 个对话移入回收站')
+  assert.equal(audit.preview, '前端联调会话 等')
+  assert.equal(audit.tone, 'warn')
+  assert.equal(audit.actorLabel, '自动巡检')
+  assert.equal(audit.timeText, '3 分钟前')
+
+  const policyAudit = core.describeAuditEntry({ at: now, action: 'policy', workspaceOverrides: 2 }, {})
+  assert.equal(policyAudit.preview, '含 2 个工作区独立规则')
+  assert.equal(core.describeAuditEntry({ action: 'purge', count: 2 }, {}).tone, 'danger')
+})
+
+test('tabSwitchDirection returns direction from tab order and handles edge cases', () => {
+  const order = ['compact', 'tidy', 'trash']
+  assert.equal(core.tabSwitchDirection('compact', 'tidy', order), 1)
+  assert.equal(core.tabSwitchDirection('compact', 'trash', order), 1)
+  assert.equal(core.tabSwitchDirection('trash', 'compact', order), -1)
+  assert.equal(core.tabSwitchDirection('tidy', 'compact', order), -1)
+  assert.equal(core.tabSwitchDirection('tidy', 'tidy', order), 1)
+  assert.equal(core.tabSwitchDirection('unknown', 'tidy', order), 1)
+})
+
+test('handoff option label helpers never duplicate id or bake （当前） into labels', () => {
+  assert.deepEqual(core.presetOptionParts({ id: 'squad', name: '小队模式' }), { label: '小队模式', sub: 'squad' })
+  assert.deepEqual(core.presetOptionParts({ id: 'squad', name: 'squad' }), { label: 'squad', sub: '' })
+  assert.deepEqual(core.presetOptionParts({ id: 'custom' }), { label: 'custom', sub: '' })
+  assert.deepEqual(core.modelOptionParts({ id: 'subq-savant-1.4-free', name: 'subq-savant-1.4-free' }), { label: 'subq-savant-1.4-free', sub: '' })
+  assert.deepEqual(core.modelOptionParts({ id: 'm1', name: 'Flash 2.1' }), { label: 'Flash 2.1', sub: 'm1' })
+  assert.equal(core.effortLabelText({ id: 'max', name: 'max' }), 'max')
+  assert.equal(core.effortLabelText({ id: 'high', name: 'High' }), 'High')
+  assert.equal(core.effortLabelText({ id: 'low' }), 'low')
+})
+
+test('pickInitialEffort always picks a valid chip from options', () => {
+  const list = [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }, { id: 'max', name: 'Max' }]
+  assert.equal(core.pickInitialEffort(list, 'max', 'low'), 'max')
+  assert.equal(core.pickInitialEffort(list, '', 'low'), 'low')
+  assert.equal(core.pickInitialEffort(list, '', ''), 'high')
+  assert.equal(core.pickInitialEffort(list, 'missing', 'also-missing'), 'high')
+  assert.equal(core.pickInitialEffort([], '', ''), '')
+})
