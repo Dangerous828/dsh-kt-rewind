@@ -185,6 +185,23 @@ export function planRewindBeforeMessage(events, surfaceNodes, targetSeq) {
 }
 
 /**
+ * 规划「重试本轮回答」：移除目标真实用户消息本身及其后全部 surface 节点（供随后原内容重发）。
+ * @param {readonly {type: string, seq: number, data?: any}[]} events - 会话事件日志。
+ * @param {readonly number[]} surfaceNodes - 当前 surface 节点 seq 列表。
+ * @param {number} targetSeq - 目标真实用户消息 seq。
+ * @returns {any} 规划结果。
+ */
+export function planRetryTurn(events, surfaceNodes, targetSeq) {
+  const plan = planRewind(events, surfaceNodes, targetSeq)
+  if (!plan.ok) return plan
+  const target = indexEvents(events).get(targetSeq)
+  const notReal = guardRealUserMessage(target, targetSeq, '重试本轮回答')
+  if (notReal !== null) return notReal
+  return plan
+}
+
+
+/**
  * 规划"回退到此消息"（保留目标消息）：目标 user/assistant 节点保留，
  * 只移除它之后的全部 surface 节点；目标已是最后一条时返回 EMPTY_RANGE。
  * @param {readonly {type: string, seq: number}[]} events - 会话事件日志。

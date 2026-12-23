@@ -584,15 +584,16 @@ export function createHandoffHost(deps) {
       const bgEvents = live !== undefined ? eventsOf(live) : source.events
       const bgSeqs = currentSurfaceSeqs(bgEvents)
       const bgKey = keyForSurfaceSeqs(bgSeqs)
-      // 非阻塞后台预热底稿：失败静默，绝不影响选项返回
+      // 非阻塞后台预热底稿（默认关闭，仅 handoffPrebuild 显式开启时运行）：失败静默，绝不影响选项返回
       try {
-        if (transcriptFromEvents(bgEvents, { surfaceSeqs: bgSeqs }).trim() !== '') {
+        if (getLive()?.handoffDialogPrebuild === true && transcriptFromEvents(bgEvents, { surfaceSeqs: bgSeqs }).trim() !== '') {
           const bgSource = { title: source.title, events: bgEvents }
           draftManager.ensure({
             sessionId: id,
             key: bgKey,
             generate: (signal) => buildBase({ source: bgSource, sessionId: id, signal, timeoutMs: PREBUILD_TIMEOUT_MS }),
             background: true,
+            switchKey: 'handoffDialogPrebuild',
           })
         }
       } catch { /* 静默 */ }
@@ -642,6 +643,7 @@ export function createHandoffHost(deps) {
   /** turn/end 后的防抖后台预写（每 session 6s，触发时按 live surface 精确匹配 key）。 */
   function scheduleTurnEndPrebuild(session) {
     try {
+      if (getLive()?.handoffPrebuild !== true) return
       if (hostDisposed || !session || session.id === undefined || session.id === null) return
       if (session.header?.origin === 'subagent' || session.header?.origin === 'side') return
       const id = String(session.id)

@@ -126,6 +126,7 @@ const OP_PARAM = param('opJson', stringSchema)
 
 const LIST_CHECKPOINTS_DESCRIPTOR = descriptor('listCheckpoints', [SESSION_ID_PARAM], 'CheckpointList', checkpointListSchema)
 const REWIND_TO_DESCRIPTOR = descriptor('rewindTo', [SESSION_ID_PARAM, SEQ_PARAM], 'RewindResult', rewindResultSchema)
+const RETRY_TURN_DESCRIPTOR = descriptor('retryTurn', [SESSION_ID_PARAM, SEQ_PARAM], 'RewindResult', rewindResultSchema)
 const DELETE_MESSAGE_DESCRIPTOR = descriptor('deleteMessage', [SESSION_ID_PARAM, SEQ_PARAM], 'RewindResult', rewindResultSchema)
 const DELETE_TURN_DESCRIPTOR = descriptor('deleteTurn', [SESSION_ID_PARAM, SEQ_PARAM], 'RewindResult', rewindResultSchema)
 const WITHDRAW_MESSAGE_DESCRIPTOR = descriptor('withdrawMessage', [SESSION_ID_PARAM, SEQ_PARAM], 'RewindResult', rewindResultSchema)
@@ -141,6 +142,7 @@ const TIDY_CALL_DESCRIPTOR = descriptor('tidyCall', [OP_PARAM], 'JsonResult', js
 export const REWIND_INVOCATIONS = Object.freeze([
   LIST_CHECKPOINTS_DESCRIPTOR,
   REWIND_TO_DESCRIPTOR,
+  RETRY_TURN_DESCRIPTOR,
   DELETE_MESSAGE_DESCRIPTOR,
   DELETE_TURN_DESCRIPTOR,
   WITHDRAW_MESSAGE_DESCRIPTOR,

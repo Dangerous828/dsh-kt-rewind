@@ -21,9 +21,9 @@ import {
 const SESSION_ID = 'session-under-test'
 
 describe('lib/wire.mjs 与 typert.host.mjs 契约', () => {
-  it('12 个描述符 id/service/namespace/参数 wire 名/strict codec 符合契约', () => {
+  it('13 个描述符 id/service/namespace/参数 wire 名/strict codec 符合契约', () => {
     assert.deepEqual(REWIND_INVOCATIONS.map(item => item.method), [
-      'listCheckpoints', 'rewindTo', 'deleteMessage', 'deleteTurn', 'withdrawMessage', 'undo',
+      'listCheckpoints', 'rewindTo', 'retryTurn', 'deleteMessage', 'deleteTurn', 'withdrawMessage', 'undo',
       'handoffSession', 'handoffOptions', 'handoffSessionWithOptions', 'tidyGet', 'tidySavePolicy', 'tidyCall',
     ])
     for (const item of REWIND_INVOCATIONS) {
@@ -277,6 +277,68 @@ describe('ktRewind 宿主 Remote 服务', () => {
     // 命令路径仍可用（确认门在 slash 命令侧）
     const cmd = await executeCommand(app.root, app.agent, '/kt-rewind list')
     assert.equal(cmd.kind, 'success')
+    await app.dispose()
+  })
+})
+
+describe('retryTurn Remote', () => {
+  function fakeSessionController(app, calls) {
+    return {
+      async prompt(request) {
+        calls.push(request)
+        app.session.append('user/message', {
+          id: 'retry-' + calls.length + '-' + Math.random().toString(36).slice(2),
+          role: 'user',
+          content: request.content.filter(b => b.type === 'text'),
+          source: { kind: 'user' },
+        }, { surfaceOp: 'append' })
+        return { accepted: true }
+      },
+    }
+  }
+
+  it('重试本轮：移除该用户消息及其后回复/工具/后续轮，用原内容重新 prompt，且支持 undo 恢复归档', async () => {
+    const app = await mountPlugin({})
+    runTurn(app.session, { turn: 1, includeSystem: true, userText: '更早的问题', assistantText: '更早的回答' })
+    const t2 = runTurn(app.session, { turn: 2, userText: '要重试的问题', assistantText: '旧回答' })
+    runTurn(app.session, { turn: 3, userText: '后续问题', assistantText: '后续回答' })
+    await waitForRecords(app.records, SESSION_ID, 3)
+    const calls = []
+    app.root.provide('sessionController', fakeSessionController(app, calls))
+    const remote = app.root.get('ktRewind')
+    const r = await remote.retryTurn(SESSION_ID, t2.userEvent.seq)
+    assert.equal(r.ok, true, r.error)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].content[0].type, 'text')
+    assert.equal(calls[0].content[0].text, '要重试的问题')
+    const texts = derivedTexts(app.session).join('\n')
+    assert.ok(texts.includes('更早的问题') && texts.includes('更早的回答'), '重试点之前的对话保留')
+    assert.ok(!texts.includes('旧回答') && !texts.includes('后续回答') && !texts.includes('后续问题'), '该轮回复与后续轮已从上下文移除')
+    const userTextCount = derivedTexts(app.session).filter(t => t === '要重试的问题').length
+    assert.equal(userTextCount, 1, '重发后的用户消息只出现一次，不重复堆气泡')
+
+    // 旧回答已归档，且尚未产生新的 surface replace，可以立即 undo 恢复
+    const u = await remote.undo(SESSION_ID)
+    assert.equal(u.ok, true, u.error)
+    const afterUndo = derivedTexts(app.session).join('\n')
+    assert.ok(afterUndo.includes('旧回答'), 'undo 恢复被归档的旧回答')
+    await app.dispose()
+  })
+
+  it('预检失败不删除任何内容：非用户目标、缺少 sessionController 服务时均安全拒绝', async () => {
+    const app = await mountPlugin({})
+    const t1 = runTurn(app.session, { turn: 1, includeSystem: true, userText: '保留我', assistantText: '保留回答' })
+    await waitForRecords(app.records, SESSION_ID, 1)
+    const remote = app.root.get('ktRewind')
+    const noCtl = await remote.retryTurn(SESSION_ID, t1.userEvent.seq)
+    assert.equal(noCtl.ok, false)
+    assert.match(noCtl.error, /sessionController/)
+    assert.ok(derivedTexts(app.session).join('\n').includes('保留回答'))
+
+    app.root.provide('sessionController', fakeSessionController(app, []))
+    const onAssistant = await remote.retryTurn(SESSION_ID, t1.assistantEvent.seq)
+    assert.equal(onAssistant.ok, false)
+    assert.ok(derivedTexts(app.session).join('\n').includes('保留回答'))
     await app.dispose()
   })
 })

@@ -54,6 +54,7 @@ function buildKtRewindSettingsSchema(mark) {
       .step(1)
       .default(DEFAULTS.HANDOFF_MAX_BYTES)),
     handoffAutoOpen: mark(z.boolean().default(DEFAULTS.HANDOFF_AUTO_OPEN)),
+    handoffDialogPrebuild: mark(z.boolean().default(DEFAULTS.HANDOFF_DIALOG_PREBUILD)),
     tidyArchiveAfterDays: mark(z.number()
       .min(LIMITS.MIN_TIDY_DAYS)
       .max(LIMITS.MAX_TIDY_DAYS)
@@ -118,6 +119,7 @@ export function validateKtRewindSettings(value) {
     throw new Error(`kt-rewind settings: handoffMaxBytes must be an integer in [${LIMITS.MIN_HANDOFF_MAX_BYTES}, ${LIMITS.MAX_HANDOFF_MAX_BYTES}]`)
   }
   if (typeof value.handoffAutoOpen !== 'boolean') throw new Error('kt-rewind settings: handoffAutoOpen must be a boolean')
+  if (typeof value.handoffDialogPrebuild !== 'boolean') throw new Error('kt-rewind settings: handoffDialogPrebuild must be a boolean')
   for (const key of ['tidyArchiveAfterDays', 'tidyDeleteAfterDays', 'tidyTrashRetentionDays']) {
     if (!Number.isInteger(value[key]) || value[key] < LIMITS.MIN_TIDY_DAYS || value[key] > LIMITS.MAX_TIDY_DAYS) {
       throw new Error(`kt-rewind settings: ${key} must be an integer in [${LIMITS.MIN_TIDY_DAYS}, ${LIMITS.MAX_TIDY_DAYS}]`)

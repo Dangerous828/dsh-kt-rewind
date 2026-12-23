@@ -92,7 +92,7 @@ export function createHandoffDraftManager({
     return { status: 'idle' }
   }
 
-  function ensure({ sessionId, key, generate, background = false }) {
+  function ensure({ sessionId, key, generate, background = false, switchKey = 'handoffPrebuild'}) {
     if (disposed) return { started: false, status: 'idle', reason: 'disposed' }
     const s = stateOf(sessionId)
     if (s.ready && s.ready.key === key) return { started: false, status: 'ready' }
@@ -101,7 +101,7 @@ export function createHandoffDraftManager({
     if (background) {
       let live
       try { live = typeof getLive === 'function' ? getLive() : undefined } catch { live = undefined }
-      if (live?.handoffPrebuild === false) return { started: false, status: status(sessionId, key), reason: 'disabled' }
+      if (switchKey === 'handoffDialogPrebuild' ? live?.handoffDialogPrebuild !== true : live?.handoffPrebuild === false) return { started: false, status: status(sessionId, key), reason: 'disabled' }
       if (s.failCount >= maxConsecutiveFailures) return { started: false, status: status(sessionId, key), reason: 'max-failures' }
       let bgInflight = 0
       for (const item of states.values()) {

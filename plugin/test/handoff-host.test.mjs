@@ -269,8 +269,52 @@ describe('交接底稿预写命中与失效', () => {
     assert.match(h.llm.calls[3].options.messages[0].content[0].text, /新增的第二轮用户要求/u)
   })
 
-  it('handoffOptions 触发后台预写并返回 draft，tidyCall handoffDraftStatus 可查状态，surface replace 作废草稿', async (t) => {
+  it('默认 handoffPrebuild=false：打开弹窗与 turn/end 均不做后台预写，提交时现场写一次且结果复用', async (t) => {
     const h = await makeHarness(t)
+    runTurn(h.app.session, { turn: 1, userText: '省 token 默认策略验证', assistantText: '第一轮回复' })
+    const remote = h.app.root.get('ktRewind')
+    const streams = () => h.llm.calls.filter(call => call.kind === 'stream').length
+
+    const optRes = await remote.handoffOptions('session-under-test')
+    assert.equal(optRes.ok, true, optRes.error)
+    const info = JSON.parse(optRes.json)
+    assert.equal(info.draft?.status, 'idle')
+    h.app.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    await new Promise(r => setTimeout(r, 20))
+    assert.equal(streams(), 0, '默认后台不调用模型预写')
+
+    const r1 = await remote.handoffSession('session-under-test', '第一次任务')
+    assert.equal(r1.ok, true, r1.error)
+    assert.equal(streams(), 1, '提交时现场生成一次摘要')
+
+    const r2 = await remote.handoffSession('session-under-test', '第二次不同重点')
+    assert.equal(r2.ok, true, r2.error)
+    assert.equal(streams(), 1, '同段可见对话未变化时复用已生成结果，不额外消耗 token')
+    assert.match(promptRequest(h.sessionController, 1).content[0].text, /第二次不同重点/u)
+  })
+
+  it('handoffDialogPrebuild=true 独立控制弹窗预写（handoffPrebuild=false 时也生效），提交复用预写结果不重复调模型', async (t) => {
+    const h = await makeHarness(t, { config: { handoffDialogPrebuild: true, handoffPrebuild: false, tidyAutoArchive: false, tidyAutoDelete: false } })
+    runTurn(h.app.session, { turn: 1, userText: '弹窗独立预写验证', assistantText: '已完成第一步' })
+    const remote = h.app.root.get('ktRewind')
+    const optRes = await remote.handoffOptions('session-under-test')
+    const info = JSON.parse(optRes.json)
+    assert.ok(['preparing', 'ready'].includes(info.draft?.status), JSON.stringify(info.draft))
+    let status = info.draft.status
+    for (let i = 0; i < 50 && status !== 'ready'; i += 1) {
+      await new Promise(r => setTimeout(r, 5))
+      const poll = await remote.tidyCall(JSON.stringify({ op: 'handoffDraftStatus', sessionId: 'session-under-test' }))
+      status = JSON.parse(poll.json).status
+    }
+    assert.equal(status, 'ready')
+    const beforeStreams = h.llm.calls.filter(c => c.kind === 'stream').length
+    const r = await remote.handoffSession('session-under-test', '用预写结果直接交接')
+    assert.equal(r.ok, true, r.error)
+    assert.equal(h.llm.calls.filter(c => c.kind === 'stream').length, beforeStreams, '提交命中预写底稿，不再调模型')
+  })
+
+  it('同时开启 handoffPrebuild 与 handoffDialogPrebuild 时 handoffOptions 触发后台预写并返回 draft，tidyCall handoffDraftStatus 可查状态，surface replace 作废草稿', async (t) => {
+    const h = await makeHarness(t, { config: { handoffPrebuild: true, handoffDialogPrebuild: true, tidyAutoArchive: false, tidyAutoDelete: false } })
     runTurn(h.app.session, { turn: 1, userText: '实时会话的任务', assistantText: '做到一半' })
     const remote = h.app.root.get('ktRewind')
     const optRes = await remote.handoffOptions('session-under-test')
@@ -296,8 +340,8 @@ describe('交接底稿预写命中与失效', () => {
     assert.equal(JSON.parse(after.json).status, 'idle')
   })
 
-  it('turn/end 防抖预写：连续触发重置计时器，origin 为 subagent 不预写', async (t) => {
-    const h = await makeHarness(t, { config: { tidyAutoArchive: false, tidyAutoDelete: false } })
+  it('turn/end 防抖预写（handoffPrebuild=true）：连续触发重置计时器，origin 为 subagent 不预写', async (t) => {
+    const h = await makeHarness(t, { config: { handoffPrebuild: true, tidyAutoArchive: false, tidyAutoDelete: false } })
     t.mock.timers.enable({ apis: ['setTimeout'] })
     runTurn(h.app.session, { turn: 1, userText: '防抖预写目标', assistantText: '第一轮结果' })
     t.mock.timers.tick(3000)
@@ -311,7 +355,7 @@ describe('交接底稿预写命中与失效', () => {
 
     // subagent / side 来源由 scheduleTurnEndPrebuild 入口直接过滤
     const { createHandoffHost } = await import('../lib/handoff-host.mjs')
-    const isolated = createHandoffHost({ ctx: h.app.root, getLive: () => ({}), warn: () => {} })
+    const isolated = createHandoffHost({ ctx: h.app.root, getLive: () => ({ handoffPrebuild: true }), warn: () => {} })
     const subSession = { id: 'sub-x', header: { origin: 'subagent' }, snapshotEvents: () => h.app.session.snapshotEvents() }
     const sideSession = { id: 'side-x', header: { origin: 'side' }, snapshotEvents: () => h.app.session.snapshotEvents() }
     isolated.scheduleTurnEndPrebuild(subSession)

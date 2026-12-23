@@ -560,6 +560,13 @@ describe('设置 ops（tidyCall 转发）：compactSettingsGet / compactSettings
     assert.equal(JSON.parse(pref.json).handoffAutoOpen, false)
     const badPref = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', handoffEnabled: 'yes' }))
     assert.equal(badPref.ok, false)
+    assert.equal(JSON.parse(pref.json).handoffDialogPrebuild, false)
+    const dlgOn = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', handoffDialogPrebuild: true }))
+    assert.equal(dlgOn.ok, true, dlgOn.error)
+    assert.equal(JSON.parse(dlgOn.json).handoffDialogPrebuild, true)
+    assert.deepEqual(updates.at(-1), { ns: 'kt-rewind', patch: { handoffDialogPrebuild: true } })
+    const dlgBad = await remote.tidyCall(JSON.stringify({ op: 'compactSettingsSet', handoffDialogPrebuild: 'yes' }))
+    assert.equal(dlgBad.ok, false)
   })
 })
 

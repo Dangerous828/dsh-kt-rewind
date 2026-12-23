@@ -85,6 +85,7 @@ test('client plugin registers marker node, overlay, actions and mounts ktRewind 
     assert.deepEqual(calls.mounts[0].descriptors.map((item) => item.namespace + '/' + item.method), [
       'ktRewind/listCheckpoints',
       'ktRewind/rewindTo',
+      'ktRewind/retryTurn',
       'ktRewind/deleteMessage',
       'ktRewind/deleteTurn',
       'ktRewind/withdrawMessage',

@@ -34,6 +34,10 @@ export const HANDOFF_TOOL_NAME = 'kt_handoff'
 export const REWIND_MARKER_TEXT =
   '此前的对话已在此处回退；被移除的消息不再属于当前上下文，请不要复述或引用它们。'
 
+/** 重试本轮回答的 replace 标记文本（前缀同时供前端分隔条识别显示文案）。 */
+export const RETRY_MARKER_TEXT =
+  '本轮已重试：此处之前的一次模型回复与工具过程已被移除，请根据紧随其后的用户问题重新作答，不要复述旧回复。'
+
 /** 确认通道取值。 */
 export const CONFIRM_CHANNELS = Object.freeze({
   AUTO: 'auto',
@@ -77,7 +81,8 @@ export const DEFAULTS = Object.freeze({
   COMPACT_RULE_BUDGET_TOKENS: 16000,
   COMPACT_SUMMARY_BATCH_TOKENS: 80000,
   PRECOMPACT_BACKGROUND: true,
-  HANDOFF_PREBUILD: true,
+  HANDOFF_PREBUILD: false,
+  HANDOFF_DIALOG_PREBUILD: false,
   TOOL_PRUNE_KEEP_TOKENS: 15000,
   TOOL_PRUNE_MIN_PRUNE_TOKENS: 8000,
 })

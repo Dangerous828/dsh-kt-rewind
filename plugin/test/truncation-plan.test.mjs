@@ -9,6 +9,7 @@ import {
   planDeleteTurn,
   planRewind,
   planRewindAfterMessage,
+  planRetryTurn,
   planTruncation,
   seqsForStorage,
 } from '../lib/truncation-plan.mjs'
@@ -353,5 +354,30 @@ describe('planRewindAfterMessage 工具调用完整性（多调用 / snake_case�
     const missingOne = planRewindAfterMessage(events, [0, 1, 2, 3, 5], 2)
     assert.equal(missingOne.ok, false)
     assert.equal(missingOne.error.code, 'TOOL_RESULT_MISSING')
+  })
+})
+
+describe('planRetryTurn', () => {
+  it('从目标真实用户消息起替换到 surface 末尾（含该用户消息与后续轮次）', () => {
+    const { events, surface } = fixture()
+    const userSeq = 4
+    const plan = planRetryTurn(events, surface, userSeq)
+    assert.equal(plan.ok, true)
+    assert.equal(plan.startSeq, userSeq)
+    assert.equal(plan.endSeq, surface[surface.length - 1])
+    assert.deepEqual(plan.shadowedSeqs, surface.filter(seq => seq >= userSeq))
+  })
+
+  it('拒绝非真实用户消息（注入的上下文消息）与 assistant 目标、已遮蔽目标', () => {
+    const events = [
+      { seq: 0, type: 'system/message', data: {} },
+      { seq: 1, type: 'user/message', data: { text: 'ctx', source: { kind: 'plugin:context' } } },
+      { seq: 2, type: 'assistant/message', data: { text: 'a' } },
+    ]
+    const nonReal = planRetryTurn(events, [0, 1, 2], 1)
+    assert.equal(nonReal.ok, false)
+    assert.equal(nonReal.error.code, 'TARGET_NOT_REAL_USER_MESSAGE')
+    const assistant = planRetryTurn(events, [0, 1, 2], 2)
+    assert.equal(assistant.ok, false)
   })
 })

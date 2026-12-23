@@ -186,7 +186,7 @@ test('marker definition matches replace marker events and builds a chat view nod
 test('remote descriptors expose the ktRewind service methods', () => {
   const names = core.REWIND_INVOCATIONS.map((item) => item.method)
   assert.deepEqual(names, [
-    'listCheckpoints', 'rewindTo', 'deleteMessage', 'deleteTurn', 'withdrawMessage', 'undo',
+    'listCheckpoints', 'rewindTo', 'retryTurn', 'deleteMessage', 'deleteTurn', 'withdrawMessage', 'undo',
     'handoffSession', 'handoffOptions', 'handoffSessionWithOptions', 'tidyGet', 'tidySavePolicy', 'tidyCall',
   ])
   for (const item of core.REWIND_INVOCATIONS) {
@@ -753,4 +753,27 @@ test('mergeHandoffImages 按指纹去重并在超限时保留已有图片', () =
   assert.equal(customCap.images.length, 1)
   assert.equal(customCap.images[0].id, 'x')
   assert.equal(customCap.error, '最多只能添加 1 张图片')
+})
+
+test('toolStatusPillInfo 胶囊标签与小圆点状态按可用数/异常数正确切换', () => {
+  assert.equal(core.toolStatusPillInfo(null).label, '工具现状')
+  assert.equal(core.toolStatusPillInfo({ mcpActiveCount: 3, mcpErrorCount: 0 }).label, '工具现状 3')
+  assert.equal(core.toolStatusPillInfo({ mcpActiveCount: 3, mcpErrorCount: 0 }).dotKind, 'active')
+  assert.equal(core.toolStatusPillInfo({ mcpActiveCount: 1, mcpErrorCount: 1 }).dotKind, 'error')
+})
+test('toolServerStatusText 行状态文案优先区分挂载中/失败/已收回/可用/未挂载', () => {
+  assert.equal(core.toolServerStatusText({ mountedStatus: 'mounting' }).text, '挂载中')
+  assert.equal(core.toolServerStatusText({ mountedStatus: 'error' }).text, '挂载失败')
+  assert.equal(core.toolServerStatusText({ sessionDenied: true, activeForSession: false }).text, '本会话已收回')
+  assert.equal(core.toolServerStatusText({ activeForSession: true, mountedStatus: 'connected' }).text, '本会话可用')
+  assert.equal(core.toolServerStatusText({ mode: 'auto', activeForSession: false }).text, '未挂载')
+})
+
+test('computeOverlayStackBottom 默认放在锚点上方 8px，存在更高兄弟横幅时自动抬升到其上方', () => {
+  // vh=800, anchorTop=600 -> 默认 bottom = 208
+  assert.equal(core.computeOverlayStackBottom(600, [], 800), 208)
+  // 忽略高度为 0 的占位兄弟（我们的旧 slot 包壳）
+  assert.equal(core.computeOverlayStackBottom(600, [{ top: 590, bottom: 590, height: 0, width: 600 }], 800), 208)
+  // 兄弟横幅 bottom=540, top=500 -> 新 bottom 应在 (800 - (500-8)) = 308
+  assert.equal(core.computeOverlayStackBottom(600, [{ top: 500, bottom: 540, height: 40, width: 600 }], 800), 308)
 })

@@ -494,6 +494,7 @@
   var REWIND_INVOCATIONS = Object.freeze([
     descriptor('listCheckpoints', [SESSION_ID_PARAM], 'CheckpointList', parseCheckpointList),
     descriptor('rewindTo', [SESSION_ID_PARAM, SEQ_PARAM], 'RewindResult', parseRewindResult),
+    descriptor('retryTurn', [SESSION_ID_PARAM, SEQ_PARAM], 'RewindResult', parseRewindResult),
     descriptor('deleteMessage', [SESSION_ID_PARAM, SEQ_PARAM], 'RewindResult', parseRewindResult),
     descriptor('deleteTurn', [SESSION_ID_PARAM, SEQ_PARAM], 'RewindResult', parseRewindResult),
     descriptor('withdrawMessage', [SESSION_ID_PARAM, SEQ_PARAM], 'RewindResult', parseRewindResult),
@@ -1219,6 +1220,39 @@
     return { images: merged }
   }
 
+  function toolStatusPillInfo(data) {
+    if (!data || typeof data !== 'object') {
+      return { label: '工具现状', dotKind: 'idle', title: '查看当前对话可用的工具与 MCP 状态' }
+    }
+    const active = typeof data.mcpActiveCount === 'number' ? data.mcpActiveCount : 0
+    const errors = typeof data.mcpErrorCount === 'number' ? data.mcpErrorCount : 0
+    if (errors > 0) return { label: active > 0 ? '工具现状 ' + active : '工具现状', dotKind: 'error', title: '有 MCP 挂载异常，点击查看详情' }
+    if (active > 0) return { label: '工具现状 ' + active, dotKind: 'active', title: '当前对话可用 ' + active + ' 个 MCP，点击查看或收回' }
+    return { label: '工具现状', dotKind: 'idle', title: '当前对话未挂载 MCP，点击查看工具现状' }
+  }
+
+  function toolServerStatusText(row) {
+    const r = row || {}
+    if (r.mountedStatus === 'mounting' || r.mountedStatus === 'loading') return { text: '挂载中', tone: 'warn' }
+    if (r.mountedStatus === 'error') return { text: '挂载失败', tone: 'danger' }
+    if (r.sessionDenied) return { text: '本会话已收回', tone: 'muted' }
+    if (r.activeForSession) return { text: '本会话可用', tone: 'ok' }
+    return { text: r.mode === 'auto' ? '未挂载' : '未启用', tone: 'muted' }
+  }
+
+  function computeOverlayStackBottom(anchorTop, siblingRects, viewportHeight) {
+    const base = Math.max(8, viewportHeight - (anchorTop - 8))
+    let bottom = base
+    const list = Array.isArray(siblingRects) ? siblingRects : []
+    for (const r of list) {
+      if (!r || !(r.height >= 4) || !(r.width >= 4)) continue
+      if (r.top <= anchorTop + 4 && r.bottom >= anchorTop - 360) {
+        bottom = Math.max(bottom, viewportHeight - (r.top - 8))
+      }
+    }
+    return Math.round(bottom)
+  }
+
   var core = Object.freeze({
     PACKAGE: PACKAGE,
     PROJECTION_KEY: PROJECTION_KEY,
@@ -1277,6 +1311,9 @@
     chunkTitleRequests: chunkTitleRequests,
     describeAuditEntry: describeAuditEntry,
     formatTokenCount: formatTokenCount,
+    computeOverlayStackBottom: computeOverlayStackBottom,
+    toolStatusPillInfo: toolStatusPillInfo,
+    toolServerStatusText: toolServerStatusText,
     contextGuardBannerItems: contextGuardBannerItems,
     contextGuardStatusItems: contextGuardStatusItems,
     contextGuardStatusActions: contextGuardStatusActions,
@@ -1865,7 +1902,7 @@
         var range = isFiniteNumber(data.startSeq) && isFiniteNumber(data.endSeq)
           ? '原消息 #' + data.startSeq + '–#' + data.endSeq
           : undefined
-        var label = typeof data.text === 'string' && data.text.indexOf('已撤销压缩') === 0 ? '已撤销压缩' : '已回退到此处'
+        var label = typeof data.text === 'string' && data.text.indexOf('本轮已重试') === 0 ? '已重试本轮回答' : (typeof data.text === 'string' && data.text.indexOf('已撤销压缩') === 0 ? '已撤销压缩' : '已回退到此处')
         return createElement('div', {
           role: 'separator',
           'aria-label': label,
@@ -2170,6 +2207,12 @@
           confirm: '确认删除整轮',
           danger: true,
         },
+        'retry-turn': {
+          title: '重试本轮回答',
+          desc: '将移除这条用户消息及其后的模型回复、思考过程与工具调用记录（若其后还有其它对话轮次也会一并移除），并用原问题重新让模型回答。被移除内容会先归档，可撤销恢复。',
+          confirm: '确认重试',
+          danger: false,
+        },
         rewind: {
           title: '回退到此',
           desc: '保留这条消息及其之前的对话，只移除它之后的对话（从模型可见上下文与界面隐藏）。',
@@ -2183,6 +2226,7 @@
         'delete-turn': ['M4.67 14 1.8 11.13c-.67-.67-.67-1.67 0-2.27l6.4-6.4c.67-.67 1.67-.67 2.27 0l3.73 3.73c.67.67.67 1.67 0 2.27L8.67 14', 'M14.67 14H4.67', 'M3.33 7.33l6 6'],
         delete: ['M2.8 4.4h10.4', 'M6.1 4.4V3.1h3.8v1.3', 'M4.5 4.4l.5 8.2h6l.5-8.2', 'M6.7 6.8v3.7', 'M9.3 6.8v3.7'],
         rewind: ['M3.6 3.2v9.6', 'M13 4.1 7.2 8l5.8 3.9z'],
+        'retry-turn': ['M13.7 5.4A5.4 5.4 0 1 0 13.7 10.6', 'M14.2 2.4v3.4h-3.4'],
       }
 
       function renderActionIcon(action) {
@@ -2277,6 +2321,7 @@
             return current ? { action: current.action, seq: current.seq, preview: current.preview, localText: current.localText, pending: true, error: null } : current
           })
           Promise.resolve().then(function () {
+            if (action === 'retry-turn') return props.retryTurn(targetSeq)
             if (action === 'withdraw') return props.withdrawMessage(targetSeq)
             if (action === 'delete') return props.deleteMessage(targetSeq)
             if (action === 'delete-turn') return props.deleteTurn(targetSeq)
@@ -2293,6 +2338,10 @@
             var value = outcome.value || {}
             var affected = isFiniteNumber(value.affected) ? value.affected : undefined
             setDialog(null)
+            if (action === 'retry-turn') {
+              showToast('ok', '已重试本轮回答，正在重新生成…')
+              return
+            }
             if (action === 'withdraw') {
               var text = typeof value.text === 'string' ? value.text : localText
               var refill = props.refillDraft(text)
@@ -2322,8 +2371,8 @@
         var actions = variant === 'assistant'
           ? [['delete', '删除单条'], ['rewind', '回退到此']]
           : isLastUserMessage
-            ? [['withdraw', '撤回重发'], ['delete-turn', '删除整轮'], ['delete', '删除单条'], ['rewind', '回退到此']]
-            : [['delete-turn', '删除整轮'], ['delete', '删除单条'], ['rewind', '回退到此']]
+            ? [['retry-turn', '重试本轮回答'], ['withdraw', '撤回重发'], ['delete-turn', '删除整轮'], ['delete', '删除单条'], ['rewind', '回退到此']]
+            : [['retry-turn', '重试本轮回答'], ['delete-turn', '删除整轮'], ['delete', '删除单条'], ['rewind', '回退到此']]
 
         var actionRow = createElement('span', { className: 'kt-rewind-actions', 'data-kt-rewind-actions': variant },
           actions.map(function (entry) {
@@ -2437,9 +2486,24 @@
         return { ok: true, data: {} }
       }
 
+      function waitForRuntimeCall(timeoutMs) {
+        if (typeof runtime.call === 'function') return Promise.resolve(runtime.call)
+        var limit = typeof timeoutMs === 'number' ? timeoutMs : 12000
+        var started = Date.now()
+        return new Promise(function (resolve, reject) {
+          function tick() {
+            if (typeof runtime.call === 'function') { resolve(runtime.call); return }
+            if (Date.now() - started >= limit) { reject(new Error('远程服务尚未就绪，请稍后再试')); return }
+            setTimeout(tick, 150)
+          }
+          setTimeout(tick, 150)
+        })
+      }
+
       function callTidy(method, args) {
-        if (typeof runtime.call !== 'function') return Promise.reject(new Error('remote.ktRewind 未挂载'))
-        return Promise.resolve().then(function () { return runtime.call(method, args) })
+        return waitForRuntimeCall(12000).then(function (fn) {
+          return Promise.resolve().then(function () { return fn(method, args) })
+        })
       }
 
       function contextGuardGetSnapshot(sessionId) {
@@ -2485,6 +2549,50 @@
         var actionGateRef = useRef(null)
         if (!actionGateRef.current) actionGateRef.current = createRequestGate()
         var busyRef = useRef(null)
+        var rootRef = useRef(null)
+        var posPair = useState(null)
+        var bannerPos = posPair[0]
+        var setBannerPos = posPair[1]
+
+        useEffect(function () {
+          function measure() {
+            try {
+              if (typeof document === 'undefined') return
+              var host = document.querySelector('[data-composer-overlay]')
+              if (!host) return
+              var anchorTop = host.getBoundingClientRect().top
+              var cardRect = host.parentElement ? host.parentElement.getBoundingClientRect() : host.getBoundingClientRect()
+              var vh = window.innerHeight || 800
+              var vw = window.innerWidth || 1200
+              var rects = []
+              var kids = typeof host.querySelectorAll === 'function' ? host.querySelectorAll('*') : []
+              var limit = Math.min(kids.length, 600)
+              for (var i = 0; i < limit; i++) {
+                var kid = kids[i]
+                if (!kid) continue
+                if (rootRef.current && (kid === rootRef.current || (typeof kid.contains === 'function' && kid.contains(rootRef.current)))) continue
+                var r = kid.getBoundingClientRect()
+                if (r.height < 12 || r.width < 180) continue
+                rects.push(r)
+              }
+              var bottomPx = computeOverlayStackBottom(anchorTop, rects, vh)
+              var w = Math.min(680, Math.max(280, cardRect.width - 24))
+              var left = cardRect.left + Math.max(12, (cardRect.width - w) / 2)
+              if (left + w > vw - 8) left = Math.max(8, vw - w - 8)
+              var next = { left: Math.round(left), width: Math.round(w), bottom: bottomPx }
+              setBannerPos(function (prev) {
+                return prev && prev.left === next.left && prev.width === next.width && prev.bottom === next.bottom ? prev : next
+              })
+            } catch { /* 测量失败沿用默认位置 */ }
+          }
+          measure()
+          window.addEventListener('resize', measure)
+          var t = setInterval(measure, 2500)
+          return function () {
+            window.removeEventListener('resize', measure)
+            clearInterval(t)
+          }
+        }, [data, err, busy, dismissed])
 
         useEffect(function () {
           var cancelled = false
@@ -2509,13 +2617,9 @@
                 dataSessionRef.current = reqSession
                 setData(out.data)
                 setErr(null)
-              } else {
-                setErr(out.error || '刷新状态失败，请稍后重试')
               }
-            }, function (caught) {
+            }, function () {
               inFlight = false
-              if (cancelled || !contextGuardResponseCurrent(token, refreshGateRef.current, reqSession, sessionRef.current)) return
-              setErr(formatRemoteError(caught) || '刷新状态失败，请稍后重试')
             })
           }
           void refresh()
@@ -2579,7 +2683,7 @@
 
         function bannerRowStyle(isError) {
           return {
-            background: 'var(--kt-r-bg-card)',
+            background: 'var(--kt-r-bg-card, #232326)',
             border: '1px solid ' + (isError ? 'var(--kt-r-danger-border)' : 'var(--kt-r-border-strong)'),
             borderRadius: '11px',
             boxShadow: 'var(--kt-r-pop-shadow)',
@@ -2623,7 +2727,7 @@
             style: {
               padding: '8px 12px',
               borderRadius: '10px',
-              background: 'var(--kt-r-danger-bg)',
+              background: 'var(--kt-r-bg-card, #232326)',
               border: '1px solid var(--kt-r-danger-border)',
               color: 'var(--kt-r-danger)',
               fontSize: '12px',
@@ -2742,23 +2846,252 @@
               : null))
         })
 
-        return createElement('div', {
+        var outer = createElement('div', {
+          ref: rootRef,
           className: 'kt-rewind-cg-banner',
           'data-kt-cg-banner': '',
           style: {
-            position: 'absolute',
-            bottom: 'calc(100% + 8px)',
-            left: 0,
-            right: 0,
-            width: '100%',
-            maxWidth: '680px',
-            margin: '0 auto',
-            zIndex: 40,
+            position: 'fixed',
+            bottom: (bannerPos ? bannerPos.bottom : 120) + 'px',
+            left: bannerPos ? bannerPos.left + 'px' : 'auto',
+            right: bannerPos ? 'auto' : '0',
+            width: bannerPos ? bannerPos.width + 'px' : '680px',
+            maxWidth: 'calc(100vw - 24px)',
+            zIndex: 45,
             display: 'flex',
             flexDirection: 'column',
             gap: '8px',
           },
         }, children)
+        return createPortal && typeof document !== 'undefined' && document.body ? createPortal(outer, document.body) : outer
+      }
+
+      // --- 底部 dock「工具现状」胶囊控制器：查看本会话工具/MCP，收回误放行的 MCP。 ---
+      function toolStatusCallOp(body, sessionId) {
+        const op = Object.assign({}, body)
+        if (sessionId !== undefined && sessionId !== null && sessionId !== '') op.sessionId = String(sessionId)
+        return callTidy('tidyCall', [JSON.stringify(op)]).then(function (raw) {
+          return parseTidyInner(raw)
+        }, function (caught) {
+          return { ok: false, error: formatRemoteError(caught) }
+        })
+      }
+
+      function ToolStatusPill(props) {
+        const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
+        const [open, setOpen] = useState(false)
+        const [data, setData] = useState(null)
+        const [busyKey, setBusyKey] = useState(null)
+        const [err, setErr] = useState(null)
+        const [pos, setPos] = useState(null)
+        const btnRef = useRef(null)
+        const panelRef = useRef(null)
+        const inflightRef = useRef(false)
+        const sessionRef = useRef(sessionId)
+        sessionRef.current = sessionId
+
+        useEffect(function () {
+          let cancelled = false
+          let timer = null
+          function scheduleNext() {
+            if (cancelled) return
+            timer = setTimeout(refresh, open ? 3500 : 8000)
+          }
+          function refresh() {
+            if (cancelled || inflightRef.current) { scheduleNext(); return }
+            inflightRef.current = true
+            const reqSid = sessionId
+            toolStatusCallOp({ op: 'toolStatusGet' }, reqSid).then(function (out) {
+              inflightRef.current = false
+              if (cancelled || reqSid !== sessionRef.current) return
+              if (out.ok && out.data) setData(out.data)
+              scheduleNext()
+            }, function () {
+              inflightRef.current = false
+              scheduleNext()
+            })
+          }
+          refresh()
+          return function () {
+            cancelled = true
+            if (timer) clearTimeout(timer)
+          }
+        }, [sessionId, open])
+
+        useEffect(function () {
+          if (!open) return undefined
+          function onDocDown(ev) {
+            const t = ev.target
+            if (btnRef.current && typeof btnRef.current.contains === 'function' && btnRef.current.contains(t)) return
+            if (panelRef.current && typeof panelRef.current.contains === 'function' && panelRef.current.contains(t)) return
+            setOpen(false)
+          }
+          function onKeyDown(ev) { if (ev.key === 'Escape') setOpen(false) }
+          document.addEventListener('mousedown', onDocDown)
+          document.addEventListener('keydown', onKeyDown)
+          return function () {
+            document.removeEventListener('mousedown', onDocDown)
+            document.removeEventListener('keydown', onKeyDown)
+          }
+        }, [open])
+
+        function toggleOpen() {
+          if (open) { setOpen(false); return }
+          try {
+            const r = btnRef.current.getBoundingClientRect()
+            const vw = typeof window !== 'undefined' ? window.innerWidth : 1200
+            const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+            const left = Math.max(12, Math.min(r.left, vw - 412))
+            setPos({ left: left, bottom: Math.max(60, vh - r.top + 6) })
+          } catch { setPos({ left: 12, bottom: 80 }) }
+          setOpen(true)
+          setErr(null)
+          toolStatusCallOp({ op: 'toolStatusGet' }, sessionId).then(function (out) {
+            if (out.ok && out.data) setData(out.data)
+          })
+        }
+
+        function runAction(serverName, enabled) {
+          if (busyKey) return
+          const key = serverName + ':' + enabled
+          setBusyKey(key)
+          setErr(null)
+          toolStatusCallOp({ op: 'toolStatusSetServer', server: serverName, enabled: enabled }, sessionId).then(function (out) {
+            setBusyKey(null)
+            if (out.ok && out.data) { setData(out.data); setErr(null) }
+            else setErr(out.error || '操作失败，请稍后重试')
+          })
+        }
+
+        const info = toolStatusPillInfo(data)
+        const dotColor = info.dotKind === 'error' ? 'var(--kt-r-danger, #d64545)' : info.dotKind === 'active' ? 'var(--kt-r-accent, #4c7ef3)' : 'var(--dsw-alias-label-quaternary, #9aa0a6)'
+        const pillButton = createElement('button', {
+          ref: btnRef,
+          type: 'button',
+          className: 'kt-tool-status-pill',
+          'data-kt-tool-status': '',
+          'aria-haspopup': 'dialog',
+          'aria-expanded': open,
+          'aria-label': info.title,
+          title: info.title,
+          onClick: toggleOpen,
+          style: {
+            boxSizing: 'border-box',
+            borderRadius: 'var(--dsw-radius-sm, 6px)',
+            color: 'var(--dsw-alias-label-tertiary, #8a8f98)',
+            font: 'inherit',
+            fontVariantNumeric: 'tabular-nums',
+            lineHeight: 'inherit',
+            whiteSpace: 'nowrap',
+            background: open ? 'var(--dsw-alias-bg-hover, rgba(127,127,127,0.12))' : 'transparent',
+            border: 'none',
+            alignItems: 'center',
+            gap: '5px',
+            padding: '1px 8px',
+            display: 'inline-flex',
+            cursor: 'pointer',
+          },
+        },
+          createElement('span', { style: { display: 'inline-flex', alignItems: 'center' } }, ktIcon('sliders', 13)),
+          createElement('span', null, info.label),
+          createElement('span', { 'aria-hidden': 'true', style: { width: '6px', height: '6px', borderRadius: '50%', background: dotColor, display: 'inline-block', flex: 'none' } }),
+        )
+
+        if (!open || !pos) return pillButton
+
+        const toneColor = function (tone) {
+          if (tone === 'ok') return 'var(--kt-r-accent, #3aa76d)'
+          if (tone === 'warn') return 'var(--kt-r-warn, #c98a1a)'
+          if (tone === 'danger') return 'var(--kt-r-danger, #d64545)'
+          return 'var(--dsw-alias-label-tertiary, #8a8f98)'
+        }
+
+        const rows = data && Array.isArray(data.servers) ? data.servers : []
+        const listNodes = []
+        rows.forEach(function (row) {
+          const st = toolServerStatusText(row)
+          const modeLabel = row.mode === 'auto' ? '按需' : row.mode === 'keep' ? '全局' : row.mode === 'ask' ? '确认' : row.mode === 'external' ? '外部' : ''
+          const meta = (row.activeForSession
+            ? '可用 ' + (row.toolCount || 0) + ' / 共 ' + (row.knownToolCount || row.toolCount || 0) + ' 个工具'
+            : '共 ' + (row.knownToolCount || 0) + ' 个工具') + (modeLabel ? ' · ' + modeLabel : '')
+          const actions = []
+          if (row.activeForSession || row.mountedStatus === 'mounting') {
+            actions.push(createElement(KtBtn, {
+              key: 'off', size: 'sm', variant: 'outline', disabled: busyKey !== null,
+              title: '从当前对话收回该 MCP 的工具（可随时恢复）',
+              onClick: function () { runAction(row.serverName, false) },
+            }, busyKey === row.serverName + ':false' ? '处理中…' : '收回'))
+          } else {
+            actions.push(createElement(KtBtn, {
+              key: 'on', size: 'sm', variant: 'ghost', disabled: busyKey !== null,
+              title: '为当前对话开启该 MCP',
+              onClick: function () { runAction(row.serverName, true) },
+            }, busyKey === row.serverName + ':true' ? '处理中…' : '开启'))
+          }
+          listNodes.push(createElement('div', {
+            key: row.serverName,
+            'data-kt-tool-server': row.serverName,
+            style: {
+              display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px',
+              padding: '8px 0', borderBottom: '1px solid var(--kt-r-border, rgba(127,127,127,0.16))',
+            },
+          },
+            createElement('div', { style: { minWidth: 0, flex: '1 1 auto' } },
+              createElement('div', { style: { fontWeight: 500, color: 'var(--kt-r-text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                row.displayName || row.serverName,
+                row.displayName && row.displayName !== row.serverName
+                  ? createElement('span', { style: { fontWeight: 400, color: 'var(--dsw-alias-label-tertiary, #8a8f98)', marginLeft: '6px', fontSize: '11px' } }, row.serverName)
+                  : null),
+              createElement('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary, #8a8f98)', marginTop: '2px' } }, meta),
+              row.mountError
+                ? createElement('div', { style: { fontSize: '11px', color: 'var(--kt-r-danger, #d64545)', marginTop: '2px', wordBreak: 'break-all' } }, String(row.mountError).slice(0, 160))
+                : null),
+            createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flex: 'none' } },
+              createElement('span', { style: { fontSize: '11px', color: toneColor(st.tone) } }, st.text),
+              actions)))
+        })
+
+        const panel = createElement('div', {
+          ref: panelRef,
+          role: 'dialog',
+          'aria-label': '对话工具现状',
+          'data-kt-tool-status-panel': '',
+          style: {
+            position: 'fixed', left: pos.left + 'px', bottom: pos.bottom + 'px', width: '400px', maxWidth: 'calc(100vw - 24px)',
+            maxHeight: 'min(520px, calc(100vh - 120px))', display: 'flex', flexDirection: 'column', zIndex: 1200,
+            background: 'var(--kt-r-bg-card, #232326)', border: '1px solid var(--kt-r-border-strong, rgba(127,127,127,0.3))',
+            borderRadius: '12px', boxShadow: 'var(--kt-r-pop-shadow, 0 10px 30px rgba(0,0,0,0.25))',
+            padding: '12px', color: 'var(--kt-r-text)', fontSize: '12px', lineHeight: '18px',
+          },
+        },
+          createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
+            createElement('span', { style: { fontWeight: 600 } }, '对话工具现状'),
+            createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '4px' } },
+              createElement('button', {
+                type: 'button', 'aria-label': '刷新工具状态', title: '刷新', onClick: function () {
+                  toolStatusCallOp({ op: 'toolStatusGet' }, sessionId).then(function (out) { if (out.ok && out.data) setData(out.data) })
+                },
+                style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', padding: '3px 5px', borderRadius: '5px', display: 'inline-flex' },
+              }, ktIcon('refresh', 13)),
+              createElement('button', {
+                type: 'button', 'aria-label': '关闭工具现状面板', onClick: function () { setOpen(false) },
+                style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', padding: '3px 5px', borderRadius: '5px', fontSize: '14px', lineHeight: '14px' },
+              }, '×'))),
+          createElement('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary, #8a8f98)', marginTop: '2px' } },
+            data
+              ? ('可见工具 ' + data.totalTools + ' 个 · MCP 可用 ' + data.mcpActiveCount + '/' + data.mcpTotalCount + ' 个 · 收回只影响当前对话')
+              : '正在读取工具状态…'),
+          err
+            ? createElement('div', { role: 'alert', style: { marginTop: '8px', padding: '6px 8px', borderRadius: '7px', background: 'var(--kt-r-danger-bg, rgba(214,69,69,0.12))', color: 'var(--kt-r-danger, #d64545)', fontSize: '11px', display: 'flex', justifyContent: 'space-between', gap: '8px' } },
+                createElement('span', null, err),
+                createElement('button', { type: 'button', onClick: function () { setErr(null) }, style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: '11px' } }, '知道了'))
+            : null,
+          createElement('div', { style: { overflowY: 'auto', marginTop: '6px' } },
+            rows.length === 0 ? createElement('div', { style: { color: 'var(--dsw-alias-label-tertiary, #8a8f98)', padding: '14px 0', textAlign: 'center' } }, data ? '当前配置中没有 MCP 服务器' : '加载中…') : listNodes))
+
+        return createElement('span', { style: { display: 'contents' } },
+          pillButton,
+          createPortal && typeof document !== 'undefined' && document.body ? createPortal(panel, document.body) : panel)
       }
 
       // --- 自定义下拉选择器（select-only combobox + portal 浮层，不被弹窗滚动区裁切）。---
@@ -3559,7 +3892,7 @@
           createElement('div', { className: 'kt-h-field' },
             createElement('div', { className: 'kt-h-label-row' },
               createElement('label', { htmlFor: 'kt-h-focus-textarea', style: { fontSize: '12.5px', fontWeight: 600, color: 'var(--kt-r-text-strong)' } }, '下一段重点（可选）'),
-              createElement('span', { className: 'kt-h-label-meta' }, focus.length > 0 ? (focus.length + ' 字' + (draftStatus === 'ready' ? ' · 摘要已预写' : '')) : (draftStatus === 'ready' ? '摘要已预写 · 生成更快' : draftStatus === 'preparing' ? '后台正在预写摘要…' : '不填则由摘要自动接续'))),
+              createElement('span', { className: 'kt-h-label-meta' }, focus.length > 0 ? (focus.length + ' 字' + (draftStatus === 'ready' ? ' · 摘要可复用' : '')) : (draftStatus === 'ready' ? '摘要已就绪 · 直接复用' : draftStatus === 'preparing' ? '正在生成摘要…' : '不填则由摘要自动接续'))),
             createElement('div', { className: 'kt-h-suggest-row' },
               suggestions.map(function (s) {
                 return createElement('button', {
@@ -5129,7 +5462,7 @@
               var out = parseTidyInner(raw)
               if (!out.ok) { setCompactCfg(function (prev) { if (!prev) return prev; var copy = Object.assign({}, prev); copy[key] = previousVal; return copy }); setError(out.error); notify(out.error, { kind: 'error' }); return }
               applyCompactPayload(out.data)
-              var labels = { handoffEnabled: '对话交接', handoffAutoOpen: '交接后自动打开' }
+              var labels = { handoffEnabled: '对话交接', handoffAutoOpen: '交接后自动打开', handoffDialogPrebuild: '打开弹窗预写摘要' }
               notify('已' + (next ? '开启' : '关闭') + (labels[key] || '设置'), { kind: 'ok' })
             }, function (caught) { setCompactCfg(function (prev) { if (!prev) return prev; var copy = Object.assign({}, prev); copy[key] = previousVal; return copy }); setError(formatRemoteError(caught)); notify(formatRemoteError(caught), { kind: 'error' }) })
           })
@@ -5743,6 +6076,14 @@
                   checked: compactCfg.handoffAutoOpen !== false,
                   disabled: isPending('handoffAutoOpen'),
                   onChange: function (next) { toggleCompactFlag('handoffAutoOpen', next) },
+                }),
+                createElement(KtSwitchRow, {
+                  fieldKey: 'handoffDialogPrebuild',
+                  label: '打开交接弹窗时预写摘要',
+                  description: '开启后一打开弹窗就在后台算摘要，取消交接也会花掉这次预写的 token；关闭则只在点「生成并打开」时写一次',
+                  checked: compactCfg.handoffDialogPrebuild === true,
+                  disabled: isPending('handoffDialogPrebuild'),
+                  onChange: function (next) { toggleCompactFlag('handoffDialogPrebuild', next) },
                 })))
           )
         }
@@ -6437,6 +6778,14 @@
             inject: function () { return { openSession: openSessionById } },
           }, VisibilityHost)
         })
+        ctx.slots.inject('conversation.composer.dock', function () {
+          return ctx.slots.register({
+            name: 'conversation.composer.dock',
+            id: 'kt-tool-status',
+            order: 5,
+            inject: function (sessionId) { return { sessionId: sessionId ? String(sessionId) : '' } },
+          }, ToolStatusPill)
+        })
 
         var mounted = false
         try {
@@ -6456,10 +6805,18 @@
             })
           }
           runtime.call = call
+          try {
+            if (scope && typeof scope.effect === 'function') {
+              scope.effect(function () {
+                return function () { if (runtime.call === call) runtime.call = null }
+              }, 'kt-rewind.remote-call-cleanup')
+            }
+          } catch { /* noop */ }
           function makeInject(sessionId, variant) {
             return {
               variant: variant,
               rewindTo: function (seq) { return call('rewindTo', [sessionId, seq]) },
+              retryTurn: function (seq) { return call('retryTurn', [sessionId, seq]) },
               deleteMessage: function (seq) { return call('deleteMessage', [sessionId, seq]) },
               deleteTurn: function (seq) { return call('deleteTurn', [sessionId, seq]) },
               withdrawMessage: function (seq) { return call('withdrawMessage', [sessionId, seq]) },

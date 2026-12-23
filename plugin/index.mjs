@@ -36,6 +36,7 @@ import {
   RECALL_TOOL_NAME,
   SETTINGS_NS,
   REWIND_MARKER_TEXT,
+  RETRY_MARKER_TEXT,
 } from './lib/constants.mjs'
 import { badConfig, messageOf, registryUnavailable } from './lib/errors.mjs'
 import { ktRewindDomainSpec } from './lib/domain.mjs'
@@ -46,7 +47,7 @@ import {
   planShortNumbers,
   previewOfUserMessage,
 } from './lib/checkpoints.mjs'
-import { isLastRealUserMessage, planDelete, planDeleteTurn, planRewindAfterMessage, planRewindBeforeMessage, seqsForStorage } from './lib/truncation-plan.mjs'
+import { isLastRealUserMessage, planDelete, planDeleteTurn, planRewindAfterMessage, planRewindBeforeMessage, seqsForStorage, planRetryTurn } from './lib/truncation-plan.mjs'
 import { busyReason, confirmRewind } from './lib/gate.mjs'
 import { ktRewindProjectionDefinition } from './lib/projection.mjs'
 import {
@@ -67,6 +68,7 @@ import { pruneOldToolResults } from './lib/tool-prune.mjs'
 import { truncateChars } from './lib/handoff.mjs'
 import { createTidyHost } from './lib/tidy-host.mjs'
 import { createContextGuard } from './lib/context-guard.mjs'
+import { createToolStatusController } from './lib/tool-status.mjs'
 import { checkHostCompatibility, readHostDshVersion } from './lib/compat.mjs'
 
 export const name = PLUGIN_NAME
@@ -146,6 +148,7 @@ export function resolveConfig(config = {}) {
     handoffEnabled: readConfigField(raw.handoffEnabled) ?? DEFAULTS.HANDOFF_ENABLED,
     handoffMaxBytes: readConfigField(raw.handoffMaxBytes) ?? DEFAULTS.HANDOFF_MAX_BYTES,
     handoffAutoOpen: readConfigField(raw.handoffAutoOpen) ?? DEFAULTS.HANDOFF_AUTO_OPEN,
+    handoffDialogPrebuild: readConfigField(raw.handoffDialogPrebuild) ?? DEFAULTS.HANDOFF_DIALOG_PREBUILD,
     tidyArchiveAfterDays: readConfigField(raw.tidyArchiveAfterDays) ?? DEFAULTS.TIDY_ARCHIVE_AFTER_DAYS,
     tidyDeleteAfterDays: readConfigField(raw.tidyDeleteAfterDays) ?? DEFAULTS.TIDY_DELETE_AFTER_DAYS,
     tidyTrashRetentionDays: readConfigField(raw.tidyTrashRetentionDays) ?? DEFAULTS.TIDY_TRASH_RETENTION_DAYS,
@@ -231,6 +234,8 @@ export async function apply(ctx, config = {}) {
   } catch (error) {
     warn(`context-guard init failed: ${messageOf(error)}`)
   }
+  const toolStatus = createToolStatusController({ ctx, getContextGuard: () => contextGuard })
+  ctx.effect(() => () => toolStatus.dispose(), 'kt-rewind.tool-status.dispose')
   /**
    * @param {{sessionId?: unknown}} [op] - contextGuardGet 入参。
    * @returns {{ok: true, json: string} | {ok: false, error: string}}
@@ -1142,6 +1147,7 @@ export async function apply(ctx, config = {}) {
       activeEngines: compactionOverride.count(),
       handoffEnabled: patch.handoffEnabled !== undefined ? patch.handoffEnabled : live.handoffEnabled !== false,
       handoffAutoOpen: patch.handoffAutoOpen !== undefined ? patch.handoffAutoOpen : live.handoffAutoOpen !== false,
+      handoffDialogPrebuild: patch.handoffDialogPrebuild !== undefined ? patch.handoffDialogPrebuild : live.handoffDialogPrebuild === true,
     }
   }
 
@@ -1208,7 +1214,7 @@ export async function apply(ctx, config = {}) {
       fields.compactThresholdPercent = percent
       echo.thresholdPercent = percent
     }
-    for (const key of ['handoffEnabled', 'handoffAutoOpen']) {
+    for (const key of ['handoffEnabled', 'handoffAutoOpen', 'handoffDialogPrebuild']) {
       if (patch?.[key] !== undefined) {
         if (typeof patch[key] !== 'boolean') return { ok: false, error: `${key} 必须是布尔值` }
         fields[key] = patch[key]
@@ -1506,6 +1512,54 @@ export async function apply(ctx, config = {}) {
         return { ok: true, affected: result.affected, text: `已回退到此消息（保留该消息，移除其后 ${result.affected} 条）` }
       })
     },
+    async retryTurn(sessionId, seq) {
+      return withRemoteSession(sessionId, async (session) => {
+        const controller = ctx.get('sessionController')
+        if (!controller || typeof controller.prompt !== 'function') {
+          return { ok: false, error: 'sessionController 服务不可用，无法重新提问（未做任何改动）' }
+        }
+        const busyBefore = busyReason(sessionEvents(session))
+        if (busyBefore !== null) return { ok: false, error: `会话正忙（${busyBefore}），请等待当前生成/工具调用结束后再重试` }
+        if (!Number.isInteger(seq)) return { ok: false, error: `目标 seq 必须是整数（收到 ${String(seq)}）` }
+        const targetEvent = sessionEvents(session).find(e => e.seq === seq)
+        if (!targetEvent || targetEvent.type !== 'user/message' || targetEvent.data?.source?.kind !== 'user') {
+          return { ok: false, error: '只能对当前可见的真实用户消息执行重试本轮回答' }
+        }
+        const rawBlocks = Array.isArray(targetEvent.data?.content) ? targetEvent.data.content : []
+        const promptContent = [
+          ...rawBlocks.filter(b => b?.type === 'text' && typeof b.text === 'string' && b.text.trim() !== '').map(b => ({ type: 'text', text: b.text })),
+          ...rawBlocks.filter(b => b?.type === 'image' && b.attachment).map(b => ({ type: 'image', attachment: b.attachment })),
+        ]
+        if (promptContent.length === 0) return { ok: false, error: '这条用户消息没有可重发的文本或图片内容（未做任何改动）' }
+
+        let checkpointShort
+        try {
+          const rows = await recordsFor(session)
+          checkpointShort = rows.find(row => row.seq === seq)?.short ?? [...rows].reverse().find(row => row.seq < seq)?.short
+        } catch { checkpointShort = undefined }
+
+        const prep = await schedule(async () => {
+          const busyAgain = busyReason(sessionEvents(session))
+          if (busyAgain !== null) return { ok: false, error: `会话正忙（${busyAgain}），未执行重试` }
+          const fresh = planRetryTurn(sessionEvents(session), surfaceNodesOf(session), seq)
+          if (!fresh.ok) return { ok: false, error: `${fresh.error.message}（${fresh.error.code}）` }
+          return archiveAndReplace(session, fresh, { checkpointShort, replacementText: RETRY_MARKER_TEXT })
+        })
+        if (!prep.ok) return { ok: false, error: prep.error }
+
+        try {
+          await controller.prompt({
+            requestId: randomUUID(),
+            sessionId: String(session.id),
+            mode: 'queue',
+            content: promptContent,
+          }, new AbortController().signal)
+        } catch (error) {
+          return { ok: false, error: `旧回答已移除并归档，但重新提问失败：${messageOf(error)}。可用 /kt-rewind undo 撤销恢复。` }
+        }
+        return { ok: true, affected: prep.affected, text: `已重试本轮回答（已移除旧回复与过程，共 ${prep.affected} 个上下文节点）` }
+      })
+    },
     async deleteMessage(sessionId, seq) {
       return withRemoteSession(sessionId, async (session) => {
         const result = await performTruncation(session, undefined, { targetSeq: seq, kind: 'delete', requireConfirm: false })
@@ -1564,6 +1618,11 @@ export async function apply(ctx, config = {}) {
           if (op.op === 'compactSettingsGet') return await compactionSettingsInfo()
           if (op.op === 'contextGuardGet') return contextGuardGet(op)
           if (op.op === 'contextGuardAction') return await contextGuardAction(op)
+          if (op.op === 'toolStatusGet') return { ok: true, json: JSON.stringify(toolStatus.getOverview(typeof op.sessionId === 'string' ? op.sessionId : '')) }
+          if (op.op === 'toolStatusSetServer') {
+            const out = await toolStatus.setServerEnabled(typeof op.sessionId === 'string' ? op.sessionId : '', typeof op.server === 'string' ? op.server : '', op.enabled === true)
+            return out.ok ? { ok: true, json: JSON.stringify(out.data) } : { ok: false, error: out.error || '工具状态操作失败' }
+          }
           if (op.op === 'compactSettingsSet') return await setCompactionSettings(op)
           if (op.op === 'preserveDocSet') return await setPreserveDocument(op)
           if (op.op === 'handoffDraftStatus') {

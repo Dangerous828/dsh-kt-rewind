@@ -20,14 +20,14 @@
 - `lib/tool-prune.mjs`：日常工具输出清理——由 `autoPruneToolResults` 独立控制（与 `compactReplaceNative` 解耦）。跳过最新 1 个真实用户轮，在最近一个压缩摘要边界之后保护 `min(toolPruneKeepTokens, 模型窗口×10%)` token 的旧工具输出，超出部分攒够 `toolPruneMinPruneTokens` 才批量清理；协作/派单与 `skill` 工具豁免且不占保护额度；整条将旧结果正文替换为带 `kt_recall` 指引的占位符并保留工具参数，`toolPruneKeepRecent` 作为最大条数上限。写入走 `compaction/prune` 影子价格 + `tool/result` replace，原日志不改。
 - `lib/handoff.mjs`：交接纯函数（对话记录提取、脱敏、`/handoff` 规范摘要提示词、降级节选、首条消息拼装与字节上限、标题）。
 - `lib/handoff-host.mjs`：默认模型摘要（失败降级）、新建同 workspace 会话（create/rename/prompt，支持原生图片块与磁盘图片路径兜底）、`kt_handoff` 工具执行体、向来源会话追加仅日志插件记录 `plugin:kt-rewind/handoff`。
-- `lib/handoff-draft.mjs`：交接底稿后台预写与指纹缓存（纯内存；按当前可见 surface seq 指纹匹配，回合结束防抖预写与弹窗打开预写，surface 变化或回退删除时作废）。
+- `lib/handoff-draft.mjs`：交接摘要结果缓存与可选后台预写（纯内存；按当前可见 surface seq 指纹匹配，提交时生成一次并复用已生成结果；`handoffPrebuild` 与 `handoffDialogPrebuild` 均默认 false，分别独立控制回合结束预写与弹窗打开预写；surface 变化或回退删除时作废）。
 - `lib/tidy.mjs` / `lib/tidy-store.mjs` / `lib/go-cli.mjs` / `lib/tidy-host.mjs` / `lib/trash-titles.mjs`：整理策略与计划、状态/审计/回收站落盘、Go CLI 调用与 JS 兜底、官方归档/软删护栏/自动检查；`tidyGet` 只读标题缓存，回收站标题走持久缓存（`tidy/trash-titles-cache.json`，按 mtime/size 校验）与独立的 `titles` op，不阻塞快照。
 - `lib/context-guard.mjs`：Context Guard——收编全局 MCP（`dsh-mcp-client`）为按对话按需挂载，`auto/keep/ask` 三态、`minTools` 门槛、触发词词边界匹配、`kt_load_mcp_tools` 加载、闲置卸载与 Figma 回写兼容；`<dataDir>/context-guard.json` 保存配置。
 - `index.mjs`：Cordis 入口——自动检查点、`/kt-rewind` 命令、`/kt-handoff`（与 `/kt-rewind handoff` 共用）、`kt_handoff` / `kt_recall` / `kt_load_mcp_tools` 工具注册（`ctx.inject(['tools'])`）、原生压缩接管钩子、Remote 挂载、`tidyCall` 的 `contextGuardGet` / `contextGuardAction` 分派、自动整理定时器（unref）。
 
 ## 客户端半（client/index.js）
 
-无构建步骤，`window.__ModuleLoader__.load`；React 由壳层提供。注册：消息行动作（`conversation.chat.user-actions` / `assistant-actions`）、自定义会话节点（`kt-rewind-marker` 分隔线）、composer overlay（DOM/CSS 隐藏旧行 + 降级自检 + 交接自动打开 + Context Guard 非阻塞确认横幅）、侧栏会话右键菜单（交接/保护/归档/移入回收站）、设置页 `settings.section`「对话整理」标签（智能压缩 / 会话整理 / 回收站 / 上下文守护）。`REWIND_INVOCATIONS` 必须与 `lib/wire.mjs` 一致。
+无构建步骤，`window.__ModuleLoader__.load`；React 由壳层提供。注册：底部工具现状胶囊（`conversation.composer.dock`）、消息行动作（`conversation.chat.user-actions` / `assistant-actions`）、自定义会话节点（`kt-rewind-marker` 分隔线）、composer overlay（DOM/CSS 隐藏旧行 + 降级自检 + 交接自动打开 + Context Guard 非阻塞确认横幅）、侧栏会话右键菜单（交接/保护/归档/移入回收站）、设置页 `settings.section`「对话整理」标签（智能压缩 / 会话整理 / 回收站 / 上下文守护）。`REWIND_INVOCATIONS` 必须与 `lib/wire.mjs` 一致。
 
 ## 数据
 
