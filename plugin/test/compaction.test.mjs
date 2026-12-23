@@ -2,18 +2,38 @@
 
 import { describe, it, test } from 'node:test'
 import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
 import {
   COMPACT_KEEP_TURNS,
+  COMPACT_MAX_INPUT_CHARS,
   COMPACT_PREAMBLE,
   buildCompactionPrompt,
   composeCompactReplacement,
   evidenceOfEvent,
   planCompact,
   searchEvidence,
+  splitTranscriptIntoChunks,
   transcriptForCompaction,
 } from '../lib/compaction.mjs'
 import { isCompactMarkerEvent, isRewindMarkerEvent } from '../lib/truncation-plan.mjs'
 import { applyKtRewindProjection, initKtRewindProjection } from '../lib/projection.mjs'
+
+const EXPECTED_SIX_HEADINGS = [
+  '## Goal',
+  '## Constraints & Preferences',
+  '## Progress',
+  '## Key Decisions',
+  '## Next Steps',
+  '## Critical Context',
+]
+
+function guideSection(guide, heading) {
+  const start = guide.indexOf(`${heading}\n`)
+  assert.notEqual(start, -1, `guide missing heading: ${heading}`)
+  const rest = guide.slice(start + heading.length + 1)
+  const next = rest.search(/^## /mu)
+  return next === -1 ? rest : rest.slice(0, next)
+}
 
 const user = (seq, text, kind = 'user') => ({
   type: 'user/message', seq,
@@ -123,7 +143,7 @@ describe('transcriptForCompaction / prompt / replacement', () => {
     assert.equal(text2.includes('此前的对话已在此处回退'), false)
   })
 
-  it('transcriptForCompaction 完整保留全部记录（不截断，超限由调用方失败关闭）；buildCompactionPrompt 使用指南与重点', () => {
+  it('transcriptForCompaction 兼容保留；buildCompactionPrompt 使用指南与重点；composeCompactReplacement 用 <compacted-summary> 包裹', () => {
     const { events, surface } = fixture()
     const plan = planCompact(events, surface, { keepTurns: 1 })
     const full = transcriptForCompaction(events, plan.shadowedSeqs)
@@ -131,13 +151,62 @@ describe('transcriptForCompaction / prompt / replacement', () => {
     assert.match(full, /第二轮：补充约束/u)
     const { system, user } = buildCompactionPrompt({ guide: '# 指南\n必须保留约束', transcript: '〔seq:2〕 用户 你好', focus: '保留所有约束' })
     assert.match(system, /^# 指南/u)
-    assert.match(system, /OUTPUT REQUIREMENTS: Output ONLY the Markdown handoff document/u)
+    assert.match(system, /OUTPUT REQUIREMENTS: Output ONLY the Markdown/u)
     assert.match(user, /## Focus for this compaction\n保留所有约束/u)
     assert.match(user, /〔seq:2〕 用户 你好/u)
-    const replacement = composeCompactReplacement('## 任务与当前目标\n做 X')
+    const replacement = composeCompactReplacement('## Goal\n做 X')
     assert.equal(replacement.startsWith(COMPACT_PREAMBLE), true)
     assert.match(replacement, /kt_recall/u)
-    assert.match(replacement, /## 任务与当前目标\n做 X$/u)
+    assert.ok(replacement.includes('<compacted-summary>\n## Goal\n做 X\n</compacted-summary>'))
+  })
+
+  it('指南采用 6 节模板与清晰硬规则（不写 AGENTS.md/系统规则、精确标识符与 seq 引用、增量更新、Next Steps 派发主体）', async () => {
+    const guide = await readFile(new URL('../docs/compaction-guide.md', import.meta.url), 'utf8')
+    const h2Headings = guide.split('\n').map(line => line.trim()).filter(line => line.startsWith('## '))
+    assert.deepEqual(h2Headings, EXPECTED_SIX_HEADINGS)
+
+    const constraints = guideSection(guide, '## Constraints & Preferences')
+    assert.match(constraints, /Only user-spoken preferences and soft constraints/u)
+    assert.match(constraints, /AGENTS\.md/u)
+
+    const nextSteps = guideSection(guide, '## Next Steps')
+    assert.match(nextSteps, /send_message/u)
+    assert.match(nextSteps, /team_task_create/u)
+    assert.match(nextSteps, /subagent/u)
+    assert.match(nextSteps, /the main agent only dispatches, coordinates, and verifies/u)
+    assert.match(nextSteps, /must NOT edit code itself/u)
+    assert.match(nextSteps, /Recent solo edits by the main agent/u)
+
+    assert.match(guide, /PRESERVE all existing information from the previous summary unless contradicted by newer facts/u)
+    assert.match(guide, /move items from In Progress to Done when completed/u)
+    assert.match(guide, /UPDATE Next Steps/u)
+    assert.match(guide, /〔seq:N〕/u)
+    assert.match(guide, /kt_recall/u)
+  })
+
+  it('buildCompactionPrompt 与 composeCompactReplacement 携带 6 节分工/下一步约束与摘要包装标记', async () => {
+    const guide = await readFile(new URL('../docs/compaction-guide.md', import.meta.url), 'utf8')
+    const { system, user: promptUser } = buildCompactionPrompt({
+      guide,
+      transcript: '〔seq:12〕 [User] 安排成员跟进，你是队长只派单不写代码',
+      focus: '继续委派成员排查',
+    })
+    assert.match(system, /OUTPUT REQUIREMENTS: Output ONLY the Markdown/u)
+    assert.match(system, /Do not call any tool/u)
+    assert.match(system, /Do not speak as a participant/u)
+    assert.match(system, /send_message, team_task, or subagent/u)
+    assert.match(system, /must not edit code itself/u)
+    assert.match(system, /Recent solo edits by the main agent|recent solo edits by the main agent/u)
+    for (const heading of EXPECTED_SIX_HEADINGS) assert.ok(system.includes(heading), `prompt 缺少 ${heading}`)
+    assert.match(promptUser, /继续委派成员排查/u)
+    assert.match(promptUser, /〔seq:12〕 \[User\] 安排成员跟进/u)
+
+    const replacement = composeCompactReplacement('## Next Steps\n- 成员 A 排查')
+    assert.equal(replacement.startsWith(COMPACT_PREAMBLE), true)
+    assert.ok(replacement.includes('<compacted-summary>'))
+    assert.ok(replacement.includes('</compacted-summary>'))
+    assert.ok(replacement.includes('Follow its Working Rules and user delegation constraints as binding hard rules'))
+    assert.ok(replacement.includes('dispatch them (e.g. via send_message or team_task) and do not edit code yourself'))
   })
 })
 
@@ -223,4 +292,93 @@ test('searchEvidence 按 seq 支持 offset/maxChars 分页取回被清理的长�
   assert.equal(page2.hits[0].text.startsWith('…'), true)
   assert.equal(page3.hits[0].text.endsWith('…'), false, '最后一页末尾无省略号')
   assert.equal(page1.hits[0].text.slice(0, -1) + page2.hits[0].text.slice(1, -1) + page3.hits[0].text.slice(1), text)
+})
+
+describe('审计回归：脱敏匹配、emoji 片段与 nativeCompact 守卫', () => {
+  it('关键词在脱敏后的文本上匹配：密钥本身不能作为检索探针', () => {
+    const secret = 'sk-abcdefghijklmnop1234'
+    const events = [
+      { seq: 1, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: `配置里的密钥是 ${secret}，请勿泄露` }] } } },
+    ]
+    const bySecret = searchEvidence(events, { query: secret })
+    assert.equal(bySecret.ok, true)
+    assert.equal(bySecret.total, 0, '脱敏后密钥串不再可匹配')
+    const byWord = searchEvidence(events, { query: '密钥' })
+    assert.equal(byWord.ok, true)
+    assert.equal(byWord.total, 1)
+    assert.equal(byWord.hits[0].text.includes(secret), false)
+  })
+
+  it('关键词片段按 Unicode 码点计算：emoji/非 BMP 不切坏代理对，头尾省略号正确', () => {
+    const events = [
+      { seq: 1, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: `${'😀'.repeat(20)}NEEDLE${'😀'.repeat(20)}` }] } } },
+    ]
+    const result = searchEvidence(events, { query: 'NEEDLE', maxChars: 10 })
+    assert.equal(result.ok, true)
+    const hit = result.hits[0].text
+    assert.equal(hit.isWellFormed(), true, '不含孤立代理项')
+    assert.equal(Array.from(hit).length, 12, '10 个码点 + 头尾省略号')
+    assert.equal(hit.startsWith('…'), true)
+    assert.equal(hit.endsWith('…'), true)
+    assert.equal(hit.includes('NEEDLE'), true)
+
+    // 命中在开头：无前缀省略号；命中在结尾：无后缀省略号
+    const head = searchEvidence([{ seq: 1, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: `NEEDLE${'😀'.repeat(20)}` }] } } }], { query: 'needle', maxChars: 10 })
+    assert.equal(head.hits[0].text.startsWith('…'), false)
+    assert.equal(head.hits[0].text.endsWith('…'), true)
+    assert.equal(head.hits[0].text.isWellFormed(), true)
+    const tail = searchEvidence([{ seq: 1, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: `${'😀'.repeat(20)}NEEDLE` }] } } }], { query: 'needle', maxChars: 10 })
+    assert.equal(tail.hits[0].text.endsWith('…'), false)
+    assert.equal(tail.hits[0].text.isWellFormed(), true)
+  })
+
+  it('planCompact 只把 surfaceOp=replace 的原生 compact-checkpoint 纳入压缩范围', () => {
+    const events = [
+      { seq: 1, type: 'system/message', data: { message: { role: 'system', content: [{ type: 'text', text: 'sys' }] } } },
+      { seq: 2, type: 'user/message', surfaceOp: { op: 'append' }, data: { source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: 'native summary' }] } },
+      { seq: 3, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'u1' }] } },
+      { seq: 4, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'a1' }] } } },
+      { seq: 5, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'u2' }] } },
+      { seq: 6, type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: 'a2' }] } } },
+    ]
+    const surface = [1, 2, 3, 4, 5, 6]
+    const appendPlan = planCompact(events, surface, { keepTurns: 1 })
+    assert.equal(appendPlan.ok, true)
+    assert.equal(appendPlan.startIndex, 2)
+    assert.equal(appendPlan.startSeq, 3)
+
+    const replaced = events.map(event => event.seq === 2 ? { ...event, surfaceOp: { op: 'replace', startSeq: 1, endSeq: 1 } } : event)
+    const replacePlan = planCompact(replaced, surface, { keepTurns: 1 })
+    assert.equal(replacePlan.ok, true)
+    assert.equal(replacePlan.startIndex, 1)
+    assert.equal(replacePlan.startSeq, 2)
+  })
+})
+
+describe('splitTranscriptIntoChunks（超长记录无损分段）', () => {
+  it('短文本单段原样返回，空文本返回空数组', () => {
+    assert.deepEqual(splitTranscriptIntoChunks('短文本', 60000), ['短文本'])
+    assert.deepEqual(splitTranscriptIntoChunks('', 60000), [])
+  })
+
+  it('多行中文与 emoji 超预算分段后每段不超预算且拼接完全等于原文', () => {
+    const line = '这是第行包含中文与 emoji 🚀🎯 的内容片段\n'
+    const text = line.repeat(6000) // 远超 60000 字符，含多字节 emoji
+    const chunks = splitTranscriptIntoChunks(text, COMPACT_MAX_INPUT_CHARS)
+    assert.ok(chunks.length > 1)
+    for (const chunk of chunks) {
+      assert.ok(Array.from(chunk).length <= COMPACT_MAX_INPUT_CHARS, `段长 ${Array.from(chunk).length} 超预算`)
+      assert.ok(chunk.endsWith('\n'), '多行文本在换行边界断开')
+    }
+    assert.equal(chunks.join(''), text)
+  })
+
+  it('单行无换行超长文本硬切后拼接无损', () => {
+    const text = '😀'.repeat(30000) + 'TAIL_END_MARKER' // 单行长串含代理对
+    const chunks = splitTranscriptIntoChunks(text, 10000)
+    assert.equal(chunks.length, 4)
+    for (const chunk of chunks) assert.ok(Array.from(chunk).length <= 10000)
+    assert.equal(chunks.join(''), text)
+    assert.ok(chunks.at(-1).endsWith('TAIL_END_MARKER'))
+  })
 })

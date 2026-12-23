@@ -8,30 +8,36 @@ import {
   collectPreservationFromMessages,
   contentText,
   extractProtectedSections,
-  matchesPinnedTrigger,
+  hasExplicitKeepMarker,
   trimToolMessagesForSummarization,
   trimToolText,
 } from '../lib/preservation.mjs'
 
 describe('preservation（确定性保留）', () => {
-  it('matchesPinnedTrigger 识别中英文“必须保留/很重要”表达，忽略普通消息', () => {
+  it('hasExplicitKeepMarker 只识别行首显式「必须保留：/MUST KEEP:」标记（支持中英文冒号、空白与列表符号）', () => {
     for (const text of [
-      '这个很重要，一定要保留：接口 /api/v1/orders 不能改',
-      '千万别忘了，数据库表名必须是 orders_v2',
-      '这是关键约束：不要动 config/prod.yaml',
-      'Please remember this: the API path /v2/orders must keep forever',
-      'This is very important: do not forget the migration order',
-      'Must keep: token bucket size = 100',
-    ]) assert.equal(matchesPinnedTrigger(text), true, text)
+      '必须保留：接口 /api/v1/orders 不能改',
+      '必须保留: 数字 42',
+      '  - 必须保留：LOCK-7',
+      '* 必须保留：LOCK-7',
+      '1. 必须保留：LOCK-7',
+      'MUST KEEP: token bucket size = 100',
+      'MUST-KEEP: /v2/orders',
+      '  - MUST KEEP: migration order',
+      '第一行\n必须保留：跨行标记',
+    ]) assert.equal(hasExplicitKeepMarker(text), true, text)
     for (const text of [
-      '帮我看看这个文件', 'OK thanks', 'What is the status?', '今天天气不错',
-      '这个问题很重要，帮我看 config.js',
-      'Can you keep this window open?',
-      '先把这个文件保留下来，等会儿再看',
-      '这是一个 important note 吗',
-      '以后都要小心',
+      '这个很重要，别动',
+      '一字不能改',
+      '这是硬性要求',
+      '记住这个路径',
+      '帮我看看这个文件',
+      '能不能保留：这个功能',
+      '必须保留这个吗？',
+      '请必须保留：但不在行首',
+      '这段话提到了 MUST KEEP: 但不在行首',
     ]) {
-      assert.equal(matchesPinnedTrigger(text), false, text)
+      assert.equal(hasExplicitKeepMarker(text), false, text)
     }
   })
 
@@ -47,6 +53,35 @@ describe('preservation（确定性保留）', () => {
     assert.equal(trimmed.includes('MIDDLEMIDDLE'), false)
     const nativeTrimmed = trimToolText(long)
     assert.match(nativeTrimmed, /full original is in the session log; use kt_recall keyword search/u)
+  })
+
+  it('collectPreservationFromEvents 与 collectPreservationFromMessages 只收集显式标记用户消息，旧 pinned 节仍携带；语义强调、问句、工具/助手不误扫', () => {
+    const events = [
+      { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '必须保留：验收数字 42' }] } },
+      { seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '这个很重要，别动：SEMANTIC-ONLY' }] } },
+      { seq: 3, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '能不能保留：这个功能？' }] } },
+      { seq: 4, type: 'assistant/message', data: { content: [{ type: 'text', text: 'MUST KEEP: FAKE-ASSISTANT' }] } },
+      { seq: 5, type: 'tool/result', data: { content: [{ type: 'text', text: '必须保留：FAKE-TOOL' }] } },
+    ]
+    const fromEvents = buildPreservationAppendix(collectPreservationFromEvents(events, [1, 2, 3, 4, 5]))
+    assert.match(fromEvents, /必须保留：验收数字 42/u)
+    assert.equal(fromEvents.includes('SEMANTIC-ONLY'), false)
+    assert.equal(fromEvents.includes('能不能保留：这个功能'), false)
+    assert.equal(fromEvents.includes('FAKE-ASSISTANT'), false)
+    assert.equal(fromEvents.includes('FAKE-TOOL'), false)
+
+    const fromMessages = buildPreservationAppendix(collectPreservationFromMessages([
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'MUST KEEP: LOCK-7' }] },
+      { role: 'user', content: [{ type: 'text', text: '以下内容一字不能改：SEMANTIC-ONLY' }] },
+      { role: 'assistant', content: [{ type: 'text', text: '必须保留：FAKE-ASSISTANT' }] },
+      { role: 'tool', content: [{ type: 'text', text: '必须保留：FAKE-TOOL' }] },
+      { role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: '<compacted-summary>\n## User-Pinned Must-Keep Items (verbatim)\n- MUST KEEP — user-stated: OLD-PIN\n</compacted-summary>' }] },
+    ]))
+    assert.match(fromMessages, /MUST KEEP: LOCK-7/u)
+    assert.match(fromMessages, /OLD-PIN/u)
+    assert.equal(fromMessages.includes('SEMANTIC-ONLY'), false)
+    assert.equal(fromMessages.includes('FAKE-ASSISTANT'), false)
+    assert.equal(fromMessages.includes('FAKE-TOOL'), false)
   })
 
   it('trimToolMessagesForSummarization 只裁剪 role=tool 的文本块，不修改原消息，保留非文本块与用户消息', () => {
@@ -97,7 +132,7 @@ describe('preservation（确定性保留）', () => {
       '</compacted-summary>',
     ].join('\n')
     const events = [
-      { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '这个很重要，必须保留：接口 /api/v1/orders 不能改' }] } },
+      { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '必须保留：接口 /api/v1/orders 不能改' }] } },
       { seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '普通消息，不含保留词' }] } },
       { seq: 3, type: 'user/message', data: { source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: oldDoc }] } },
     ]
@@ -113,12 +148,12 @@ describe('preservation（确定性保留）', () => {
     assert.equal(appendix.includes('old task'), false)
   })
 
-  it('collectPreservationFromMessages 跳过宿主首个 system 头，保留后续 system/developer 规则、旧摘要两节与用户点名项', () => {
+  it('collectPreservationFromMessages 不机械搬运 system/developer 消息（含宿主首个 system 头），只保留旧摘要两节与用户点名项', () => {
     const messages = [
       { role: 'system', content: [{ type: 'text', text: 'HUGE HOST SYSTEM PROMPT SHOULD NOT BE COPIED' }] },
       { role: 'developer', content: [{ type: 'text', text: 'Project rule: run tests before push.' }] },
-      { role: 'user', content: [{ type: 'text', text: 'remember this: order API path /api/v2/orders must keep' }] },
-      { role: 'user', content: [{ type: 'text', text: '<compacted-summary>\n## Agent Preset & Working Rules (verbatim)\n- rule from previous summary\n## User-Pinned Must-Keep Items (verbatim)\n- MUST KEEP — user-stated: PREV-99\n</compacted-summary>' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'MUST KEEP: order API path /api/v2/orders must keep' }] },
+      { role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: '<compacted-summary>\n## Agent Preset & Working Rules (verbatim)\n- rule from previous summary\n## User-Pinned Must-Keep Items (verbatim)\n- MUST KEEP — user-stated: PREV-99\n</compacted-summary>' }] },
       { role: 'tool', content: [{ type: 'text', text: 'X'.repeat(6000) }] },
     ]
     const collected = collectPreservationFromMessages(messages)
@@ -148,21 +183,21 @@ describe('preservation（确定性保留）', () => {
       '## User-Pinned Must-Keep Items (verbatim)',
       '<!-- Deterministically preserved by kt-rewind. -->',
       '- MUST KEEP — user-stated — 〔seq:1〕',
-      '  > 这个很重要，必须保留：接口 /api/v1/orders 不能改',
+      '  > 必须保留：接口 /api/v1/orders 不能改',
     ].join('\n')
     const extracted = extractProtectedSections(combined)
     assert.equal(extracted.agentRules, '- Always use pnpm.')
     assert.match(extracted.pinnedItems, /MUST KEEP — user-stated — 〔seq:1〕/u)
     const collected = collectPreservationFromEvents([
-      { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '这个很重要，必须保留：接口 /api/v1/orders 不能改' }] } },
+      { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '必须保留：接口 /api/v1/orders 不能改' }] } },
     ], [1])
     // 组合文档已含旧 pinned 节与用户原话（模型/上一轮附录）→ 不再重复追加
     const already = buildPreservationAppendix({ ...collected, pinnedSections: [] }, { existingText: combined })
-    assert.equal(already.includes('这个很重要，必须保留：接口 /api/v1/orders 不能改'), false)
+    assert.equal(already.includes('必须保留：接口 /api/v1/orders 不能改'), false)
     assert.equal(already.includes('MUST KEEP — user-stated — 〔seq:1〕'), false)
     // 完全缺失时照常追加
     const missing = buildPreservationAppendix(collected, { existingText: '## User-Pinned Must-Keep Items (verbatim)\nNone.' })
-    assert.match(missing, /这个很重要，必须保留：接口 \/api\/v1\/orders 不能改/u)
+    assert.match(missing, /必须保留：接口 \/api\/v1\/orders 不能改/u)
   })
 
   it('受保护节内含多层标题与代码围栏时仍完整提取，不被内部标题截断', () => {
@@ -194,6 +229,25 @@ describe('preservation（确定性保留）', () => {
     assert.match(extracted.agentRules, /deploy via script only/u)
     assert.equal(extracted.agentRules.includes('## Evidence Index'), false)
     assert.match(extracted.pinnedItems, /pin-123/u)
+  })
+
+  it('旧交接摘要即使正文带显式必须保留标记，也仍搬运受保护两节而不是整条丢弃', () => {
+    const oldSummary = [
+      '<compacted-summary>',
+      '## Agent Preset & Working Rules (verbatim)',
+      '- Always use pnpm.',
+      '## User-Pinned Must-Keep Items (verbatim)',
+      '- 必须保留：旧接口 /api/v1/orders 不能改',
+      '## Evidence Index',
+      '- 〔seq:9〕 old',
+      '</compacted-summary>',
+    ].join('\n')
+    const collected = collectPreservationFromEvents([
+      { seq: 1, type: 'user/message', data: { source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: oldSummary }] } },
+    ], [1])
+    assert.match(collected.agentRules.join('\n'), /Always use pnpm/u)
+    assert.match(collected.pinnedSections.join('\n'), /必须保留：旧接口 \/api\/v1\/orders 不能改/u)
+    assert.equal(collected.pinnedItems.some(item => item.text.includes('<compacted-summary>')), false)
   })
 
   it('工具输出/普通消息里出现受保护标题不会被当成规则或置顶项；旧中文摘要不被误判为用户点名', () => {
@@ -269,5 +323,84 @@ describe('preservation（确定性保留）', () => {
     assert.equal(contentText('abc'), 'abc')
     assert.equal(contentText([{ type: 'text', text: 'a' }, { type: 'image' }, { type: 'text', text: 'b' }]), 'a\n[image]\nb')
     assert.equal(contentText(undefined), '')
+  })
+
+  it('粘贴旧交接片段（含受保护标题）加显式必须保留标记时仍被收集；整条旧摘要含显式标记也按标记收集', () => {
+    const pastedHandoff = [
+      '<compacted-summary>',
+      '## Agent Preset & Working Rules (verbatim)',
+      '- old rule from handoff',
+      '## User-Pinned Must-Keep Items (verbatim)',
+      '- MUST KEEP — user-stated: OLD-77',
+      '</compacted-summary>',
+      '必须保留：PASTED-KEEP-88',
+    ].join('\n')
+    const fromMessages = buildPreservationAppendix(collectPreservationFromMessages([
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: pastedHandoff }] },
+    ]))
+    assert.match(fromMessages, /PASTED-KEEP-88/u)
+    assert.equal(fromMessages.split('PASTED-KEEP-88').length - 1, 1)
+
+    const headingPlusMarker = '# Context Compaction Handoff Guide\n## User-Pinned Must-Keep Items (verbatim)\n必须保留：HEADING-KEEP-99'
+    const fromEvents = buildPreservationAppendix(collectPreservationFromEvents([
+      { seq: 7, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: headingPlusMarker }] } },
+    ], [7]))
+    assert.match(fromEvents, /HEADING-KEEP-99/u)
+  })
+
+  it('英文显式标记支持全角冒号 MUST KEEP：', () => {
+    const appendix = buildPreservationAppendix(collectPreservationFromMessages([
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'MUST KEEP：FULLWIDTH-11' }] },
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'MUST-KEEP: ASCII-12' }] },
+    ]))
+    assert.match(appendix, /FULLWIDTH-11/u)
+    assert.match(appendix, /ASCII-12/u)
+  })
+
+  it('无 source 信息的 user 消息（宿主注入技能目录等）不收集显式标记，但仍收集旧摘要两节', () => {
+    const injected = buildPreservationAppendix(collectPreservationFromMessages([
+      { role: 'user', content: [{ type: 'text', text: '技能目录...\n必须保留：HOST-INJECTED-SKILL' }] },
+    ]))
+    assert.equal(injected.includes('HOST-INJECTED-SKILL'), false)
+    const summary = buildPreservationAppendix(collectPreservationFromMessages([
+      { role: 'user', content: [{ type: 'text', text: '<compacted-summary>\n## Agent Preset & Working Rules (verbatim)\n- rule-no-source\n## User-Pinned Must-Keep Items (verbatim)\n- MUST KEEP — user-stated: PIN-NO-SOURCE\n</compacted-summary>' }] },
+    ]))
+    assert.match(summary, /rule-no-source/u)
+    assert.match(summary, /PIN-NO-SOURCE/u)
+  })
+
+  it('pinnedItems 与旧 pinnedSections 正文重复时只输出一条（新旧互查）', () => {
+    const oldSummary = '<compacted-summary>\n## User-Pinned Must-Keep Items (verbatim)\n- MUST KEEP — user-stated — 〔seq:9〕\n  > 必须保留：DUP-BODY-42\n</compacted-summary>'
+    const appendix = buildPreservationAppendix(collectPreservationFromMessages([
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '必须保留：DUP-BODY-42' }] },
+      { role: 'user', source: { kind: 'compact-checkpoint' }, content: [{ type: 'text', text: oldSummary }] },
+    ]))
+    assert.equal(appendix.split('DUP-BODY-42').length - 1, 1, '重复正文只出现一次')
+    const itemOnly = buildPreservationAppendix(collectPreservationFromMessages([
+      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '必须保留：DUP-BODY-42' }] },
+    ]))
+    assert.match(itemOnly, /DUP-BODY-42/u)
+    const oldOnly = buildPreservationAppendix({ agentRules: [], pinnedItems: [], pinnedSections: ['- MUST KEEP — user-stated — 〔seq:9〕\n  > 必须保留：DUP-BODY-42'] })
+    assert.match(oldOnly, /DUP-BODY-42/u)
+  })
+
+  it('受保护节内围栏闭合只认无语言标注的围栏行，代码块里的 ```js 不提前闭合', () => {
+    const doc = [
+      '<compacted-summary>',
+      '## Agent Preset & Working Rules (verbatim)',
+      '```md',
+      '```js',
+      '- keep after nested fence marker',
+      '```',
+      '## Deploy',
+      '- deploy rule after code block',
+      '## Evidence Index',
+      '- 〔seq:9〕 x',
+      '</compacted-summary>',
+    ].join('\n')
+    const extracted = extractProtectedSections(doc)
+    assert.match(extracted.agentRules, /keep after nested fence marker/u)
+    assert.match(extracted.agentRules, /deploy rule after code block/u)
+    assert.equal(extracted.agentRules.includes('Evidence Index'), false)
   })
 })

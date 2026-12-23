@@ -132,7 +132,7 @@ describe('planTidy', () => {
 describe('planTrashExpiry / formatBytes / normalizeSessionIds', () => {
   it('回收站过期按工作区策略判定', () => {
     const now = 1_800_000_000_000
-    const state = normalizeTidyState({ workspaces: { w1: { trashRetentionDays: 2 } } }, tidyPolicyDefaults({}))
+    const state = normalizeTidyState({ global: { autoDelete: true }, workspaces: { w1: { trashRetentionDays: 2 } } }, tidyPolicyDefaults({}))
     const entries = [
       { id: 'old-default', workspaceId: 'w2', bytes: 10, trashedAt: now - 8 * DAY_MS },
       { id: 'fresh-default', workspaceId: 'w2', bytes: 20, trashedAt: now - 3 * DAY_MS },
@@ -143,6 +143,32 @@ describe('planTrashExpiry / formatBytes / normalizeSessionIds', () => {
     assert.deepEqual(plan.expired.map(item => item.id), ['old-default', 'old-override'])
     assert.deepEqual(plan.kept.map(item => item.id), ['fresh-default', 'fresh-override'])
     assert.equal(plan.expiredBytes, 40)
+  })
+
+  it('全局 autoDelete=false + 工作区 W=true：只清 W，X 不删', () => {
+    const now = 1_800_000_000_000
+    const state = normalizeTidyState({ workspaces: { w: { autoDelete: true } } }, tidyPolicyDefaults({}))
+    assert.equal(state.global.autoDelete, false)
+    const entries = [
+      { id: 'w-old', workspaceId: 'w', bytes: 10, trashedAt: now - 30 * DAY_MS },
+      { id: 'x-old', workspaceId: 'x', bytes: 20, trashedAt: now - 30 * DAY_MS },
+    ]
+    const plan = planTrashExpiry({ entries, state, now })
+    assert.deepEqual(plan.expired.map(item => item.id), ['w-old'])
+    assert.deepEqual(plan.kept.map(item => item.id), ['x-old'])
+  })
+
+  it('全局 autoDelete=true + 工作区 W=false：W 不删，其余按全局清理', () => {
+    const now = 1_800_000_000_000
+    const state = normalizeTidyState({ global: { autoDelete: true }, workspaces: { w: { autoDelete: false } } }, tidyPolicyDefaults({}))
+    assert.equal(state.global.autoDelete, true)
+    const entries = [
+      { id: 'w-old', workspaceId: 'w', bytes: 10, trashedAt: now - 30 * DAY_MS },
+      { id: 'x-old', workspaceId: 'x', bytes: 20, trashedAt: now - 30 * DAY_MS },
+    ]
+    const plan = planTrashExpiry({ entries, state, now })
+    assert.deepEqual(plan.expired.map(item => item.id), ['x-old'])
+    assert.deepEqual(plan.kept.map(item => item.id), ['w-old'])
   })
 
   it('formatBytes 与 normalizeSessionIds', () => {

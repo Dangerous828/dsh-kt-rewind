@@ -49,7 +49,8 @@
     "PRIVACY.md",
     "assets",
     "icon.svg",
-    "locale/*.json"
+    "locale/*.json",
+    "extensions/**"
   ],
   "dsh": {
     "manifestVersion": 1,
@@ -160,7 +161,8 @@
     }
   },
   "dependencies": {
-    "zod": "4.6.6"
+    "zod": "4.6.6",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.2.1",
@@ -226,12 +228,22 @@
   ],
   "engines": {
     "node": ">=24.9.0 <25",
-    "dsh": "0.3.0-rc.4"
+    "dsh": ">=0.3.0-0 <0.4.0-0"
   },
   "license": "Apache-2.0",
   "funding": {
     "type": "individual",
     "url": "https://github.com/sponsors/PerryLink"
   },
-  "icon": "icon.svg"
+  "icon": "icon.svg",
+  "dshMobileExtensions": "extensions",
+  "dshMobileDataServices": [
+    {
+      "service": "kt-rewind-mobile",
+      "allow": [
+        "/api/ktRewind/",
+        "/api/session/"
+      ]
+    }
+  ]
 }

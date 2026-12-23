@@ -216,7 +216,7 @@ export function planTrashExpiry(input) {
     const policy = effectiveTidyPolicy(input.state, entry.workspaceId)
     const trashedAt = Number.isFinite(entry.trashedAt) ? entry.trashedAt : 0
     const age = Math.max(0, input.now - trashedAt)
-    const item = { ...entry, expired: age >= policy.trashRetentionDays * DAY_MS }
+    const item = { ...entry, expired: policy.autoDelete === true && age >= policy.trashRetentionDays * DAY_MS }
     if (item.expired) {
       expired.push(item)
       expiredBytes += Number.isFinite(entry.bytes) ? Math.max(0, Math.trunc(entry.bytes)) : 0

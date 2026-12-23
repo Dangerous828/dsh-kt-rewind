@@ -1,6 +1,6 @@
 // lib/gate.mjs — 会话空闲检查 + 回退确认门（零依赖）。
 
-import { CONFIRM_APPROVE_LABEL, CONFIRM_CANCEL_LABEL, CONFIRM_CHANNELS, CONFIRM_QUESTION_ID } from './constants.mjs'
+import { CONFIRM_APPROVE_LABEL, CONFIRM_CANCEL_LABEL, CONFIRM_CHANNELS, CONFIRM_QUESTION_ID, LIMITS } from './constants.mjs'
 
 /**
  * 回退确认结果。
@@ -17,6 +17,28 @@ export const DEFAULT_CONFIRM_TEXT = Object.freeze({
   approveDescription: '用官方 surface replace 把该消息到末尾从模型上下文移除；被遮蔽内容会先归档，可用 /kt-rewind undo 撤销。',
   cancelLabel: CONFIRM_CANCEL_LABEL,
 })
+
+/**
+ * 给 promise 加超时 race，超时后 reject 并清理定时器。
+ * @template T
+ * @param {Promise<T>} promise - 待等待的调用。
+ * @param {number} timeoutMs - 超时毫秒。
+ * @param {string} label - 超时文案前缀。
+ * @returns {Promise<T>} 原结果或超时错误。
+ */
+async function raceWithTimeout(promise, timeoutMs, label) {
+  let timer
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
 
 /**
  * 会话当前是否有开放轮次（最后一个 turn/start 未被 turn/end 闭合）。
@@ -100,10 +122,9 @@ export async function confirmRewind(deps, agent, signal) {
     if (service === undefined || typeof service.ask !== 'function') {
       return { allowed: false, channel, reason: 'no userQuestions answerer (fail closed)' }
     }
-    const timeoutMs = deps.confirmTimeoutMs ?? 60_000
-    let timer
+    const timeoutMs = deps.confirmTimeoutMs ?? LIMITS.DEFAULT_CONFIRM_TIMEOUT_MS
     try {
-      const answer = /** @type {{answers?: Array<{id: string, selected?: unknown, custom?: unknown}>} | undefined} */ (await Promise.race([
+      const answer = /** @type {{answers?: Array<{id: string, selected?: unknown, custom?: unknown}>} | undefined} */ (await raceWithTimeout(
         service.ask({
           questions: [{
             id: CONFIRM_QUESTION_ID,
@@ -117,10 +138,9 @@ export async function confirmRewind(deps, agent, signal) {
           agent,
           signal,
         }),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`userQuestions ask timed out after ${timeoutMs}ms`)), timeoutMs)
-        }),
-      ]))
+        timeoutMs,
+        'userQuestions ask',
+      ))
       const item = answer?.answers?.find(entry => entry.id === CONFIRM_QUESTION_ID)
       const selected = Array.isArray(item?.selected) ? item.selected : []
       const custom = typeof item?.custom === 'string' && item.custom.length > 0 ? item.custom : undefined
@@ -131,8 +151,6 @@ export async function confirmRewind(deps, agent, signal) {
       return { allowed: false, channel, reason: 'user chose not to rewind' }
     } catch (error) {
       return { allowed: false, channel, reason: `userQuestions ask failed: ${error instanceof Error ? error.message : String(error)}` }
-    } finally {
-      if (timer !== undefined) clearTimeout(timer)
     }
   }
   if (channel === CONFIRM_CHANNELS.APPROVAL) {
@@ -147,8 +165,13 @@ export async function confirmRewind(deps, agent, signal) {
     if (service === undefined || typeof service.request !== 'function') {
       return { allowed: false, channel, reason: 'no approval answerer (fail closed)' }
     }
+    const timeoutMs = deps.confirmTimeoutMs ?? LIMITS.DEFAULT_CONFIRM_TIMEOUT_MS
     try {
-      const outcome = await service.request({ agent, toolName: 'kt-rewind', reason: deps.summary, signal })
+      const outcome = await raceWithTimeout(
+        service.request({ agent, toolName: 'kt-rewind', reason: deps.summary, signal }),
+        timeoutMs,
+        'approval request',
+      )
       if (outcome === 'allowed-once') return { allowed: true, channel }
       return { allowed: false, channel, reason: `approval outcome ${JSON.stringify(outcome)}` }
     } catch (error) {

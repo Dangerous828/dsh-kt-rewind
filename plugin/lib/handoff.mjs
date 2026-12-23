@@ -209,6 +209,145 @@ export function buildHandoffSummaryPrompt(input) {
   return { system, user }
 }
 
+/** 取 user/message 的纯文本正文。 */
+function userTextOf(event) {
+  const content = Array.isArray(event?.data?.content) ? event.data.content : []
+  return content
+    .filter(block => block?.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n')
+    .trim()
+}
+
+/**
+ * 构建交接底稿的输入素材：尾部对话 + 当前 surface 最近压缩摘要 + 最初用户目标。
+ * @param {readonly any[]} events - 会话事件。
+ * @param {{ surfaceSeqs?: number[], maxTranscriptChars?: number, maxSummaryChars?: number, firstMessageChars?: number }} [options] - 限制。
+ * @returns {{ transcript: string, priorSummaries: string, firstUserText: string }} 素材。
+ */
+export function buildHandoffSourceMaterial(events, {
+  surfaceSeqs,
+  maxTranscriptChars = 36_000,
+  maxSummaryChars = 14_000,
+  firstMessageChars = 2_000,
+} = {}) {
+  const list = Array.isArray(events) ? events : []
+  const surfaceSet = Array.isArray(surfaceSeqs) ? new Set(surfaceSeqs) : undefined
+  const summaries = []
+  let firstUserText = ''
+  for (const event of list) {
+    if (!event || typeof event !== 'object' || event.ignorable === true) continue
+    if (surfaceSet !== undefined && !surfaceSet.has(event.seq)) continue
+    if (event.type !== 'user/message') continue
+    if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') continue
+    const kind = String(event.data?.source?.kind || '')
+    if (kind.includes('compact')) {
+      const text = userTextOf(event)
+      if (text !== '') summaries.push(text)
+      continue
+    }
+    if (firstUserText === '' && kind === 'user' && event.data?.role !== 'system') {
+      const text = userTextOf(event)
+      if (text !== '') firstUserText = truncateChars(text, firstMessageChars)
+    }
+  }
+  const priorSummaries = tailChars(summaries.slice(-2).join('\n\n'), maxSummaryChars)
+  const transcript = transcriptFromEvents(list, {
+    maxChars: maxTranscriptChars,
+    ...(surfaceSet !== undefined ? { surfaceSeqs } : {}),
+  })
+  return { transcript, priorSummaries, firstUserText }
+}
+
+/**
+ * 构建焦点无关的交接底稿提示词（具体下一段任务由外层单独附加）。
+ * @param {{ title?: string, transcript: string, priorSummaries?: string, firstUserText?: string, precompactSummary?: string }} input - 输入。
+ * @returns {{ system: string, user: string }} 提示词。
+ */
+export function buildHandoffBasePrompt({ title, transcript, priorSummaries, firstUserText, precompactSummary } = {}) {
+  const system = [
+    '你是编码助手会话的交接底稿撰写者。把给定对话整理成一份焦点无关的交接文档底稿，让一个全新会话里的 agent 能直接接手工作。',
+    '',
+    '只输出交接文档正文（Markdown），不要前言、不要代码围栏。必须包含以下 6 个小节标题：',
+    '## 目标',
+    '## 当前状态',
+    '## 已决事项',
+    '## 关键文件与资料',
+    '## 下一步',
+    '## 建议技能',
+    '',
+    '规则：',
+    '- 只写材料里出现的事实、决定与未决点，不编造；总长保持紧凑，不超过 4500 字符。',
+    '- 「目标」写用户最初的整体目标与仍有效的约束；「下一步」只写基于当前进度的客观待办（具体下一段用户任务由外层单独附加，不要编造或猜测用户的下一条指令）。',
+    '- 若给了「此前压缩摘要」或「近期进度摘要参考」，融合其中仍然有效的信息而不是照抄。',
+    '- 工具调用与排障过程只写结论，不抄原始输出；已落盘到文件、文档或提交的细节只写路径/引用。',
+    '- 「关键文件与资料」写路径或 URL；「建议技能」写下一个会话应当加载的技能名（没有就写「无」）。',
+    '- 不要写入 API key、密码、令牌或其他敏感信息；必须提到时写 [已脱敏]。',
+    '- 使用简体中文。',
+  ].join('\n')
+  const cleanTitle = typeof title === 'string' && title.trim() !== '' ? title.trim() : '（无）'
+  const parts = [`原标题：${cleanTitle}`]
+  if (typeof firstUserText === 'string' && firstUserText.trim() !== '') {
+    parts.push(`## 最初用户目标（参考）\n${firstUserText.trim()}`)
+  }
+  if (typeof priorSummaries === 'string' && priorSummaries.trim() !== '') {
+    parts.push(`## 此前压缩摘要（参考，融合仍有效信息）\n${priorSummaries.trim()}`)
+  }
+  if (typeof precompactSummary === 'string' && precompactSummary.trim() !== '') {
+    parts.push(`## 近期进度摘要参考（后台预写，融合仍有效信息）\n${precompactSummary.trim()}`)
+  }
+  parts.push(`## 对话记录\n${String(transcript ?? '')}`)
+  return { system, user: parts.join('\n\n') }
+}
+
+const HANDOFF_IMAGE_TYPES = Object.freeze({
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+})
+const MAX_HANDOFF_IMAGE_COUNT = 6
+const MAX_HANDOFF_IMAGE_BYTES = 12 * 1024 * 1024
+const MAX_HANDOFF_IMAGE_TOTAL_BYTES = 30 * 1024 * 1024
+
+/**
+ * 校验并规范化交接附带图片（纯函数，不依赖 Node Buffer）。
+ * @param {unknown} raw - 原始 images 字段。
+ * @returns {{ ok: true, images: Array<{ name: string, mediaType: string, data: string }> } | { ok: false, error: string }} 校验结果。
+ */
+export function normalizeHandoffImages(raw) {
+  if (!Array.isArray(raw)) return { ok: true, images: [] }
+  if (raw.length > MAX_HANDOFF_IMAGE_COUNT) return { ok: false, error: `附带图片最多 ${MAX_HANDOFF_IMAGE_COUNT} 张` }
+  const images = []
+  let totalBytes = 0
+  for (let index = 0; index < raw.length; index += 1) {
+    const item = raw[index]
+    if (!item || typeof item !== 'object') return { ok: false, error: `第 ${index + 1} 张图片格式不正确` }
+    let mediaType = typeof item.mediaType === 'string' ? item.mediaType.trim().toLowerCase() : ''
+    if (mediaType === 'image/jpg') mediaType = 'image/jpeg'
+    if (!HANDOFF_IMAGE_TYPES[mediaType]) {
+      return { ok: false, error: `第 ${index + 1} 张图片类型不支持（${String(item.mediaType ?? '')}）：仅支持 PNG、JPEG、WebP、GIF` }
+    }
+    const data = String(item.data ?? '').replace(/\s+/gu, '')
+    if (data === '' || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(data)) {
+      return { ok: false, error: `第 ${index + 1} 张图片的 base64 数据格式不正确` }
+    }
+    const padding = data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0
+    const bytes = (data.length / 4) * 3 - padding
+    if (bytes > MAX_HANDOFF_IMAGE_BYTES) return { ok: false, error: `第 ${index + 1} 张图片超过 12MB 上限` }
+    totalBytes += bytes
+    if (totalBytes > MAX_HANDOFF_IMAGE_TOTAL_BYTES) return { ok: false, error: '附带图片总大小超过 30MB 上限' }
+
+    let name = typeof item.name === 'string' ? item.name.split(/[\\/]/u).pop() ?? '' : ''
+    // eslint-disable-next-line no-control-regex
+    name = name.replace(/[\x00-\x1f\x7f]/gu, '').trim()
+    if (name === '.' || name === '..' || name === '') name = `image-${index + 1}.${HANDOFF_IMAGE_TYPES[mediaType]}`
+    name = Array.from(name).slice(0, 80).join('')
+    images.push({ name, mediaType, data })
+  }
+  return { ok: true, images }
+}
+
 /**
  * 自动摘要不可用时的降级交接（最近对话节选）。
  * @param {{ title?: string, transcript: string, focus?: string, maxChars?: number }} input - 输入。

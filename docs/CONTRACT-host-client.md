@@ -94,7 +94,7 @@
 
 ### Remote 方法（均为 `{ ok, json?, error? }`，json 为 JSON 字符串）
 
-- `tidyGet()`：返回 `{ state, workspaces, plan, trash, audit, titles, stats, scanSource, now }`。`plan = { archive: Candidate[], delete: Candidate[], archiveBytes, deleteBytes, skipped }`；`Candidate = { sessionId, title, workspaceId, bytes, lastActivity, idleDays }`；`trash = [{ id, sessionId, title, bytes, trashedAt, expired, originalPath, workspaceId }]`。`title` 与 `titles`（`{ [sessionId]: title }`）通过 `sessionQuery.readTitle` 尽力补全（仅查询快照展示的候选/回收站/受保护/审计条目，单条失败或读取不到时回退 header title 或空串，不阻塞快照）；`stats = { total, active, archived, pinned, live }` 为会话库存计数。
+- `tidyGet()`：返回 `{ state, workspaces, plan, trash, audit, titles, titleRequests, stats, scanSource, goCliPath, now }`。`plan = { archive: Candidate[], delete: Candidate[], archiveBytes, deleteBytes, skipped }`；`Candidate = { sessionId, title, workspaceId, bytes, lastActivity, idleDays }`；`trash = [{ id, sessionId, title, bytes, trashedAt, expired, originalPath, workspaceId }]`。`titles`（`{ [sessionId]: title }`）只读标题缓存（会话标题缓存与回收站标题缓存），`titleRequests` 为未命中缓存的 `[{ id, revision? }]`（上限 180，按回收站/保护/审计/计划候选优先级）；快照不阻塞读盘，客户端拿到后调用独立 `titles` op 异步补全。`stats = { total, active, archived, pinned, live }` 为会话库存计数。
 - `tidySavePolicy(policyJson)`：`{"global"?: Partial<Policy>, "workspaces"?: {id: Partial<Policy>}}`；返回更新后的 `{ state }`。
 - `tidyCall(opJson)`：`{op, …}`：
   - `protect` `{sessionId, protect: boolean}`
@@ -107,12 +107,20 @@
   - `purge` `{trashId}`
   - `purgeExpired()`
   - `sessionInfo` `{sessionId}` → `{sessionId, protected, archived, pinned, live}`
+  - `titles` `{requests: [{id, revision?}]}`（或 `{ids: string[]}`，最多 2000 项；不占写操作串行队列）→ `{ ok: true, json: JSON.stringify({ titles: { [sessionId]: title } }) }`
+  - `contextGuardGet` `{sessionId?}` → `{ ok: true, json: JSON.stringify(snapshot) }`；`snapshot = { enabled, askOnSession, minTools, idleUnloadMinutes, defaultMode, restartRequired, servers }`，每个 server 含 `serverName, displayName, prefix, toolCount, knownToolCount, estimatedTokens, source, configFile, mode, triggers, acknowledged, activeForSession, sessionOverride, maskedAgentCount, mountedStatus, mountError, mountedSessionsCount, managedInPatch, hasStoredConfig, canManage, restartRequired`
+  - `contextGuardAction` `{action, …}` → 返回最新 snapshot（json 同上）：
+    - `setSettings` `{enabled?, askOnSession?, minTools?, idleUnloadMinutes?, defaultMode?}`
+    - `setMode` `{server, mode: 'auto'|'keep'|'ask'}`
+    - `acknowledge` `{server}`
+    - `setTriggers` `{server, triggers: string[]}`
+    - `enableForSession` `{server, sessionId, enabled: boolean}`
 - `Policy = { archiveAfterDays, deleteAfterDays, trashRetentionDays, autoArchive, autoDelete, checkIntervalMinutes }`。
 
 ### 客户端入口
 
 - 右键菜单槽位 `sidebar.workspaces.session.menu.item`：交接… / 保护·取消保护 / 立即归档 / 移入回收站（危险操作弹确认）。
-- 设置页标签 `settings.section` id `kt-rewind-tidy`，label「对话整理」。面板内分 3 个子页签（`role="tablist"`，支持方向键切换与滑动指示器）：`智能压缩`（`data-kt-r-tab="compact"`）、`会话整理`（`tidy`）、`回收站`（`trash`，带回收站计数徽标）。
+- 设置页标签 `settings.section` id `kt-rewind-tidy`，label「对话整理」。面板内分 4 个子页签（`role="tablist"`，支持方向键切换与滑动指示器）：`智能压缩`（`data-kt-r-tab="compact"`）、`会话整理`（`tidy`）、`回收站`（`trash`，带回收站计数徽标）、`上下文守护`（`context`，带待确认计数徽标）。
 - `dsh.client.inject` 增补 `@deepseek-ai/dsh-client-ui-workspace` 与 `@deepseek-ai/dsh-client-ui-settings`。
 
 ## 压缩接管设置（0.2.0）

@@ -158,6 +158,24 @@ describe('confirmRewind（approval 通道）', () => {
     assert.equal(approval.calls.length, 0)
   })
 
+  it('approval 分支超时（与 userQuestions 共用 race）→ 失败关闭', async () => {
+    const approval = { calls: [], request(req) { this.calls.push(req); return new Promise(() => {}) } }
+    const verdict = await confirmRewind({ ...deps({ get: () => approval }, 'approval'), confirmTimeoutMs: 25 }, agentInTurn(), signal)
+    assert.equal(verdict.allowed, false)
+    assert.match(verdict.reason ?? '', /timed out after 25ms/u)
+  })
+
+  it('默认超时取自 LIMITS.DEFAULT_CONFIRM_TIMEOUT_MS', async () => {
+    const { LIMITS } = await import('../lib/constants.mjs')
+    const approval = { calls: [], request(req) { this.calls.push(req); return new Promise(() => {}) } }
+    const started = Date.now()
+    const verdict = await confirmRewind({ ...deps({ get: () => approval }, 'approval'), confirmTimeoutMs: 15 }, agentInTurn(), signal)
+    assert.equal(verdict.allowed, false)
+    assert.match(verdict.reason ?? '', /timed out after 15ms/u)
+    assert.equal(typeof LIMITS.DEFAULT_CONFIRM_TIMEOUT_MS, 'number')
+    assert.ok(Date.now() - started < 1000)
+  })
+
   it('开放轮次内 request 抛错 → 失败关闭', async () => {
     const approval = fakeApproval(new Error('no open turn'))
     const verdict = await confirmRewind(deps({ get: () => approval }, 'approval'), agentInTurn(), signal)

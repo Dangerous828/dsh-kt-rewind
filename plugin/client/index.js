@@ -562,6 +562,26 @@
     }),
   ])
 
+  /** 生成「让 Agent 帮我写」跳转新对话时预填的准备语（不发送）。 */
+  function buildPreserveAgentPrompt(preservePath) {
+    var target = typeof preservePath === 'string' && preservePath.trim() !== '' ? preservePath.trim() : '~/.dsh/kt-rewind/compaction-preserve.md'
+    return [
+      '这是 KT Rewind 插件的「必须保留的内容」规则文档，用来规定对话压缩时必须保留的内容。',
+      '',
+      '目标文件：' + target,
+      '这个文件保存后，每次压缩都会把它的内容逐字追加到交接指南末尾。',
+      '请直接用文件写入工具写入上面的路径（如果 KT Rewind 的 preserveDocSet 能力/工具可用，也可以调用它）；不要只把规则贴在聊天里。',
+      '',
+      '要求：',
+      '- 先读取该文件现有内容，保留已有规则，不要删除无关内容；',
+      '- 把要保留的规则按「每行一条」整理后写入；',
+      '- 写入后回读确认，再告诉用户具体改了哪些内容。',
+      '',
+      '我想加入的规则：',
+      '',
+    ].join('\n')
+  }
+
   /** 预设选项显示：主名 + 副 id（不重复拼接、不把“当前”塞进名字）。 */
   function presetOptionParts(entry) {
     var e = entry || {}
@@ -793,6 +813,33 @@
     return id ? '对话 · ' + shortIdText(id) : '未命名对话'
   }
 
+  /**
+   * 合并两批标题映射：incoming 按 id 覆盖 current，空值/非字符串不覆盖已有标题。
+   * 纯函数：不修改入参，非法入参按空对象兜底。
+   */
+  function mergeTitles(currentTitles, incomingTitles) {
+    var current = currentTitles && typeof currentTitles === 'object' && !Array.isArray(currentTitles) ? currentTitles : {}
+    var incoming = incomingTitles && typeof incomingTitles === 'object' && !Array.isArray(incomingTitles) ? incomingTitles : {}
+    var out = {}
+    Object.keys(current).forEach(function (id) { out[id] = current[id] })
+    Object.keys(incoming).forEach(function (id) {
+      var value = incoming[id]
+      if (typeof value === 'string' && value !== '') out[id] = value
+    })
+    return out
+  }
+
+  /** 把标题请求列表按固定大小切片（默认 100），纯函数不改入参。 */
+  function chunkTitleRequests(list, size) {
+    var source = Array.isArray(list) ? list : []
+    var limit = isFiniteNumber(size) && size >= 1 ? Math.floor(size) : 100
+    var chunks = []
+    for (var i = 0; i < source.length; i += limit) {
+      chunks.push(source.slice(i, i + limit))
+    }
+    return chunks
+  }
+
   function truncateMiddleText(text, maxChars) {
     var s = String(text || '')
     var limit = isFiniteNumber(maxChars) && maxChars > 8 ? maxChars : 36
@@ -838,6 +885,340 @@
     }
   }
 
+  /** token 估算值格式化：51900 → '51.9K'，950 → '950'。 */
+  function formatTokenCount(value) {
+    var n = Number(value)
+    if (!isFinite(n) || n < 0) return '0'
+    n = Math.round(n)
+    if (n < 1000) return String(n)
+    if (n < 1000000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'K'
+    return (n / 1000000).toFixed(1).replace(/\.0$/, '') + 'M'
+  }
+
+  function contextGuardMinTools(data) {
+    if (data == null || data.minTools == null || data.minTools === '') return 10
+    var m = Number(data.minTools)
+    return isFinite(m) && m >= 0 ? m : 10
+  }
+
+  function contextGuardDismissed(dismissedMap, serverName) {
+    if (!dismissedMap) return false
+    if (typeof dismissedMap.has === 'function') return dismissedMap.has(serverName)
+    if (Array.isArray(dismissedMap)) return dismissedMap.indexOf(serverName) !== -1
+    return dismissedMap[serverName] === true
+  }
+
+  /** 挑出当前对话需要展示询问/确认横幅的 server 列表（纯函数）。仅 confirm 项，已确认的 auto 不再返回。 */
+  function contextGuardBannerItems(data, dismissedMap) {
+    if (!data || typeof data !== 'object' || data.enabled !== true || data.askOnSession !== true) return []
+    if (!Array.isArray(data.servers)) return []
+    var minTools = contextGuardMinTools(data)
+    var out = []
+    for (var i = 0; i < data.servers.length; i++) {
+      var s = data.servers[i]
+      if (!s || typeof s !== 'object' || typeof s.serverName !== 'string' || !s.serverName) continue
+      if (contextGuardDismissed(dismissedMap, s.serverName)) continue
+      var tc = Number(s.toolCount)
+      var qualifies = isFinite(tc) && tc >= minTools
+      if (s.mode === 'ask') {
+        if (s.canManage !== false && qualifies) out.push(s)
+      } else if (s.mode === 'auto' && !s.acknowledged && qualifies) {
+        out.push(s)
+      }
+    }
+    return out
+  }
+
+  /** 挑出当前对话需要展示按需挂载状态条（loading/connected/error）的已确认 auto server（纯函数）。只受总开关控制。 */
+  function contextGuardStatusItems(data, dismissedMap) {
+    if (!data || typeof data !== 'object' || data.enabled !== true) return []
+    if (!Array.isArray(data.servers)) return []
+    var out = []
+    for (var i = 0; i < data.servers.length; i++) {
+      var s = data.servers[i]
+      if (!s || typeof s !== 'object' || typeof s.serverName !== 'string' || !s.serverName) continue
+      if (s.mode !== 'auto' || s.acknowledged !== true) continue
+      if (s.mountedStatus === 'loading') {
+        if (!contextGuardDismissed(dismissedMap, s.serverName + ':loading')) out.push(s)
+      } else if (s.mountedStatus === 'connected' && s.activeForSession !== false) {
+        if (!contextGuardDismissed(dismissedMap, s.serverName + ':connected')) out.push(s)
+      } else if (s.mountedStatus === 'error') {
+        if (!contextGuardDismissed(dismissedMap, s.serverName + ':error')) out.push(s)
+      }
+    }
+    return out
+  }
+
+  /** 状态条按钮集合（纯函数）：connected/loading 可关闭，error 可重试/忽略。 */
+  function contextGuardStatusActions(status) {
+    if (status === 'connected') return ['unload', 'dismiss']
+    if (status === 'loading') return ['dismiss']
+    if (status === 'error') return ['retry', 'dismiss']
+    return []
+  }
+
+  /** 恢复全局挂载但当前进程 loader 无法热启用时的重启提示（纯函数）。 */
+  function contextGuardRestartNotice(data, dismissedMap) {
+    if (!data || typeof data !== 'object' || data.enabled !== true) return ''
+    if (contextGuardDismissed(dismissedMap, '__restartRequired__')) return ''
+    var needed = data.restartRequired === true
+      || (Array.isArray(data.servers) && data.servers.some(function (s) { return s && s.restartRequired === true }))
+    return needed ? '已恢复全局挂载，重启 DSH 后生效' : ''
+  }
+
+  /** 关闭某条状态提示（纯函数），key 为 `${serverName}:${status}`。 */
+  function contextGuardDismissStatus(dismissedMap, serverName, status) {
+    var next = Object.assign({}, dismissedMap || {})
+    next[serverName + ':' + status] = true
+    return next
+  }
+
+  /** 清理已失效的状态条关闭记录：server 当前状态不再是该状态时删除对应 key（纯函数）。 */
+  function contextGuardPruneDismissed(dismissedMap, servers) {
+    if (!dismissedMap || typeof dismissedMap !== 'object' || !Array.isArray(servers)) return dismissedMap
+    var next = null
+    var statuses = ['loading', 'connected', 'error']
+    for (var i = 0; i < servers.length; i++) {
+      var s = servers[i]
+      if (!s || !s.serverName) continue
+      for (var j = 0; j < statuses.length; j++) {
+        var k = s.serverName + ':' + statuses[j]
+        var active = s.mountedStatus === statuses[j] && !(statuses[j] === 'connected' && s.activeForSession === false)
+        if (dismissedMap[k] && !active) {
+          if (!next) next = Object.assign({}, dismissedMap)
+          delete next[k]
+        }
+      }
+    }
+    return next || dismissedMap
+  }
+
+  /** 设置页 context 页签徽标：待确认（ask 或未 acknowledged）的 server 数。 */
+  function contextGuardPendingCount(data) {
+    if (!data || !Array.isArray(data.servers)) return 0
+    var count = 0
+    for (var i = 0; i < data.servers.length; i++) {
+      var s = data.servers[i]
+      if (s && typeof s === 'object' && (s.mode === 'ask' || !s.acknowledged)) count++
+    }
+    return count
+  }
+
+  /** 触发词输入（逗号/中文逗号/换行分隔）→ 去重小写非空数组。 */
+  function parseContextGuardTriggers(text) {
+    var parts = String(text == null ? '' : text).split(/[,，\n]/u)
+    var out = []
+    for (var i = 0; i < parts.length; i++) {
+      var kw = parts[i].trim().toLowerCase()
+      if (kw && out.indexOf(kw) === -1) out.push(kw)
+    }
+    return out
+  }
+
+  /** 请求序号闸门：只有最新一次请求的 token 有效（切会话 / 新请求后旧响应自动作废）。 */
+  function createRequestGate() {
+    var seq = 0
+    return {
+      next: function () { seq += 1; return seq },
+      current: function () { return seq },
+      isCurrent: function (token) { return token === seq },
+      invalidate: function () { seq += 1 },
+    }
+  }
+
+  /** 响应是否属于当前会话且是最新请求（纯函数）。 */
+  function contextGuardResponseCurrent(token, gate, responseSessionId, currentSessionId) {
+    if (!gate || typeof gate.isCurrent !== 'function' || !gate.isCurrent(token)) return false
+    return String(responseSessionId) === String(currentSessionId)
+  }
+
+  var CONTEXT_GUARD_CLOSED_PREFIX = 'kt-rewind:cg-dismissed:'
+  var CONTEXT_GUARD_CLOSED_LEGACY_PREFIX = 'kt-rewind:cg-connected:'
+
+  function contextGuardClosedStorageKey(sessionId) {
+    return CONTEXT_GUARD_CLOSED_PREFIX + String(sessionId == null ? '' : sessionId)
+  }
+
+  function resolveContextGuardStorage(storage) {
+    if (storage) return storage
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage) return localStorage
+    } catch {}
+    return null
+  }
+
+  /** 读取某会话已关闭的状态条记录，key 为 `${serverName}:${status}`。损坏 JSON / 不可用存储回退空对象。 */
+  function readContextGuardClosed(sessionId, storage) {
+    var store = resolveContextGuardStorage(storage)
+    if (!store) return {}
+    var out = {}
+    try {
+      var raw = store.getItem(contextGuardClosedStorageKey(sessionId))
+      if (raw == null) raw = store.getItem(CONTEXT_GUARD_CLOSED_LEGACY_PREFIX + String(sessionId == null ? '' : sessionId))
+      var parsed = raw ? JSON.parse(raw) : null
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return out
+      for (var key in parsed) {
+        if (parsed[key] !== true || typeof key !== 'string' || !key) continue
+        out[key.indexOf(':') > 0 ? key : key + ':connected'] = true
+      }
+    } catch {}
+    return out
+  }
+
+  /** 写入某会话已关闭的状态条记录；空记录移除 key；setItem 抛错（如 quota）返回 false。 */
+  function writeContextGuardClosed(sessionId, dismissedMap, storage) {
+    var store = resolveContextGuardStorage(storage)
+    if (!store) return false
+    try {
+      var out = {}
+      var map = dismissedMap && typeof dismissedMap === 'object' ? dismissedMap : {}
+      for (var key in map) {
+        if (map[key] === true && typeof key === 'string' && key.indexOf(':') > 0) out[key] = true
+      }
+      var storeKey = contextGuardClosedStorageKey(sessionId)
+      if (Object.keys(out).length === 0) store.removeItem(storeKey)
+      else store.setItem(storeKey, JSON.stringify(out))
+      try { store.removeItem(CONTEXT_GUARD_CLOSED_LEGACY_PREFIX + String(sessionId == null ? '' : sessionId)) } catch {}
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** 删除某会话的关闭记录（会话永久清理后调用）。 */
+  function removeContextGuardClosed(sessionId, storage) {
+    var store = resolveContextGuardStorage(storage)
+    if (!store) return false
+    try {
+      store.removeItem(contextGuardClosedStorageKey(sessionId))
+      store.removeItem(CONTEXT_GUARD_CLOSED_LEGACY_PREFIX + String(sessionId == null ? '' : sessionId))
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /** 清理不在 activeSessionIds 中的孤儿关闭记录，返回被删除的 storage key 列表。 */
+  function pruneContextGuardClosedStorage(activeSessionIds, storage) {
+    var store = resolveContextGuardStorage(storage)
+    if (!store) return []
+    var keep = {}
+    if (activeSessionIds && typeof activeSessionIds.forEach === 'function') {
+      activeSessionIds.forEach(function (id) { keep[String(id)] = true })
+    }
+    var removed = []
+    try {
+      var keys = []
+      for (var i = 0; i < store.length; i++) {
+        var key = store.key(i)
+        if (typeof key !== 'string') continue
+        if (key.indexOf(CONTEXT_GUARD_CLOSED_PREFIX) === 0 || key.indexOf(CONTEXT_GUARD_CLOSED_LEGACY_PREFIX) === 0) keys.push(key)
+      }
+      for (var j = 0; j < keys.length; j++) {
+        var prefix = keys[j].indexOf(CONTEXT_GUARD_CLOSED_PREFIX) === 0 ? CONTEXT_GUARD_CLOSED_PREFIX : CONTEXT_GUARD_CLOSED_LEGACY_PREFIX
+        var sid = keys[j].slice(prefix.length)
+        if (!keep[sid]) {
+          store.removeItem(keys[j])
+          removed.push(keys[j])
+        }
+      }
+    } catch {}
+    return removed
+  }
+
+  /** 批量操作结果摘要：全失败或部分失败给错误文案并列出失败数；0 成功且 0 总数返回 null；成功才给 ok 文案。 */
+  function summarizeBatchOutcome(kind, total, okCount, errors) {
+    var n = isFiniteNumber(total) ? total : 0
+    var ok = isFiniteNumber(okCount) ? okCount : 0
+    var errs = Array.isArray(errors) ? errors.filter(function (e) { return typeof e === 'string' && e }) : []
+    var fail = Math.max(n - ok, errs.length)
+    if (fail > 0) {
+      var label = kind === 'restore' ? '恢复' : kind === 'unarchive' ? '找回' : '清理'
+      var msg = label + '失败 ' + fail + ' 个'
+      if (ok > 0) msg += '（成功 ' + ok + ' 个）'
+      if (errs.length > 0) msg += '：' + errs[0]
+      return { ok: false, okCount: ok, failCount: fail, message: msg }
+    }
+    if (ok > 0) {
+      var success = kind === 'restore'
+        ? '已从回收站恢复 ' + ok + ' 个对话'
+        : kind === 'unarchive'
+          ? '已撤销归档，找回 ' + ok + ' 个对话'
+          : kind === 'purgeExpired'
+            ? '已永久清理 ' + ok + ' 个到期条目'
+            : '已永久清理 ' + ok + ' 个回收站条目'
+      return { ok: true, okCount: ok, failCount: 0, message: success }
+    }
+    return null
+  }
+
+  var HANDOFF_MAX_IMAGES = 6
+  var HANDOFF_IMAGE_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+
+  /** 归一化图片 MIME；不支持返回 null。 */
+  function normalizeHandoffImageType(type) {
+    if (typeof type !== 'string') return null
+    var t = type.trim().toLowerCase()
+    if (t === 'image/jpg') t = 'image/jpeg'
+    return HANDOFF_IMAGE_MEDIA_TYPES.indexOf(t) !== -1 ? t : null
+  }
+
+  /** 校验交接图片列表并清洗 name/base64，估算体积不超过单张 12MB、总计 30MB。 */
+  function validateHandoffImageList(list) {
+    if (!Array.isArray(list)) return { ok: true, images: [] }
+    if (list.length > HANDOFF_MAX_IMAGES) return { ok: false, error: '最多只能添加 ' + HANDOFF_MAX_IMAGES + ' 张图片' }
+    var images = []
+    var totalBytes = 0
+    for (var i = 0; i < list.length; i += 1) {
+      var item = list[i]
+      var label = item && typeof item.name === 'string' && item.name.trim() !== '' ? item.name.trim() : ('第 ' + (i + 1) + ' 张')
+      if (!item || typeof item !== 'object') return { ok: false, error: '图片「' + label + '」数据无效' }
+      var mediaType = normalizeHandoffImageType(item.mediaType)
+      if (!mediaType) return { ok: false, error: '图片「' + label + '」格式不支持，仅支持 PNG、JPEG、WebP 或 GIF' }
+      var data = typeof item.data === 'string' ? item.data.replace(/\s+/g, '') : ''
+      if (!data || !/^[A-Za-z0-9+/]+={0,2}$/.test(data) || data.length % 4 !== 0) {
+        return { ok: false, error: '图片「' + label + '」的 base64 数据无效' }
+      }
+      var bytes = Math.floor(data.length * 0.75)
+      if (bytes > 12 * 1024 * 1024) return { ok: false, error: '图片「' + label + '」超过 12MB，请先压缩' }
+      totalBytes += bytes
+      if (totalBytes > 30 * 1024 * 1024) return { ok: false, error: '图片总大小超过 30MB，请减少图片数量或压缩图片' }
+      var rawName = typeof item.name === 'string' ? item.name : ''
+      var keptChars = []
+      for (var ci = 0; ci < rawName.length; ci++) {
+        var code = rawName.charCodeAt(ci)
+        if (code > 31 && (code < 127 || code > 159)) keptChars.push(rawName[ci])
+      }
+      var name = keptChars.join('').trim().slice(0, 80)
+      images.push({ name: name || ('image-' + (i + 1)), mediaType: mediaType, data: data })
+    }
+    return { ok: true, images: images }
+  }
+
+  /** 按内容指纹合并图片，超过上限时保留前 maxCount 张并给出提示。 */
+  function mergeHandoffImages(current, additions, maxCount) {
+    var limit = maxCount || HANDOFF_MAX_IMAGES
+    var merged = Array.isArray(current) ? current.slice() : []
+    var adds = Array.isArray(additions) ? additions : []
+    var seen = {}
+    for (var i = 0; i < merged.length; i += 1) {
+      var d = merged[i] && typeof merged[i].data === 'string' ? merged[i].data : ''
+      seen[d.length + ':' + d.slice(0, 80)] = true
+    }
+    for (var j = 0; j < adds.length; j += 1) {
+      var item = adds[j]
+      if (!item || typeof item.data !== 'string' || !item.data) continue
+      var key = item.data.length + ':' + item.data.slice(0, 80)
+      if (seen[key]) continue
+      seen[key] = true
+      merged.push(item)
+    }
+    if (merged.length > limit) {
+      return { images: merged.slice(0, limit), error: '最多只能添加 ' + limit + ' 张图片' }
+    }
+    return { images: merged }
+  }
+
   var core = Object.freeze({
     PACKAGE: PACKAGE,
     PROJECTION_KEY: PROJECTION_KEY,
@@ -874,6 +1255,7 @@
     TIDY_FIELD_META: TIDY_FIELD_META,
     TIDY_PRESETS: TIDY_PRESETS,
     PRESERVE_TEMPLATES: PRESERVE_TEMPLATES,
+    buildPreserveAgentPrompt: buildPreserveAgentPrompt,
     presetOptionParts: presetOptionParts,
     modelOptionParts: modelOptionParts,
     effortLabelText: effortLabelText,
@@ -891,7 +1273,32 @@
     formatRelativeTimeText: formatRelativeTimeText,
     formatFullTimeText: formatFullTimeText,
     sessionDisplayTitle: sessionDisplayTitle,
+    mergeTitles: mergeTitles,
+    chunkTitleRequests: chunkTitleRequests,
     describeAuditEntry: describeAuditEntry,
+    formatTokenCount: formatTokenCount,
+    contextGuardBannerItems: contextGuardBannerItems,
+    contextGuardStatusItems: contextGuardStatusItems,
+    contextGuardStatusActions: contextGuardStatusActions,
+    contextGuardRestartNotice: contextGuardRestartNotice,
+    contextGuardDismissStatus: contextGuardDismissStatus,
+    contextGuardPruneDismissed: contextGuardPruneDismissed,
+    contextGuardPendingCount: contextGuardPendingCount,
+    parseContextGuardTriggers: parseContextGuardTriggers,
+    contextGuardMinTools: contextGuardMinTools,
+    createRequestGate: createRequestGate,
+    contextGuardResponseCurrent: contextGuardResponseCurrent,
+    contextGuardClosedStorageKey: contextGuardClosedStorageKey,
+    readContextGuardClosed: readContextGuardClosed,
+    writeContextGuardClosed: writeContextGuardClosed,
+    removeContextGuardClosed: removeContextGuardClosed,
+    pruneContextGuardClosedStorage: pruneContextGuardClosedStorage,
+    summarizeBatchOutcome: summarizeBatchOutcome,
+    HANDOFF_MAX_IMAGES: HANDOFF_MAX_IMAGES,
+    HANDOFF_IMAGE_MEDIA_TYPES: HANDOFF_IMAGE_MEDIA_TYPES,
+    normalizeHandoffImageType: normalizeHandoffImageType,
+    validateHandoffImageList: validateHandoffImageList,
+    mergeHandoffImages: mergeHandoffImages,
   })
 
   if (typeof globalScope !== 'undefined' && globalScope) {
@@ -1091,14 +1498,16 @@
         '.kt-r-dot-good { color: var(--kt-r-success); }',
         '.kt-r-dot-accent { color: var(--kt-r-accent-text); }',
         '.kt-r-dot-warn { color: var(--kt-r-warn); }',
-        '.kt-r-tabs { position: relative; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 2px; padding: 3px; border-radius: 12px; background: var(--kt-r-bg-card); border: 1px solid var(--kt-r-border); }',
-        '.kt-r-tabs-ind { position: absolute; top: 3px; bottom: 3px; left: 0; width: calc((100% - 10px) / 3); border-radius: 9px; background: var(--kt-r-tab-ind-bg); border: 1px solid var(--kt-r-tab-ind-border); box-shadow: var(--kt-r-tab-ind-shadow); transform: translate3d(0, 0, 0); pointer-events: none; will-change: transform; }',
+        '.kt-r-tabs { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px; padding: 3px; border-radius: 12px; background: var(--kt-r-bg-card); border: 1px solid var(--kt-r-border); }',
+        '.kt-r-tabs-ind { position: absolute; top: 3px; bottom: 3px; left: 0; width: calc((100% - 12px) / 4); border-radius: 9px; background: var(--kt-r-tab-ind-bg); border: 1px solid var(--kt-r-tab-ind-border); box-shadow: var(--kt-r-tab-ind-shadow); transform: translate3d(0, 0, 0); pointer-events: none; will-change: transform; }',
         '.kt-r-stage { position: relative; width: 100%; min-width: 0; }',
         '.kt-r-stage-item { width: 100%; min-width: 0; }',
         '.kt-r-stage-item[data-exiting="true"] { position: absolute; left: 0; right: 0; top: 0; pointer-events: none; }',
         '.kt-r-collapse { height: 0; opacity: 0; }',
         '.kt-r-collapse-inner { min-width: 0; }',
-        '.kt-r-tab { position: relative; z-index: 1; display: flex; align-items: center; justify-content: center; gap: 6px; height: 34px; min-width: 0; padding: 0 8px; border: 0; border-radius: 9px; background: transparent; color: var(--kt-r-text-muted); font-size: 12.5px; font-weight: 500; line-height: 20px; cursor: pointer; white-space: nowrap; transition: color 300ms var(--kt-r-ease-drawer), background-color 140ms ease, transform 200ms var(--kt-r-spring); }',
+        '.kt-r-tab { position: relative; z-index: 1; display: flex; align-items: center; justify-content: center; gap: 5px; height: 34px; min-width: 0; padding: 0 4px; border: 0; border-radius: 9px; background: transparent; color: var(--kt-r-text-muted); font-size: 12.5px; font-weight: 500; line-height: 20px; cursor: pointer; white-space: nowrap; transition: color 300ms var(--kt-r-ease-drawer), background-color 140ms ease, transform 200ms var(--kt-r-spring); }',
+        '.kt-rewind-cg-banner, .kt-rewind-cg-banner button, .kt-rewind-cg-banner input { font-family: var(--dsw-font-family, inherit); }',
+        '.kt-rewind-cg-banner *, .kt-rewind-cg-banner { box-sizing: border-box; }',
         '.kt-r-tab[aria-selected="true"] { color: var(--kt-r-text-strong); font-weight: 600; }',
         '.kt-r-tab:active { transform: scale(0.95); }',
         '.kt-r-tab svg { flex: none; opacity: 0.85; transition: color 240ms var(--kt-r-ease-drawer), opacity 160ms ease; }',
@@ -1381,6 +1790,13 @@
         '.kt-h-suggest-chip { height: 24px; font-size: 11px; padding: 0 8px; background: transparent; }',
         '.kt-h-focus-textarea { width: 100%; min-height: 88px; box-sizing: border-box; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--kt-r-border-strong); background: var(--kt-r-bg-well); color: var(--kt-r-text); font-family: var(--dsw-font-family, inherit); font-size: 13px; line-height: 1.55; resize: vertical; transition: border-color 160ms ease, box-shadow 160ms ease; }',
         '.kt-h-focus-textarea:focus { outline: none; border-color: var(--kt-r-accent); box-shadow: 0 0 0 3px var(--kt-r-accent-soft); }',
+        '.kt-h-image-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; flex-wrap: wrap; }',
+        '.kt-h-image-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }',
+        '.kt-h-image-thumb { position: relative; width: 56px; height: 56px; border-radius: 8px; overflow: hidden; border: 1px solid var(--kt-r-border-strong); background: var(--kt-r-bg-well); }',
+        '.kt-h-image-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }',
+        '.kt-h-image-remove { position: absolute; top: 2px; right: 2px; width: 18px; height: 18px; border-radius: 50%; border: none; background: rgba(0,0,0,0.62); color: #fff; font-size: 12px; line-height: 18px; padding: 0; cursor: pointer; display: flex; align-items: center; justify-content: center; }',
+        '.kt-h-image-remove:disabled { cursor: default; opacity: 0.6; }',
+        '.kt-h-image-drop-active .kt-h-focus-textarea { border-color: var(--kt-r-accent); box-shadow: 0 0 0 3px var(--kt-r-accent-soft); }',
         '@media (hover: hover) and (pointer: fine) {',
         '  .kt-h-select-btn:hover:not(:disabled) { border-color: var(--kt-r-accent-border); }',
         '}',
@@ -1598,6 +2014,7 @@
           : null
         return createElement(react.Fragment, null,
           degradedNotice,
+          createElement(ContextGuardBanner, { sessionId: sessionId }),
           createElement(GlobalDialogsHost, {
             onClose: closeGlobalDialog,
             onOpenSession: typeof props.openSession === 'function'
@@ -1993,7 +2410,15 @@
       var runtime = {
         call: null,
         _openSession: null,
+        _startSessionWithDraft: null,
         openSession: function (id) { if (typeof runtime._openSession === 'function') return runtime._openSession(id) },
+        startSessionWithDraft: function (prompt) {
+          if (typeof runtime._startSessionWithDraft !== 'function') {
+            showToast('warn', '当前宿主不支持直接新建对话，请手动新建对话后粘贴规则说明')
+            return false
+          }
+          return runtime._startSessionWithDraft(prompt)
+        },
       }
 
       function dismissMenu(menuPair) {
@@ -2015,6 +2440,325 @@
       function callTidy(method, args) {
         if (typeof runtime.call !== 'function') return Promise.reject(new Error('remote.ktRewind 未挂载'))
         return Promise.resolve().then(function () { return runtime.call(method, args) })
+      }
+
+      function contextGuardGetSnapshot(sessionId) {
+        var payload = { op: 'contextGuardGet' }
+        if (sessionId !== undefined && sessionId !== null && sessionId !== '') payload.sessionId = String(sessionId)
+        return callTidy('tidyCall', [JSON.stringify(payload)]).then(function (raw) {
+          return parseTidyInner(raw)
+        }, function (caught) {
+          return { ok: false, error: formatRemoteError(caught) }
+        })
+      }
+
+      function contextGuardActionSnapshot(actionBody, sessionId) {
+        var body = Object.assign({}, actionBody, { op: 'contextGuardAction' })
+        if (sessionId !== undefined && sessionId !== null && sessionId !== '') body.sessionId = String(sessionId)
+        return callTidy('tidyCall', [JSON.stringify(body)]).then(function (raw) {
+          return parseTidyInner(raw)
+        }, function (caught) {
+          return { ok: false, error: formatRemoteError(caught) }
+        })
+      }
+
+      /** 对话内轻量询问横幅：挂在 VisibilityHost（composer overlayAnchor）内，绝对定位于输入框上方。 */
+      function ContextGuardBanner(props) {
+        var sessionId = props.sessionId
+        var dataPair = useState(null)
+        var data = dataPair[0]
+        var setData = dataPair[1]
+        var dismissedPair = useState({})
+        var dismissed = dismissedPair[0]
+        var setDismissed = dismissedPair[1]
+        var busyPair = useState(null)
+        var busy = busyPair[0]
+        var setBusy = busyPair[1]
+        var errPair = useState(null)
+        var err = errPair[0]
+        var setErr = errPair[1]
+        var dataSessionRef = useRef(null)
+        var sessionRef = useRef(sessionId)
+        sessionRef.current = sessionId
+        var refreshGateRef = useRef(null)
+        if (!refreshGateRef.current) refreshGateRef.current = createRequestGate()
+        var actionGateRef = useRef(null)
+        if (!actionGateRef.current) actionGateRef.current = createRequestGate()
+        var busyRef = useRef(null)
+
+        useEffect(function () {
+          var cancelled = false
+          var inFlight = false
+          dataSessionRef.current = null
+          refreshGateRef.current.invalidate()
+          actionGateRef.current.invalidate()
+          busyRef.current = null
+          setData(null)
+          setDismissed(readContextGuardClosed(sessionId))
+          setErr(null)
+          setBusy(null)
+          function refresh() {
+            if (cancelled || inFlight) return Promise.resolve()
+            inFlight = true
+            var reqSession = sessionId
+            var token = refreshGateRef.current.next()
+            return contextGuardGetSnapshot(reqSession).then(function (out) {
+              inFlight = false
+              if (cancelled || !contextGuardResponseCurrent(token, refreshGateRef.current, reqSession, sessionRef.current)) return
+              if (out.ok && out.data && typeof out.data === 'object') {
+                dataSessionRef.current = reqSession
+                setData(out.data)
+                setErr(null)
+              } else {
+                setErr(out.error || '刷新状态失败，请稍后重试')
+              }
+            }, function (caught) {
+              inFlight = false
+              if (cancelled || !contextGuardResponseCurrent(token, refreshGateRef.current, reqSession, sessionRef.current)) return
+              setErr(formatRemoteError(caught) || '刷新状态失败，请稍后重试')
+            })
+          }
+          void refresh()
+          var timer = setInterval(refresh, 5000)
+          function onFocus() { if (!cancelled) void refresh() }
+          if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            window.addEventListener('focus', onFocus)
+          }
+          return function () {
+            cancelled = true
+            clearInterval(timer)
+            if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+              window.removeEventListener('focus', onFocus)
+            }
+          }
+          }, [sessionId])
+
+        useEffect(function () {
+          if (!data || !Array.isArray(data.servers)) return
+          if (dataSessionRef.current !== sessionId) return
+          setDismissed(function (prev) {
+            var next = contextGuardPruneDismissed(prev, data.servers)
+            if (next !== prev) writeContextGuardClosed(sessionId, next)
+            return next
+          })
+        }, [data, sessionId])
+
+        function dismissStatus(serverName, status) {
+          setDismissed(function (prev) {
+            var next = contextGuardDismissStatus(prev, serverName, status)
+            writeContextGuardClosed(sessionId, next)
+            return next
+          })
+        }
+
+        function runBannerAction(key, actionBody) {
+          if (busyRef.current) return
+          busyRef.current = key
+          setBusy(key)
+          setErr(null)
+          var reqSession = sessionId
+          var token = actionGateRef.current.next()
+          void contextGuardActionSnapshot(actionBody, reqSession).then(function (out) {
+            if (!contextGuardResponseCurrent(token, actionGateRef.current, reqSession, sessionRef.current)) return
+            busyRef.current = null
+            setBusy(null)
+            if (out.ok && out.data && typeof out.data === 'object') {
+              dataSessionRef.current = reqSession
+              setData(out.data)
+              setErr(null)
+            } else {
+              setErr(out.error || '操作失败，请稍后重试')
+            }
+          })
+        }
+
+        var items = contextGuardBannerItems(data, dismissed)
+        var statusItems = contextGuardStatusItems(data, dismissed)
+        var restartNotice = contextGuardRestartNotice(data, dismissed)
+        if (items.length === 0 && statusItems.length === 0 && !restartNotice && !err) return null
+
+        function bannerRowStyle(isError) {
+          return {
+            background: 'var(--kt-r-bg-card)',
+            border: '1px solid ' + (isError ? 'var(--kt-r-danger-border)' : 'var(--kt-r-border-strong)'),
+            borderRadius: '11px',
+            boxShadow: 'var(--kt-r-pop-shadow)',
+            padding: '7px 12px',
+            display: 'flex',
+            flexDirection: 'row',
+            flexWrap: 'wrap',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '8px',
+            color: isError ? 'var(--kt-r-danger)' : 'var(--kt-r-text)',
+            fontSize: '12px',
+            lineHeight: '18px',
+          }
+        }
+
+        var children = []
+        if (restartNotice) {
+          children.push(createElement('div', {
+            key: 'restart-required',
+            role: 'status',
+            style: bannerRowStyle(false),
+          },
+            createElement('span', { style: { minWidth: 0 } }, restartNotice),
+            createElement(KtBtn, {
+              key: 'dismiss', size: 'sm', variant: 'ghost',
+              onClick: function () {
+                setDismissed(function (prev) {
+                  var next = Object.assign({}, prev)
+                  next.__restartRequired__ = true
+                  writeContextGuardClosed(sessionId, next)
+                  return next
+                })
+              },
+            }, '关闭')))
+        }
+        if (err) {
+          children.push(createElement('div', {
+            key: 'err',
+            role: 'alert',
+            style: {
+              padding: '8px 12px',
+              borderRadius: '10px',
+              background: 'var(--kt-r-danger-bg)',
+              border: '1px solid var(--kt-r-danger-border)',
+              color: 'var(--kt-r-danger)',
+              fontSize: '12px',
+              lineHeight: '18px',
+              boxShadow: 'var(--kt-r-pop-shadow)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '8px',
+            },
+          },
+            createElement('span', { style: { minWidth: 0 } }, err),
+            createElement(KtBtn, {
+              size: 'sm', variant: 'ghost',
+              onClick: function () { setErr(null) },
+            }, '知道了')))
+        }
+        items.forEach(function (s) {
+          var isAuto = s.mode === 'auto'
+          var title = s.displayName || s.serverName
+          var text = isAuto
+            ? title + ' 已改为按需加载：平时完全不连接，用到才挂进当前对话（省约 ' + formatTokenCount(s.estimatedTokens) + '）。正常吗？'
+            : '全局挂载的 ' + title + '（' + (Number(s.toolCount) || 0) + ' 工具，约 ' + formatTokenCount(s.estimatedTokens) + '）挂在当前对话。这个配置正常吗？'
+          var buttons = isAuto
+            ? [
+                createElement(KtBtn, {
+                  key: 'ack', size: 'sm', variant: 'primary', disabled: busy !== null,
+                  onClick: function () { runBannerAction(s.serverName + ':ack', { action: 'acknowledge', server: s.serverName }) },
+                }, '正常，保持按需'),
+                createElement(KtBtn, {
+                  key: 'keep', size: 'sm', variant: 'outline', disabled: busy !== null,
+                  onClick: function () { runBannerAction(s.serverName + ':keep', { action: 'setMode', server: s.serverName, mode: 'keep' }) },
+                }, '恢复全局'),
+              ]
+            : [
+                createElement(KtBtn, {
+                  key: 'auto', size: 'sm', variant: 'primary', disabled: busy !== null,
+                  onClick: function () { runBannerAction(s.serverName + ':auto', { action: 'setMode', server: s.serverName, mode: 'auto' }) },
+                }, '改为按需加载'),
+                createElement(KtBtn, {
+                  key: 'keep', size: 'sm', variant: 'outline', disabled: busy !== null,
+                  onClick: function () { runBannerAction(s.serverName + ':keep', { action: 'setMode', server: s.serverName, mode: 'keep' }) },
+                }, '保持全局'),
+                createElement(KtBtn, {
+                  key: 'dismiss', size: 'sm', variant: 'ghost', disabled: busy !== null,
+                  onClick: function () {
+                    setDismissed(function (prev) { var next = Object.assign({}, prev); next[s.serverName] = true; return next })
+                  },
+                }, '忽略'),
+              ]
+          children.push(createElement('div', {
+            key: s.serverName,
+            'data-kt-cg-server': s.serverName,
+            style: bannerRowStyle(false),
+          },
+            createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '7px', flex: '1 1 260px', minWidth: 0 } },
+              createElement('span', { style: { color: 'var(--kt-r-accent-text)', display: 'inline-flex', flex: 'none' }, 'aria-hidden': 'true' }, ktIcon('shield', 14)),
+              createElement('span', { style: { minWidth: 0 } }, text)),
+            createElement('div', { style: { display: 'flex', flex: 'none', alignItems: 'center', gap: '6px' } }, buttons)))
+        })
+        statusItems.forEach(function (s) {
+          var title = s.displayName || s.serverName
+          var status = s.mountedStatus
+          var text = ''
+          var buttons = []
+          var actions = contextGuardStatusActions(status)
+          if (status === 'loading') {
+            text = '正在连接 ' + title + ' 工具…'
+          } else if (status === 'connected') {
+            text = title + ' 工具已挂载到当前对话（' + (Number(s.toolCount) || 0) + ' 个，未用其他对话不受影响）'
+          } else {
+            text = title + ' 按需挂载失败：' + (s.mountError || '连接失败')
+          }
+          if (actions.indexOf('unload') !== -1) {
+            buttons.push(createElement(KtBtn, {
+              key: 'unload', size: 'sm', variant: 'outline', disabled: busy !== null,
+              onClick: function () {
+                runBannerAction(s.serverName + ':unload', { action: 'enableForSession', server: s.serverName, sessionId: sessionId, enabled: false })
+              },
+            }, '断开并卸载'))
+          }
+          if (actions.indexOf('retry') !== -1) {
+            buttons.push(createElement(KtBtn, {
+              key: 'retry', size: 'sm', variant: 'outline', disabled: busy !== null,
+              onClick: function () {
+                setDismissed(function (prev) {
+                  if (!prev[s.serverName + ':error']) return prev
+                  var next = Object.assign({}, prev)
+                  delete next[s.serverName + ':error']
+                  return next
+                })
+                runBannerAction(s.serverName + ':retry', { action: 'enableForSession', server: s.serverName, sessionId: sessionId, enabled: true })
+              },
+            }, '重试挂载'))
+          }
+          if (actions.indexOf('dismiss') !== -1) {
+            buttons.push(createElement(KtBtn, {
+              key: 'dismiss', size: 'sm', variant: 'ghost',
+              onClick: function () { dismissStatus(s.serverName, status) },
+            }, status === 'error' ? '忽略' : '关闭'))
+          }
+          children.push(createElement('div', {
+            key: 'status:' + s.serverName,
+            'data-kt-cg-status': status,
+            'data-kt-cg-server': s.serverName,
+            role: status === 'error' ? 'alert' : 'status',
+            style: bannerRowStyle(status === 'error'),
+          },
+            createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '7px', flex: '1 1 260px', minWidth: 0 } },
+              status === 'loading'
+                ? createElement('span', { style: { display: 'inline-flex', flex: 'none' } }, ktSpin())
+                : createElement('span', { style: { color: status === 'error' ? 'var(--kt-r-danger)' : 'var(--kt-r-accent-text)', display: 'inline-flex', flex: 'none' }, 'aria-hidden': 'true' }, ktIcon(status === 'error' ? 'alert' : 'shield', 14)),
+              createElement('span', { style: { minWidth: 0 } }, text)),
+            buttons.length > 0
+              ? createElement('div', { style: { display: 'flex', flex: 'none', alignItems: 'center', gap: '6px' } }, buttons)
+              : null))
+        })
+
+        return createElement('div', {
+          className: 'kt-rewind-cg-banner',
+          'data-kt-cg-banner': '',
+          style: {
+            position: 'absolute',
+            bottom: 'calc(100% + 8px)',
+            left: 0,
+            right: 0,
+            width: '100%',
+            maxWidth: '680px',
+            margin: '0 auto',
+            zIndex: 40,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '8px',
+          },
+        }, children)
       }
 
       // --- 自定义下拉选择器（select-only combobox + portal 浮层，不被弹窗滚动区裁切）。---
@@ -2290,9 +3034,175 @@
         var teamPair = useState(false)
         var teamEnabled = teamPair[0]
         var setTeamEnabled = teamPair[1]
+        var imagesPair = useState([])
+        var images = imagesPair[0]
+        var setImages = imagesPair[1]
+        var draftStatusPair = useState('idle')
+        var draftStatus = draftStatusPair[0]
+        var setDraftStatus = draftStatusPair[1]
+        var dragPair = useState(false)
+        var dragActive = dragPair[0]
+        var setDragActive = dragPair[1]
+        var readingPair = useState(false)
+        var readingImages = readingPair[0]
+        var setReadingImages = readingPair[1]
+        var fileInputRef = useRef(null)
+        var imagesRef = useRef([])
         var closeTimerRef = useRef(null)
         var focusRef = useRef(null)
         var selRef = useRef(null)
+        imagesRef.current = images
+
+        function cleanImageFileName(raw, index) {
+          var text = String(raw || '')
+          var kept = []
+          for (var ci = 0; ci < text.length; ci++) {
+            var code = text.charCodeAt(ci)
+            if (code > 31 && (code < 127 || code > 159)) kept.push(text[ci])
+          }
+          var name = kept.join('').trim()
+          if (name.length > 80) {
+            var dot = name.lastIndexOf('.')
+            var ext = dot > 0 ? name.slice(dot) : ''
+            if (ext.length < 20) name = name.slice(0, 80 - ext.length) + ext
+            else name = name.slice(0, 80)
+          }
+          return name || ('image-' + (index || 1))
+        }
+
+        function imageMediaTypeOf(file) {
+          var direct = normalizeHandoffImageType(file && file.type)
+          if (direct) return direct
+          var name = String((file && file.name) || '').toLowerCase()
+          if (/\.png$/i.test(name)) return 'image/png'
+          if (/\.jpe?g$/i.test(name)) return 'image/jpeg'
+          if (/\.webp$/i.test(name)) return 'image/webp'
+          if (/\.gif$/i.test(name)) return 'image/gif'
+          return null
+        }
+
+        function readFileDataUrl(file) {
+          return new Promise(function (resolve, reject) {
+            var reader = new FileReader()
+            reader.onload = function () { resolve(String(reader.result || '')) }
+            reader.onerror = function () { reject(new Error('读取图片失败：' + (file.name || ''))) }
+            reader.readAsDataURL(file)
+          })
+        }
+
+        function dataUrlBase64(dataUrl) {
+          var comma = dataUrl.indexOf(',')
+          return comma === -1 ? dataUrl : dataUrl.slice(comma + 1)
+        }
+
+        function loadImageElement(src) {
+          return new Promise(function (resolve, reject) {
+            var img = new Image()
+            img.onload = function () { resolve(img) }
+            img.onerror = function () { reject(new Error('图片解码失败')) }
+            img.src = src
+          })
+        }
+
+        function loadDecodedImage(file, dataUrl) {
+          if (typeof createImageBitmap === 'function') {
+            return createImageBitmap(file).then(function (bmp) {
+              return { el: bmp, width: bmp.width, height: bmp.height, close: function () { if (bmp.close) bmp.close() } }
+            }, function () {
+              return loadImageElement(dataUrl).then(function (img) {
+                return { el: img, width: img.naturalWidth || img.width, height: img.naturalHeight || img.height, close: null }
+              })
+            })
+          }
+          return loadImageElement(dataUrl).then(function (img) {
+            return { el: img, width: img.naturalWidth || img.width, height: img.naturalHeight || img.height, close: null }
+          })
+        }
+
+        function compressHandoffImage(file, dataUrl, mediaType) {
+          return loadDecodedImage(file, dataUrl).then(function (decoded) {
+            try {
+              var w = decoded.width || 0
+              var h = decoded.height || 0
+              if (!w || !h) throw new Error('invalid image size')
+              var scale = Math.min(1, 1920 / Math.max(w, h))
+              if (file.size <= 1.2 * 1024 * 1024 && scale === 1) {
+                if (decoded.close) decoded.close()
+                return { mediaType: mediaType, data: dataUrlBase64(dataUrl) }
+              }
+              var canvas = document.createElement('canvas')
+              canvas.width = Math.max(1, Math.round(w * scale))
+              canvas.height = Math.max(1, Math.round(h * scale))
+              var outType = mediaType === 'image/png' ? 'image/png' : (mediaType === 'image/webp' ? 'image/webp' : 'image/jpeg')
+              var ctx2d = canvas.getContext('2d')
+              if (outType === 'image/jpeg') {
+                ctx2d.fillStyle = '#ffffff'
+                ctx2d.fillRect(0, 0, canvas.width, canvas.height)
+              }
+              ctx2d.drawImage(decoded.el, 0, 0, canvas.width, canvas.height)
+              if (decoded.close) decoded.close()
+              var outUrl = canvas.toDataURL(outType, outType === 'image/png' ? undefined : 0.88)
+              return { mediaType: outType, data: dataUrlBase64(outUrl) }
+            } catch {
+              if (decoded.close) decoded.close()
+              return { mediaType: mediaType, data: dataUrlBase64(dataUrl) }
+            }
+          }, function () {
+            return { mediaType: mediaType, data: dataUrlBase64(dataUrl) }
+          })
+        }
+
+        function fileToHandoffImage(file, index) {
+          var mediaType = imageMediaTypeOf(file)
+          if (!mediaType) return Promise.reject(new Error('图片「' + (file.name || '') + '」格式不支持，仅支持 PNG、JPEG、WebP 或 GIF'))
+          if (file.size > 12 * 1024 * 1024) return Promise.reject(new Error('图片超过 12MB，请先压缩：' + (file.name || '')))
+          return readFileDataUrl(file).then(function (dataUrl) {
+            var name = cleanImageFileName(file.name, index)
+            var makeItem = function (type, base64) {
+              return { id: Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8), name: name, mediaType: type, data: base64, preview: 'data:' + type + ';base64,' + base64 }
+            }
+            if (mediaType === 'image/gif') return makeItem(mediaType, dataUrlBase64(dataUrl))
+            return compressHandoffImage(file, dataUrl, mediaType).then(function (res) { return makeItem(res.mediaType, res.data) })
+          })
+        }
+
+        function addImageFiles(fileList) {
+          if (pending) return
+          var all = fileList ? Array.prototype.slice.call(fileList) : []
+          var imageFiles = all.filter(function (file) {
+            if (!file) return false
+            var typeOk = typeof file.type === 'string' && file.type.toLowerCase().indexOf('image/') === 0
+            var extOk = /\.(png|jpe?g|webp|gif)$/i.test(file.name || '')
+            return typeOk || extOk
+          })
+          if (imageFiles.length === 0) {
+            if (all.length > 0) setError('请选择 PNG、JPEG、WebP 或 GIF 图片')
+            return
+          }
+          setReadingImages(true)
+          Promise.all(imageFiles.map(function (file, idx) {
+            return fileToHandoffImage(file, imagesRef.current.length + idx + 1).then(
+              function (item) { return { item: item } },
+              function (err) { return { error: err && err.message ? err.message : '读取图片失败' } }
+            )
+          })).then(function (results) {
+            var batchItems = []
+            var firstError = null
+            results.forEach(function (r) {
+              if (r.item) batchItems.push(r.item)
+              else if (r.error && !firstError) firstError = r.error
+            })
+            var merged = mergeHandoffImages(imagesRef.current, batchItems)
+            imagesRef.current = merged.images
+            setImages(merged.images)
+            setReadingImages(false)
+            if (firstError) setError(firstError)
+            else if (merged.error) setError(merged.error)
+          }, function (err) {
+            setReadingImages(false)
+            setError(err && err.message ? err.message : '读取图片失败')
+          })
+        }
 
         useEffect(function () {
           return function () { if (closeTimerRef.current) clearTimeout(closeTimerRef.current) }
@@ -2375,11 +3285,26 @@
             setEffort(wantedEffort)
             setPreset(wantedPreset)
             setTeamEnabled(current.teamEnabled === true && data.teamAvailable !== false)
+            setDraftStatus(data.draft && typeof data.draft.status === 'string' ? data.draft.status : 'idle')
             return loaded
           }, function (caught) { if (!cancelled) setOptionsError(formatRemoteError(caught)); return null })
           optionsPromiseRef.current = p
           return function () { cancelled = true }
         }, [state.sessionId])
+
+        useEffect(function () {
+          if (draftStatus !== 'preparing' || typeof state.sessionId !== 'string' || state.sessionId === '') return undefined
+          var attempts = 0
+          var timer = setInterval(function () {
+            attempts += 1
+            if (attempts > 16) { clearInterval(timer); return }
+            callTidy('tidyCall', [JSON.stringify({ op: 'handoffDraftStatus', sessionId: state.sessionId })]).then(function (raw) {
+              var out = parseTidyInner(raw)
+              if (out.ok && out.data && typeof out.data.status === 'string') setDraftStatus(out.data.status)
+            }, function () {})
+          }, 2500)
+          return function () { clearInterval(timer) }
+        }, [state.sessionId, draftStatus])
 
         function chooseModel(encoded) {
           var pair
@@ -2404,15 +3329,27 @@
           var selEffort = curSel.effort !== undefined ? curSel.effort : effort
           var selTeam = curSel.teamEnabled !== undefined ? curSel.teamEnabled : teamEnabled
           var useOpts = loadedOpts !== undefined ? loadedOpts : options
+          var imagePayload = images.map(function (item) { return { name: item.name, mediaType: item.mediaType, data: item.data } })
+          var imgCheck = validateHandoffImageList(imagePayload)
+          if (!imgCheck.ok) {
+            setPending(false)
+            setError(imgCheck.error)
+            return
+          }
           var request
           if (!useOpts) {
-            request = callTidy('handoffSession', [state.sessionId, focus.trim()])
+            if (imgCheck.images.length > 0) {
+              request = callTidy('handoffSessionWithOptions', [state.sessionId, focus.trim(), JSON.stringify({ images: imgCheck.images })])
+            } else {
+              request = callTidy('handoffSession', [state.sessionId, focus.trim()])
+            }
           } else {
             var groups = groupsOf(useOpts)
             var meta = findModel(groups, selProvider, selModel)
             var efforts = meta && meta.reasoning && Array.isArray(meta.reasoning.efforts) ? meta.reasoning.efforts : []
             var payload = { teamEnabled: useOpts.teamAvailable === false ? false : !!selTeam }
             if (selPreset !== '') payload.agentPreset = selPreset
+            if (imgCheck.images.length > 0) payload.images = imgCheck.images
             if (selProvider !== '' && selModel !== '') {
               payload.provider = selProvider
               payload.model = selModel
@@ -2622,7 +3559,7 @@
           createElement('div', { className: 'kt-h-field' },
             createElement('div', { className: 'kt-h-label-row' },
               createElement('label', { htmlFor: 'kt-h-focus-textarea', style: { fontSize: '12.5px', fontWeight: 600, color: 'var(--kt-r-text-strong)' } }, '下一段重点（可选）'),
-              createElement('span', { className: 'kt-h-label-meta' }, focus.length > 0 ? focus.length + ' 字' : '不填则由摘要自动接续')),
+              createElement('span', { className: 'kt-h-label-meta' }, focus.length > 0 ? (focus.length + ' 字' + (draftStatus === 'ready' ? ' · 摘要已预写' : '')) : (draftStatus === 'ready' ? '摘要已预写 · 生成更快' : draftStatus === 'preparing' ? '后台正在预写摘要…' : '不填则由摘要自动接续'))),
             createElement('div', { className: 'kt-h-suggest-row' },
               suggestions.map(function (s) {
                 return createElement('button', {
@@ -2630,24 +3567,88 @@
                   onClick: function () { setFocus(function (curFocus) { return curFocus.indexOf(s) !== -1 ? curFocus : (curFocus.trim() ? curFocus.replace(/\s+$/u, '') + '；' + s : s) }) },
                 }, s)
               })),
-            createElement('textarea', {
-              id: 'kt-h-focus-textarea',
-              ref: focusRef,
-              className: 'kt-h-focus-textarea',
-              rows: 3,
-              'data-kt-rewind-handoff-focus': '',
-              placeholder: '例如：继续完成对话框清理并跑测试…',
-              value: focus,
-              disabled: pending,
-              onChange: function (event) { setFocus(event.target.value) },
-              onKeyDown: function (event) {
-                if (event && (event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-                  event.preventDefault()
-                  event.stopPropagation()
-                  submit()
+            createElement('div', {
+              className: dragActive ? 'kt-h-image-drop-active' : '',
+              onDragOver: function (event) {
+                event.preventDefault()
+                if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+                if (!pending && !dragActive) setDragActive(true)
+              },
+              onDragLeave: function () { setDragActive(false) },
+              onDrop: function (event) {
+                event.preventDefault()
+                event.stopPropagation()
+                setDragActive(false)
+                if (!pending && event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length > 0) {
+                  addImageFiles(event.dataTransfer.files)
                 }
               },
-            })),
+            },
+              createElement('textarea', {
+                id: 'kt-h-focus-textarea',
+                ref: focusRef,
+                className: 'kt-h-focus-textarea',
+                rows: 3,
+                'data-kt-rewind-handoff-focus': '',
+                placeholder: '例如：继续完成对话框清理并跑测试…',
+                value: focus,
+                disabled: pending,
+                onChange: function (event) { setFocus(event.target.value) },
+                onPaste: function (event) {
+                  var items = event.clipboardData && event.clipboardData.items ? Array.prototype.slice.call(event.clipboardData.items) : []
+                  var files = items.filter(function (it) { return it && it.kind === 'file' && /^image\//i.test(it.type || '') }).map(function (it) { return it.getAsFile() }).filter(Boolean)
+                  if (files.length > 0) {
+                    event.preventDefault()
+                    if (!pending) addImageFiles(files)
+                  }
+                },
+                onKeyDown: function (event) {
+                  if (event && (event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    submit()
+                  }
+                },
+              })),
+            createElement('div', { className: 'kt-h-image-row' },
+              createElement('input', {
+                type: 'file',
+                accept: 'image/png,image/jpeg,image/webp,image/gif',
+                multiple: true,
+                style: { display: 'none' },
+                ref: fileInputRef,
+                'aria-label': '选择交接图片',
+                onChange: function (event) {
+                  if (event.target.files) addImageFiles(event.target.files)
+                  event.target.value = ''
+                },
+              }),
+              createElement('button', {
+                type: 'button',
+                className: 'kt-r-chip kt-h-suggest-chip',
+                disabled: pending || readingImages,
+                onClick: function () { if (fileInputRef.current) fileInputRef.current.click() },
+                title: '支持 PNG / JPEG / WebP / GIF，可直接粘贴或拖入',
+              }, ktIcon('image', 13), images.length > 0 ? ('图片 ' + images.length + '/6') : '添加图片'),
+              readingImages ? createElement('span', { style: { fontSize: '12px', color: 'var(--kt-r-text-muted)' } }, '处理图片中…') : null),
+            images.length > 0
+              ? createElement('div', { className: 'kt-h-image-list' },
+                  images.map(function (item) {
+                    return createElement('div', { key: item.id, className: 'kt-h-image-thumb' },
+                      createElement('img', { src: item.preview, alt: item.name, title: item.name }),
+                      createElement('button', {
+                        type: 'button',
+                        className: 'kt-h-image-remove',
+                        'aria-label': '移除图片 ' + item.name,
+                        disabled: pending,
+                        onClick: function () {
+                          var next = imagesRef.current.filter(function (entry) { return entry.id !== item.id })
+                          imagesRef.current = next
+                          setImages(next)
+                        },
+                      }, '×'))
+                  }))
+              : null),
 
           error ? createElement(KtNotice, { kind: 'error', text: error, onDismiss: function () { setError(null) } }) : null
         )
@@ -2744,21 +3745,57 @@
         var pair = useState(null)
         var info = pair[0]
         var setInfo = pair[1]
+        var errPair = useState(null)
+        var error = errPair[0]
+        var setError = errPair[1]
+        var tickPair = useState(0)
+        var tick = tickPair[0]
+        var setTick = tickPair[1]
         useEffect(function () {
           var alive = true
+          setInfo(null)
+          setError(null)
           callTidy('tidyCall', [JSON.stringify({ op: 'sessionInfo', sessionId: sessionId })]).then(function (raw) {
             if (!alive) return
             var out = parseTidyInner(raw)
-            if (out.ok && out.data && typeof out.data === 'object') setInfo(out.data)
-          }, function () { /* 菜单项保持禁用 */ })
+            if (out.ok && out.data && typeof out.data === 'object') {
+              setInfo(out.data)
+              setError(null)
+            } else {
+              setError(out.error || '读取会话信息失败')
+            }
+          }, function (caught) {
+            if (!alive) return
+            setError(formatRemoteError(caught) || '读取会话信息失败')
+          })
           return function () { alive = false }
-        }, [sessionId])
-        return info
+        }, [sessionId, tick])
+        return {
+          info: info,
+          error: error,
+          reload: function () { setTick(function (n) { return n + 1 }) },
+        }
+      }
+
+      function SessionInfoErrorItem(props) {
+        return createElement('button', {
+          type: 'button',
+          role: 'menuitem',
+          className: 'kt-rewind-menu-item',
+          'data-kt-rewind-menu': props.menu,
+          title: props.error || '',
+          onClick: function () {
+            dismissMenu(props.menuPair)
+            props.onRetry()
+          },
+        }, '会话信息读取失败，点击重试')
       }
 
       function HandoffMenuItem(props) {
         var menuPair = typeof props.useMenuOpenState === 'function' ? props.useMenuOpenState() : null
-        var info = useSessionExtraInfo(props.sessionId)
+        var extra = useSessionExtraInfo(props.sessionId)
+        var info = extra.info
+        if (extra.error && !info) return createElement(SessionInfoErrorItem, { menu: 'handoff', menuPair: menuPair, error: extra.error, onRetry: extra.reload })
         if (info && isHandoffBlockedOrigin(info.origin)) return null
         return createElement('button', {
           type: 'button',
@@ -2774,11 +3811,13 @@
 
       function ProtectMenuItem(props) {
         var menuPair = typeof props.useMenuOpenState === 'function' ? props.useMenuOpenState() : null
-        var info = useSessionExtraInfo(props.sessionId)
+        var extra = useSessionExtraInfo(props.sessionId)
+        var info = extra.info
         var busyPair = useState(false)
         var busy = busyPair[0]
         var setBusy = busyPair[1]
         var label = info && info.protected ? '取消保护' : '保护对话'
+        if (extra.error && !info) return createElement(SessionInfoErrorItem, { menu: 'protect', menuPair: menuPair, error: extra.error, onRetry: extra.reload })
 
         function click() {
           if (!info || busy) return
@@ -2790,6 +3829,7 @@
             var out = parseTidyInner(raw)
             if (!out.ok) { showToast('error', out.error); return }
             showToast('ok', info.protected ? '已取消保护' : '已保护该对话（不自动归档、永不删除）')
+            extra.reload()
           }, function (caught) {
             setBusy(false)
             showToast('error', formatRemoteError(caught))
@@ -2808,7 +3848,8 @@
 
       function ArchiveMenuItem(props) {
         var menuPair = typeof props.useMenuOpenState === 'function' ? props.useMenuOpenState() : null
-        var info = useSessionExtraInfo(props.sessionId)
+        var extra = useSessionExtraInfo(props.sessionId)
+        var info = extra.info
         var busyPair = useState(false)
         var busy = busyPair[0]
         var setBusy = busyPair[1]
@@ -2816,6 +3857,7 @@
         var blocked = !!info && !archived && (info.live === true || info.pinned === true)
         var label = archived ? '取消归档' : '立即归档'
         var reason = !info ? '' : blocked ? (info.pinned ? '置顶对话不可归档（先取消置顶）' : '会话正在使用中') : ''
+        if (extra.error && !info) return createElement(SessionInfoErrorItem, { menu: 'archive', menuPair: menuPair, error: extra.error, onRetry: extra.reload })
 
         function click() {
           if (!info || busy || blocked) return
@@ -2827,6 +3869,7 @@
             var out = parseTidyInner(raw)
             if (!out.ok) { showToast('error', out.error); return }
             showToast('ok', archived ? '已取消归档' : '已归档该对话')
+            extra.reload()
           }, function (caught) {
             setBusy(false)
             showToast('error', formatRemoteError(caught))
@@ -2846,9 +3889,11 @@
 
       function TrashMenuItem(props) {
         var menuPair = typeof props.useMenuOpenState === 'function' ? props.useMenuOpenState() : null
-        var info = useSessionExtraInfo(props.sessionId)
+        var extra = useSessionExtraInfo(props.sessionId)
+        var info = extra.info
         var blocked = !!info && (info.live === true || info.pinned === true || info.protected === true)
         var reason = !info ? '' : info.live ? '会话正在使用中' : info.pinned ? '置顶对话不可删除（先取消置顶）' : info.protected ? '受保护的对话永不删除（先取消保护）' : ''
+        if (extra.error && !info) return createElement(SessionInfoErrorItem, { menu: 'trash', menuPair: menuPair, error: extra.error, onRetry: extra.reload })
 
         return createElement('button', {
           type: 'button',
@@ -2875,7 +3920,6 @@
       var KT_ICON_PATHS = {
         layers: ['M12 3 L21 7.5 L12 12 L3 7.5 Z', 'M3 12 L12 16.5 L21 12', 'M3 16.5 L12 21 L21 16.5'],
         sliders: ['M4 7 H10', 'M14 7 H20', 'M4 17 H14', 'M18 17 H20', 'M10 4.5 V9.5', 'M14 14.5 V19.5'],
-        sliders2: ['M4 7 H10', 'M14 7 H20', 'M4 17 H14', 'M18 17 H20', 'M10 4.5 V9.5', 'M14 14.5 V19.5'],
         trash: ['M4 7 H20', 'M9 7 V4.5 H15 V7', 'M6.5 7 L7.5 20 H16.5 L17.5 7', 'M10 11 V16', 'M14 11 V16'],
         archive: ['M3.5 4.5 H20.5 V8.5 H3.5 Z', 'M5 8.5 V19.5 H19 V8.5', 'M10 12 H14'],
         shield: ['M12 3 L20 6 V11.5 C20 16.5 16.5 19.8 12 21 C7.5 19.8 4 16.5 4 11.5 V6 Z', 'M9 12 L11.2 14.2 L15.2 10'],
@@ -2900,6 +3944,7 @@
         eraser: ['M6 20 H21', 'M4.5 15.5 L13 7 A2 2 0 0 1 16 7 L20 11 A2 2 0 0 1 20 14 L13.5 20.5 H8.5 Z', 'M8.5 11.5 L15.5 18.5'],
         lock: ['M6 11 H18 V20 H6 Z', 'M8.5 11 V7.5 A3.5 3.5 0 0 1 15.5 7.5 V11'],
         sparkle: ['M12 3 L14.2 9.8 L21 12 L14.2 14.2 L12 21 L9.8 14.2 L3 12 L9.8 9.8 Z'],
+        image: ['M4 5 H20 V19 H4 Z', 'M4 15 L9 10 L13 14 L16 11 L20 15', 'M9 9 H9.01'],
       }
 
       function ktIcon(name, size) {
@@ -3411,6 +4456,309 @@
           props.children)
       }
 
+      function ContextGuardMinToolsRow(props) {
+        var valueProp = Math.max(1, Math.floor(Number(props.value) || 10))
+        var draftPair = useState(String(valueProp))
+        var draft = draftPair[0]
+        var setDraft = draftPair[1]
+        var focusedRef = useRef(false)
+        useEffect(function () {
+          if (!focusedRef.current) setDraft(String(valueProp))
+        }, [valueProp])
+        function commit() {
+          var n = Number(String(draft).trim())
+          if (!isFinite(n) || n < 1) {
+            setDraft(String(valueProp))
+            return
+          }
+          n = Math.min(10000, Math.floor(n))
+          setDraft(String(n))
+          if (n !== valueProp) props.onSave(n)
+        }
+        return createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap', paddingTop: '4px' } },
+          createElement('div', { style: { minWidth: 0 } },
+            createElement('div', { className: 'kt-r-switch-title' }, '最少工具数阈值'),
+            createElement('div', { className: 'kt-r-switch-desc' }, '全局挂载工具数达到该值才视为重型 MCP 并提示询问')),
+          createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flex: 'none' } },
+            createElement('input', {
+              type: 'number',
+              inputMode: 'numeric',
+              min: 1,
+              max: 10000,
+              className: 'kt-r-input kt-r-input-num',
+              value: draft,
+              disabled: props.disabled === true,
+              'aria-label': '最少工具数阈值',
+              'data-kt-cg-min-tools': '',
+              onFocus: function () { focusedRef.current = true },
+              onBlur: function () { focusedRef.current = false; commit() },
+              onChange: function (e) { setDraft(e && e.target ? String(e.target.value) : '') },
+              onKeyDown: function (e) {
+                if (e.key === 'Enter' && e.target && typeof e.target.blur === 'function') e.target.blur()
+              },
+            }),
+            createElement('span', { className: 'kt-r-input-suffix' }, '个工具')))
+      }
+
+      function ContextGuardIdleUnloadRow(props) {
+        var rawValue = Number(props.value)
+        var valueProp = isFinite(rawValue) && rawValue >= 0 ? Math.floor(rawValue) : 30
+        var draftPair = useState(String(valueProp))
+        var draft = draftPair[0]
+        var setDraft = draftPair[1]
+        var focusedRef = useRef(false)
+        useEffect(function () {
+          if (!focusedRef.current) setDraft(String(valueProp))
+        }, [valueProp])
+        function commit() {
+          var n = Number(String(draft).trim())
+          if (!isFinite(n) || n < 0) {
+            setDraft(String(valueProp))
+            return
+          }
+          n = Math.min(100000, Math.floor(n))
+          setDraft(String(n))
+          if (n !== valueProp) props.onSave(n)
+        }
+        return createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap', paddingTop: '4px' } },
+          createElement('div', { style: { minWidth: 0 } },
+            createElement('div', { className: 'kt-r-switch-title' }, '闲置自动卸载（分钟）'),
+            createElement('div', { className: 'kt-r-switch-desc' }, '按需挂载的工具超过该时长未用会自动断开连接；0 表示不自动卸载')),
+          createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flex: 'none' } },
+            createElement('input', {
+              type: 'number',
+              inputMode: 'numeric',
+              min: 0,
+              max: 100000,
+              className: 'kt-r-input kt-r-input-num',
+              value: draft,
+              disabled: props.disabled === true,
+              'aria-label': '闲置自动卸载（分钟）',
+              'data-kt-cg-idle-unload': '',
+              onFocus: function () { focusedRef.current = true },
+              onBlur: function () { focusedRef.current = false; commit() },
+              onChange: function (e) { setDraft(e && e.target ? String(e.target.value) : '') },
+              onKeyDown: function (e) {
+                if (e.key === 'Enter' && e.target && typeof e.target.blur === 'function') e.target.blur()
+              },
+            }),
+            createElement('span', { className: 'kt-r-input-suffix' }, '分钟')))
+      }
+
+      function ContextGuardServerCard(props) {
+        var s = props.server
+        var triggers = Array.isArray(s.triggers) ? s.triggers : []
+        var triggersKey = triggers.join(',')
+        var draftPair = useState(triggersKey)
+        var triggersDraft = draftPair[0]
+        var setTriggersDraft = draftPair[1]
+        useEffect(function () { setTriggersDraft(triggersKey) }, [triggersKey])
+
+        var mode = s.mode === 'keep' || s.mode === 'auto' ? s.mode : 'ask'
+        var modeLabel = mode === 'keep' ? '全局每次加载' : mode === 'auto' ? '按需自动加载' : '待确认'
+        var badgeTone = mode === 'auto' ? 'accent' : mode === 'keep' ? 'good' : 'warn'
+        var disabled = props.anyBusy === true
+        var unloadedAuto = s.mode === 'auto' && !s.activeForSession
+        var toolText = (Number(s.toolCount) || 0) + ' 个工具 · 约 ' + formatTokenCount(s.estimatedTokens) + ' token'
+        if (unloadedAuto) {
+          toolText = '当前未加载（不占上下文）'
+          if (Number(s.knownToolCount) > 0) {
+            toolText += ' · 挂载后约 ' + Number(s.knownToolCount) + ' 个工具'
+          } else if (Number(s.estimatedTokens) > 0) {
+            toolText += ' · 约 ' + formatTokenCount(s.estimatedTokens) + ' token'
+          }
+        }
+        var subText = toolText
+          + (s.source ? ' · 来源：' + s.source : '')
+          + (s.managedInPatch === true && !unloadedAuto ? ' · 已从全局撤下托管' : '')
+        var mountedCount = Number(s.mountedSessionsCount)
+        var subtitle = isFinite(mountedCount) && mountedCount > 0
+          ? [subText + ' ', createElement('span', { key: 'mounted-badge', className: 'kt-r-badge kt-r-badge-accent' }, Math.floor(mountedCount) + ' 个对话挂载中')]
+          : subText
+        var runtimeOnly = s.canManage === false || (!s.hasStoredConfig && s.source === '运行时挂载')
+
+        function saveTriggers() {
+          var next = parseContextGuardTriggers(triggersDraft)
+          var cur = triggers.map(function (t) { return String(t).toLowerCase() })
+          if (next.join(',') !== cur.join(',')) {
+            props.onAction(s.serverName + ':triggers', { action: 'setTriggers', server: s.serverName, triggers: next })
+          }
+        }
+
+        return createElement(KtCard, {
+          title: s.displayName || s.serverName,
+          subtitle: subtitle,
+          icon: 'layers',
+          iconTone: mode === 'auto' ? 'accent' : mode === 'ask' ? 'warn' : 'neutral',
+          right: createElement(KtBadge, { tone: badgeTone }, modeLabel),
+        },
+          createElement('div', { className: 'kt-r-chip-row', role: 'group', 'aria-label': (s.displayName || s.serverName) + ' 加载方式', style: { flexWrap: 'wrap' } },
+            createElement(KtBtn, {
+              size: 'sm', variant: mode === 'keep' ? 'primary' : 'outline', disabled: disabled,
+              'data-kt-cg-mode': 'keep',
+              onClick: function () { if (mode !== 'keep') props.onAction(s.serverName + ':keep', { action: 'setMode', server: s.serverName, mode: 'keep' }) },
+            }, '全局每次加载'),
+            createElement(KtBtn, {
+              size: 'sm', variant: mode === 'auto' ? 'primary' : 'outline', disabled: disabled || s.canManage === false,
+              'data-kt-cg-mode': 'auto',
+              onClick: function () { if (mode !== 'auto' && s.canManage !== false) props.onAction(s.serverName + ':auto', { action: 'setMode', server: s.serverName, mode: 'auto' }) },
+            }, '按需自动加载（推荐）'),
+            createElement(KtBtn, {
+              size: 'sm', variant: mode === 'ask' ? 'primary' : 'outline', disabled: disabled,
+              'data-kt-cg-mode': 'ask',
+              onClick: function () { if (mode !== 'ask') props.onAction(s.serverName + ':ask', { action: 'setMode', server: s.serverName, mode: 'ask' }) },
+            }, '待确认')),
+          runtimeOnly
+            ? createElement('div', { className: 'kt-r-switch-desc' }, '由其它插件运行时挂载，需在来源插件中管理')
+            : null,
+          mode === 'auto' ? createElement('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', minWidth: 0 } },
+            createElement('label', { style: { fontSize: '12px', color: 'var(--kt-r-text-muted)' } }, '触发关键词（逗号分隔）'),
+            createElement('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
+              createElement('input', {
+                type: 'text',
+                className: 'kt-r-input',
+                style: { flex: '1 1 200px', minWidth: 0 },
+                value: triggersDraft,
+                disabled: disabled,
+                placeholder: '如 figma, figma.com',
+                'aria-label': (s.displayName || s.serverName) + ' 触发关键词',
+                onChange: function (e) { setTriggersDraft(e && e.target ? String(e.target.value) : '') },
+                onBlur: saveTriggers,
+                onKeyDown: function (e) {
+                  if (e.key === 'Enter' && e.target && typeof e.target.blur === 'function') e.target.blur()
+                },
+              }),
+              createElement(KtBtn, { size: 'sm', variant: 'outline', disabled: disabled, onClick: saveTriggers }, '保存触发词')),
+            createElement('div', { className: 'kt-r-switch-desc' },
+              '平时不启动连接、不注册工具；提到触发词或模型调用加载工具时，只挂进当前对话。对话结束或闲置超时自动断开。')) : null)
+      }
+
+      function ContextGuardSettingsPanel(props) {
+        var data = props.data
+        var busyPair = useState(null)
+        var busy = busyPair[0]
+        var setBusy = busyPair[1]
+        var errPair = useState(null)
+        var err = errPair[0]
+        var setErr = errPair[1]
+
+        function applyGet() {
+          return contextGuardGetSnapshot().then(function (out) {
+            if (out.ok && out.data && typeof out.data === 'object') {
+              props.onData(out.data)
+              return true
+            }
+            setErr(out.error || '读取上下文守护配置失败')
+            return false
+          })
+        }
+
+        useEffect(function () {
+          var cancelled = false
+          void contextGuardGetSnapshot().then(function (out) {
+            if (cancelled) return
+            if (out.ok && out.data && typeof out.data === 'object') props.onData(out.data)
+            else setErr(out.error || '读取上下文守护配置失败')
+          })
+          return function () { cancelled = true }
+        }, [props.onData])
+
+        function runGuardAction(key, body, okText) {
+          if (busy) return
+          setBusy(key)
+          setErr(null)
+          void contextGuardActionSnapshot(body).then(function (out) {
+            setBusy(null)
+            if (out.ok && out.data && typeof out.data === 'object') {
+              props.onData(out.data)
+              if (okText && typeof props.notify === 'function') props.notify(okText, { kind: 'ok' })
+            } else {
+              setErr(out.error || '保存失败，请稍后重试')
+            }
+          })
+        }
+
+        if (!data) {
+          return createElement('div', { className: 'kt-r-panel', 'data-kt-cg-panel': '' },
+            err ? createElement(KtNotice, { kind: 'error', text: err, onDismiss: function () { setErr(null) } }) : null,
+            createElement(KtCard, { title: '上下文守护', icon: 'shield' },
+              createElement('p', { className: 'kt-r-card-sub', style: { margin: 0 } }, err ? '暂时无法读取配置。' : '正在读取上下文守护配置…'),
+              createElement('div', null,
+                createElement(KtBtn, { size: 'sm', variant: 'outline', onClick: function () { setErr(null); void applyGet() } }, '重新加载'))))
+        }
+
+        var servers = Array.isArray(data.servers) ? data.servers : []
+        var defaultMode = data.defaultMode === 'keep' || data.defaultMode === 'ask' ? data.defaultMode : 'auto'
+        return createElement('div', { className: 'kt-r-panel', 'data-kt-cg-panel': '' },
+          err ? createElement(KtNotice, { kind: 'error', text: err, onDismiss: function () { setErr(null) } }) : null,
+          createElement(KtCard, {
+            title: '上下文守护',
+            subtitle: '把重型全局 MCP 撤下全局加载，平时不连接、不占工具列表；用到时才挂进当前对话',
+            icon: 'shield',
+            iconTone: data.enabled !== false ? 'accent' : 'neutral',
+          },
+            createElement(KtSwitchRow, {
+              label: '上下文守护总开关',
+              description: '关闭后不再自动收编全局 MCP 或挂载按需工具',
+              checked: data.enabled !== false,
+              disabled: busy !== null,
+              fieldKey: 'cg-enabled',
+              onChange: function (next) { runGuardAction('settings:enabled', { action: 'setSettings', enabled: next }, '已保存总开关') },
+            }),
+            createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap', paddingTop: '4px' } },
+              createElement('div', { style: { minWidth: 0 } },
+                createElement('div', { className: 'kt-r-switch-title' }, '默认行为'),
+                createElement('div', { className: 'kt-r-switch-desc' }, '未单独改过的 MCP 按此处理')),
+              createElement('div', { role: 'group', 'aria-label': '默认行为', style: { display: 'flex', alignItems: 'center', gap: '6px', flex: 'none', flexWrap: 'wrap' } },
+                [
+                  { value: 'auto', label: '按需自动加载（默认）' },
+                  { value: 'keep', label: '每次全局加载' },
+                  { value: 'ask', label: '询问后再定' },
+                ].map(function (opt) {
+                  var selected = defaultMode === opt.value
+                  return createElement(KtBtn, {
+                    key: opt.value,
+                    size: 'sm',
+                    variant: selected ? 'primary' : 'outline',
+                    disabled: busy !== null || selected,
+                    'aria-pressed': selected,
+                    'data-kt-cg-default-mode': opt.value,
+                    onClick: function () {
+                      if (defaultMode !== opt.value) runGuardAction('settings:defaultMode', { action: 'setSettings', defaultMode: opt.value }, '已保存默认行为')
+                    },
+                  }, opt.label)
+                }))),
+            createElement(KtSwitchRow, {
+              label: '在对话中询问全局挂载是否正常',
+              description: '在输入框上方显示轻量确认条，不阻塞输入',
+              checked: data.askOnSession !== false,
+              disabled: busy !== null,
+              fieldKey: 'cg-ask-on-session',
+              onChange: function (next) { runGuardAction('settings:ask', { action: 'setSettings', askOnSession: next }, '已保存提示设置') },
+            }),
+            createElement(ContextGuardMinToolsRow, {
+              value: data.minTools,
+              disabled: busy !== null,
+              onSave: function (n) { runGuardAction('settings:minTools', { action: 'setSettings', minTools: n }, '已保存工具数阈值') },
+            }),
+            createElement(ContextGuardIdleUnloadRow, {
+              value: data.idleUnloadMinutes,
+              disabled: busy !== null,
+              onSave: function (n) { runGuardAction('settings:idleUnloadMinutes', { action: 'setSettings', idleUnloadMinutes: n }, '已保存闲置卸载设置') },
+            })),
+          servers.length === 0
+            ? createElement(KtCard, { title: '未检测到全局 MCP 服务' },
+                createElement('p', { className: 'kt-r-card-sub', style: { margin: 0 } }, '当前没有扫描到需要管理的全局挂载 MCP 服务。'))
+            : servers.map(function (s) {
+                return createElement(ContextGuardServerCard, {
+                  key: s.serverName,
+                  server: s,
+                  anyBusy: busy !== null,
+                  onAction: function (key, body) { runGuardAction(key, body, '已更新「' + (s.displayName || s.serverName) + '」配置') },
+                })
+              }))
+      }
+
       function policyToRaw(policy) {
         var p = policy || {}
         var raw = {}
@@ -3425,11 +4773,12 @@
           { id: 'compact', label: '智能压缩', icon: 'layers' },
           { id: 'tidy', label: '会话整理', icon: 'sliders' },
           { id: 'trash', label: '回收站', icon: 'trash' },
+          { id: 'context', label: '上下文守护', icon: 'shield' },
         ]
         var tabPair = useState('compact')
         var tab = tabPair[0]
         var setTab = tabPair[1]
-        var tabsOrder = ['compact', 'tidy', 'trash']
+        var tabsOrder = tabs.map(function (t) { return t.id })
         var selectedIndex = Math.max(0, tabsOrder.indexOf(tab))
         var tabsBarRef = useRef(null)
         var tabsIndRef = useRef(null)
@@ -3441,6 +4790,9 @@
         var compactPair = useState(null)
         var compactCfg = compactPair[0]
         var setCompactCfg = compactPair[1]
+        var contextGuardPair = useState(null)
+        var contextGuardData = contextGuardPair[0]
+        var setContextGuardData = contextGuardPair[1]
         var loadErrorPair = useState(null)
         var loadError = loadErrorPair[0]
         var setLoadError = loadErrorPair[1]
@@ -3533,6 +4885,7 @@
         var rootRef = useRef(null)
         var lastConfirmRef = useRef(null)
         var lastWsRef = useRef(null)
+        var titlesInFlightRef = useRef(new Set())
 
         useEffect(function () {
           return function () {
@@ -3672,6 +5025,48 @@
           }, function () { return { ok: false } })
         }
 
+        function refreshContextGuard() {
+          return contextGuardGetSnapshot().then(function (out) {
+            if (out.ok && out.data && typeof out.data === 'object') setContextGuardData(out.data)
+            return out
+          })
+        }
+
+        /** 标题异步补全：跳过在途 id；按 100 个分片并发请求，单片成功即合并，失败静默且释放该片 id。 */
+        function requestTitles(requests) {
+          var list = Array.isArray(requests) ? requests : []
+          var wanted = []
+          for (var i = 0; i < list.length; i++) {
+            var item = list[i]
+            var id = typeof item === 'string' ? item : (item && typeof item.id === 'string' ? item.id : '')
+            if (id === '' || titlesInFlightRef.current.has(id)) continue
+            titlesInFlightRef.current.add(id)
+            wanted.push(item)
+          }
+          if (wanted.length === 0) return
+          var chunks = chunkTitleRequests(wanted, 100)
+          chunks.forEach(function (chunk) {
+            function release() {
+              for (var j = 0; j < chunk.length; j++) {
+                var entry = chunk[j]
+                titlesInFlightRef.current.delete(typeof entry === 'string' ? entry : entry.id)
+              }
+            }
+            callTidy('tidyCall', [JSON.stringify({ op: 'titles', requests: chunk })]).then(function (raw) {
+              release()
+              var out = parseTidyInner(raw)
+              if (!out.ok || !out.data || typeof out.data.titles !== 'object' || out.data.titles === null) return
+              var incoming = out.data.titles
+              setData(function (current) {
+                if (!current || typeof current !== 'object') return current
+                return Object.assign({}, current, { titles: mergeTitles(current.titles, incoming) })
+              })
+            }, function () {
+              release()
+            })
+          })
+        }
+
         function refresh() {
           return callTidy('tidyGet', []).then(function (raw) {
             var out = parseTidyInner(raw)
@@ -3682,6 +5077,15 @@
             var next = out.data || {}
             setLoadError(null)
             setData(next)
+            // 标题不随快照同步读取：先渲染，再后台补全（不 await、不进 pending 状态）。
+            // next.titleRequests 可能被快照截断，额外带上回收站全部 sessionId（requestTitles 内按 id 去重）。
+            var titleReqs = Array.isArray(next.titleRequests) ? next.titleRequests.slice() : []
+            var trashList = Array.isArray(next.trash) ? next.trash : []
+            for (var ti = 0; ti < trashList.length; ti++) {
+              var trashSessionId = trashList[ti] && trashList[ti].sessionId
+              if (typeof trashSessionId === 'string' && trashSessionId !== '') titleReqs.push(trashSessionId)
+            }
+            requestTitles(titleReqs)
             if (next.state && next.state.global) {
               setPolicyRaw(policyToRaw(next.state.global))
               setPolicyErrors({})
@@ -3696,6 +5100,7 @@
         useEffect(function () {
           void refresh()
           void refreshCompact()
+          void refreshContextGuard()
         }, [])
 
         function selectCompactMode(replaceNative) {
@@ -3816,6 +5221,11 @@
               copyTimerRef.current = setTimeout(function () { setCopied(false) }, 1800)
             }, function () { notify('复制失败，请手动选择路径复制', { kind: 'warn' }) })
           }
+        }
+
+        function startPreserveAgent() {
+          var prompt = buildPreserveAgentPrompt(compactCfg ? compactCfg.preservePath : '')
+          runtime.startSessionWithDraft(prompt)
         }
 
         function updatePolicyRaw(key, value) {
@@ -3969,21 +5379,44 @@
         function undoBatch(kind, items) {
           var ids = (items || []).map(function (x) { return kind === 'restore' ? x.trashId : x.sessionId }).filter(Boolean)
           if (ids.length === 0) return Promise.resolve()
+          var errors = []
           var chain = Promise.resolve(0)
           ids.forEach(function (id) {
             chain = chain.then(function (acc) {
               var body = kind === 'restore' ? { op: 'restore', trashId: id } : { op: 'unarchive', sessionId: id }
               return callTidy('tidyCall', [JSON.stringify(body)]).then(function (raw) {
                 var out = parseTidyInner(raw)
-                return acc + (out.ok ? 1 : 0)
-              }, function () { return acc })
+                if (out.ok) return acc + 1
+                if (out.error) errors.push(out.error)
+                return acc
+              }, function (caught) {
+                errors.push(formatRemoteError(caught))
+                return acc
+              })
             })
           })
           return chain.then(function (okCount) {
+            var summary = summarizeBatchOutcome(kind, ids.length, okCount, errors)
             return refresh().then(function () {
-              notify(kind === 'restore' ? ('已从回收站恢复 ' + okCount + ' 个对话') : ('已撤销归档，找回 ' + okCount + ' 个对话'), { kind: 'ok' })
+              if (summary) notify(summary.message, { kind: summary.ok ? 'ok' : 'error' })
             })
           })
+        }
+
+        function forgetContextGuardClosedForTrashIds(trashIds, purgedEntries) {
+          var ids = []
+          if (Array.isArray(purgedEntries)) {
+            purgedEntries.forEach(function (p) { if (p && p.sessionId) ids.push(p.sessionId) })
+          }
+          if (ids.length === 0) {
+            var trash = data && Array.isArray(data.trash) ? data.trash : []
+            ;(trashIds || []).forEach(function (tid) {
+              for (var i = 0; i < trash.length; i++) {
+                if (trash[i] && trash[i].id === tid && trash[i].sessionId) { ids.push(trash[i].sessionId); break }
+              }
+            })
+          }
+          ids.forEach(function (sid) { removeContextGuardClosed(sid) })
         }
 
         function executeConfirmedAction() {
@@ -4025,24 +5458,38 @@
               if (!result) return
               setConfirm(null)
               var n = Array.isArray(result.purged) ? result.purged.length : 0
-              notify('已永久清理 ' + n + ' 个到期条目', { kind: 'ok' })
+              forgetContextGuardClosedForTrashIds(c.ids || [], result.purged)
+              if (n > 0) notify('已永久清理 ' + n + ' 个到期条目', { kind: 'ok' })
+              else notify('未清理任何到期条目，请刷新后重试', { kind: 'error' })
             })
             return
           }
           if (c.kind === 'purgeAll') {
             var chain = Promise.resolve()
             var purged = 0
+            var errors = []
+            var purgedEntries = []
             c.ids.forEach(function (trashId) {
               chain = chain.then(function () {
                 return callTidy('tidyCall', [JSON.stringify({ op: 'purge', trashId: trashId })]).then(function (raw) {
-                  if (parseTidyInner(raw).ok) purged += 1
-                }, function () {})
+                  var out = parseTidyInner(raw)
+                  if (out.ok) {
+                    purged += 1
+                    if (out.data && Array.isArray(out.data.purged)) purgedEntries = purgedEntries.concat(out.data.purged)
+                  } else if (out.error) {
+                    errors.push(out.error)
+                  }
+                }, function (caught) {
+                  errors.push(formatRemoteError(caught))
+                })
               })
             })
             void runWithPending('confirm', function () {
               return chain.then(function () { return refresh() }).then(function () {
                 setConfirm(null)
-                notify('已永久清理 ' + purged + ' 个回收站条目', { kind: 'ok' })
+                forgetContextGuardClosedForTrashIds(c.ids, purgedEntries)
+                var summary = summarizeBatchOutcome('purge', c.ids.length, purged, errors)
+                if (summary) notify(summary.message, { kind: summary.ok ? 'ok' : 'error' })
               })
             })
             return
@@ -4051,7 +5498,10 @@
             void runTidyOp({ op: 'purge', trashId: c.trashId }, 'confirm').then(function (result) {
               if (!result) return
               setConfirm(null)
-              notify('已永久删除该条目', { kind: 'ok' })
+              var purgedEntries = Array.isArray(result.purged) ? result.purged : []
+              forgetContextGuardClosedForTrashIds([c.trashId], purgedEntries)
+              if (purgedEntries.length > 0) notify('已永久删除该条目', { kind: 'ok' })
+              else notify('未能删除该条目，请刷新后重试', { kind: 'error' })
             })
           }
         }
@@ -4223,7 +5673,7 @@
               title: '必须保留的内容',
               icon: 'lock',
               iconTone: preserveActive ? 'good' : 'neutral',
-              subtitle: '压缩时会逐字追加到交接指南末尾，不参与删减',
+              subtitle: '可选补充；对话里用户强调要保留的内容会自动保留',
               right: createElement(KtBadge, { tone: preserveActive ? 'good' : (hasPreserveFile ? 'warn' : 'neutral') },
                 preserveActive ? '已启用' : (hasPreserveFile ? '空文件（未生效）' : '未设置')),
             },
@@ -4233,7 +5683,7 @@
                       ? (preserveText.trim() !== ''
                           ? createElement('div', { className: 'kt-r-preview-box' }, preserveText, preserveText.length > 120 ? createElement('div', { className: 'kt-r-preview-fade' }) : null)
                           : createElement('div', { style: { fontSize: '12px', color: 'var(--kt-r-text-muted)' } }, '保留要求文件已存在；重启 DSH 后可直接在页面内预览与编辑全文。'))
-                      : createElement('div', { style: { fontSize: '12px', color: 'var(--kt-r-text-muted)', lineHeight: '18px' } }, '比如「验收数字一个字都不能改」「保留当前未提交文件清单」——点下面模板一键起步，或自己写。'),
+                      : createElement('div', { style: { fontSize: '12px', color: 'var(--kt-r-text-muted)', lineHeight: '18px' } }, '把长期有效的规则写在这里；对话里临时强调的内容压缩时会自动保留。点下面模板一键起步，或自己写。'),
                     createElement('div', { className: 'kt-r-chip-row' },
                       PRESERVE_TEMPLATES.map(function (tpl) {
                         return createElement('button', {
@@ -4242,7 +5692,9 @@
                         }, ktIcon('plus', 11), tpl.label)
                       })),
                     createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' } },
-                      createElement(KtBtn, { variant: 'primary', size: 'sm', icon: preserveActive ? 'edit' : 'plus', onClick: function () { openPreserveEditor() } }, preserveActive ? '编辑保留要求' : '添加保留要求'),
+                      createElement('div', { style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '6px' } },
+                        createElement(KtBtn, { variant: 'primary', size: 'sm', icon: preserveActive ? 'edit' : 'plus', onClick: function () { openPreserveEditor() } }, preserveActive ? '编辑保留要求' : '添加保留要求'),
+                        createElement(KtBtn, { variant: 'outline', size: 'sm', icon: 'handoff', onClick: startPreserveAgent }, '让 Agent 帮我写')),
                       createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '4px' } },
                         preserveActive ? createElement(KtBtn, { variant: 'ghost', size: 'sm', onClick: function () { setConfirmErr(null); setConfirm({ kind: 'clearPreserve' }) } }, '清空停用') : null,
                         createElement('button', { type: 'button', className: 'kt-r-icon-btn', 'aria-label': '复制保留文档路径', title: '复制文件路径，用外部编辑器修改', onClick: copyPreservePath }, ktIcon(copied ? 'check' : 'copy', 14)))))
@@ -4802,6 +6254,15 @@
 
         var trashCount = data && Array.isArray(data.trash) ? data.trash.length : 0
         var tidyPendingCount = data && data.plan ? ((Array.isArray(data.plan.archive) ? data.plan.archive.length : 0) + (Array.isArray(data.plan.delete) ? data.plan.delete.length : 0)) : 0
+        var contextPendingCount = contextGuardPendingCount(contextGuardData)
+
+        function renderContextTab() {
+          return createElement(ContextGuardSettingsPanel, {
+            data: contextGuardData,
+            onData: setContextGuardData,
+            notify: notify,
+          })
+        }
 
         function onTabsKeyDown(event) {
           if (!event) return
@@ -4847,6 +6308,7 @@
               var badgeNode = null
               if (t.id === 'tidy' && tidyPendingCount > 0) badgeNode = createElement(KtCountPop, { value: tidyPendingCount, className: 'kt-r-tab-count', title: tidyPendingCount + ' 个候选待整理' }, tidyPendingCount > 999 ? '999+' : tidyPendingCount)
               if (t.id === 'trash' && trashCount > 0) badgeNode = createElement(KtCountPop, { value: trashCount, className: 'kt-r-tab-count kt-r-tab-count-neutral', title: '回收站有 ' + trashCount + ' 个条目' }, trashCount > 999 ? '999+' : trashCount)
+              if (t.id === 'context' && contextPendingCount > 0) badgeNode = createElement(KtCountPop, { value: contextPendingCount, className: 'kt-r-tab-count', title: contextPendingCount + ' 项上下文守护配置待确认' }, contextPendingCount > 999 ? '999+' : contextPendingCount)
               return createElement('button', {
                 key: t.id,
                 id: 'kt-r-tab-' + t.id,
@@ -4873,6 +6335,7 @@
             renderPanel: function (keyName) {
               if (keyName === 'tidy') return renderTidyTab()
               if (keyName === 'trash') return renderTrashTab()
+              if (keyName === 'context') return renderContextTab()
               return renderCompactTab()
             },
           }),
@@ -4924,6 +6387,20 @@
           return false
         }
         runtime._openSession = openSessionById
+
+        runtime._startSessionWithDraft = function (prompt) {
+          try {
+            if (ctx.uiWorkspace && typeof ctx.uiWorkspace.startSession === 'function') {
+              ctx.uiWorkspace.startSession(undefined, { prompt: prompt, whenDraftExists: 'replace' })
+              return true
+            }
+          } catch (error) {
+            showToast('error', '新建对话失败：' + formatRemoteError(error))
+            return false
+          }
+          showToast('warn', '当前宿主不支持直接新建对话，请手动新建对话后粘贴规则说明')
+          return false
+        }
 
         ctx.effect(function () { return installStyles() }, 'kt-rewind: stylesheet')
 

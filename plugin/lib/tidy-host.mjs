@@ -34,6 +34,10 @@ import {
   moveSessionToTrash,
 } from './tidy-store.mjs'
 import { resolveGoCliPath, runTidyScanGo, runTidyPurgeTrashGo } from './go-cli.mjs'
+import { createTrashTitleReader } from './trash-titles.mjs'
+
+const TRASH_WARMUP_DELAY_MS = 5_000
+const TRASH_WARMUP_TIMEOUT_MS = 120_000
 
 function expandHome(value, homedir) {
   if (value === '~') return homedir
@@ -56,13 +60,61 @@ export function createTidyHost(deps) {
   let autoStarted = false
   let autoTimer
   let autoInterval
+  let trashWarmupTimer
   let autoKick = () => {}
+  let trashWarmupInFlight = false
+  let disposed = false
   let cliCache = { key: '', value: undefined }
   let serial = Promise.resolve()
+  let trashTitleReader
   const runSerial = (fn) => {
     const run = serial.then(fn, fn)
     serial = run.then(() => undefined, () => undefined)
     return run
+  }
+
+  // 标题缓存：sessionId → { title, at, revision }。非空标题 TTL 5 分钟、空标题 60 秒，
+  // 上限 600 条；调用方给了 revision 且与缓存条目不同时立即失效（不再等 TTL）。
+  const TITLE_CACHE_LIMIT = 600
+  const TITLE_TTL_MS = 5 * 60_000
+  const EMPTY_TITLE_TTL_MS = 60_000
+  const titleCache = new Map()
+
+  /** revision 归一化为字符串（也接受数字）；空值/非法值返回 undefined。 */
+  function normalizeRevision(value) {
+    if (typeof value === 'string') return value === '' ? undefined : value
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+    return undefined
+  }
+
+  function cachedTitle(id, now, revision) {
+    const entry = titleCache.get(id)
+    if (entry === undefined) return undefined
+    const nextRevision = normalizeRevision(revision)
+    if (nextRevision !== undefined && entry.revision !== undefined && entry.revision !== nextRevision) {
+      titleCache.delete(id)
+      return undefined
+    }
+    const ttl = entry.title === '' ? EMPTY_TITLE_TTL_MS : TITLE_TTL_MS
+    if (now - entry.at >= ttl) {
+      titleCache.delete(id)
+      return undefined
+    }
+    return entry.title
+  }
+
+  function rememberTitle(id, title, now, revision) {
+    // Map 保持插入顺序：重写即视为最新，超限时从最旧开始淘汰。
+    titleCache.delete(id)
+    const entry = { title, at: now }
+    const nextRevision = normalizeRevision(revision)
+    if (nextRevision !== undefined) entry.revision = nextRevision
+    titleCache.set(id, entry)
+    while (titleCache.size > TITLE_CACHE_LIMIT) {
+      const oldest = titleCache.keys().next().value
+      if (oldest === undefined) break
+      titleCache.delete(oldest)
+    }
   }
 
   function policyDefaults() {
@@ -179,9 +231,11 @@ export function createTidyHost(deps) {
         const st = dir !== undefined ? stats.byDir.get(dir) : undefined
         let live = false
         try { live = ctx.sessions?.get?.(id) !== undefined } catch { live = false }
+        const snapTitle = typeof snap?.header?.title === 'string' ? snap.header.title.trim() : ''
+        const cached = snapTitle === '' ? cachedTitle(id, now, snap?.revision) : undefined
         sessions.push({
           sessionId: id,
-          title: '',
+          title: snapTitle !== '' ? snapTitle : (cached ?? ''),
           workspaceId,
           archived: archived.has(id),
           pinned: pinned.has(id),
@@ -206,6 +260,25 @@ export function createTidyHost(deps) {
     }
   }
 
+  /**
+   * 只列会话快照索引（不扫目录大小），供标题补全做 header 兜底。
+   * 读取失败返回空 Map：标题是辅助信息，不阻止补全。
+   */
+  async function snapshotIndex() {
+    const byId = new Map()
+    try {
+      const persistence = ctx.get('sessionPersistence')
+      const snapshots = persistence !== undefined && typeof persistence.list === 'function' ? await persistence.list() : []
+      for (const snap of Array.isArray(snapshots) ? snapshots : []) {
+        const id = String(snap?.header?.id ?? '')
+        if (id !== '') byId.set(id, snap)
+      }
+    } catch {
+      // 列表不可读：标题补全只靠 sessionQuery
+    }
+    return byId
+  }
+
   async function trashPlan(state, now) {
     const entries = await listTrashEntries(dataDirOf())
     const plan = planTrashExpiry({ entries, state, now })
@@ -219,8 +292,48 @@ export function createTidyHost(deps) {
       workspaceId: entry.workspaceId,
       originalPath: entry.originalPath,
       expired: plan.expired.some(item => item.id === entry.id),
+      damaged: entry.damaged === true,
     }))
     return { items, expired: plan.expired, kept: plan.kept, bytes: items.reduce((sum, item) => sum + item.bytes, 0), byId }
+  }
+
+  function getTrashTitleReader() {
+    if (trashTitleReader === undefined) {
+      trashTitleReader = createTrashTitleReader({
+        trashDir: trashRoot(dataDirOf()),
+        cacheFile: path.join(dataDirOf(), 'tidy', 'trash-titles-cache.json'),
+        logger: { warn },
+      })
+    }
+    return trashTitleReader
+  }
+
+  /** 后台预热全部回收站标题：静默、限时兜底，并发重入由 trashWarmupInFlight 去重。 */
+  async function runTrashTitleWarmup() {
+    if (trashWarmupInFlight || disposed) return
+    trashWarmupInFlight = true
+    let timeoutTimer
+    try {
+      const entries = await listTrashEntries(dataDirOf())
+      const sessionIds = entries.map(entry => entry.sessionId).filter(id => typeof id === 'string' && id !== '')
+      if (sessionIds.length === 0) return
+      const timeout = new Promise((resolve) => {
+        timeoutTimer = setTimeout(resolve, TRASH_WARMUP_TIMEOUT_MS)
+        timeoutTimer.unref?.()
+      })
+      await Promise.race([getTrashTitleReader().readTitles(sessionIds, { silent: true }), timeout])
+    } catch {
+      // 预热失败静默：后续 snapshot 读缓存或 titles 请求仍会按需补读
+    } finally {
+      if (timeoutTimer !== undefined) clearTimeout(timeoutTimer)
+      trashWarmupInFlight = false
+    }
+  }
+
+  function scheduleTrashTitleWarmup() {
+    if (trashWarmupTimer !== undefined) return
+    trashWarmupTimer = setTimeout(() => { void runTrashTitleWarmup() }, TRASH_WARMUP_DELAY_MS)
+    trashWarmupTimer.unref?.()
   }
 
   async function getSnapshotData() {
@@ -230,14 +343,18 @@ export function createTidyHost(deps) {
     const plan = planTidy({ state, now, sessions: inv.sessions })
     const trash = await trashPlan(state, now)
     const audit = await readTidyAudit(dataDirOf(), 30)
-    const titleIds = []
+    const titleRequests = []
+    const titleRequestIds = new Set()
     const pushId = (value) => {
-      if (typeof value === 'string' && value !== '' && titleIds.length < 180 && !titleIds.includes(value)) {
-        titleIds.push(value)
-      }
+      if (typeof value !== 'string' || value === '' || titleRequests.length >= 180 || titleRequestIds.has(value)) return
+      titleRequestIds.add(value)
+      const request = { id: value }
+      const revision = normalizeRevision(inv.snapshotsById.get(value)?.revision)
+      if (revision !== undefined) request.revision = revision
+      titleRequests.push(request)
     }
-    for (const item of plan.archive.slice(0, 60)) pushId(item.sessionId)
-    for (const item of plan.delete.slice(0, 60)) pushId(item.sessionId)
+    // 顺序即优先级：180 上限截断时，界面上直接可见的回收站/保护/审计项先占位，
+    // 计划候选（archive/delete）最后。
     for (const item of trash.items.slice(0, 60)) pushId(item.sessionId)
     for (const id of state.protectedSessionIds) pushId(id)
     for (const entry of audit.slice(0, 30)) {
@@ -245,8 +362,17 @@ export function createTidyHost(deps) {
         for (const item of entry.items.slice(0, 10)) pushId(item?.sessionId)
       }
     }
-    const titles = await readSessionTitles(titleIds, inv)
+    for (const item of plan.archive.slice(0, 60)) pushId(item.sessionId)
+    for (const item of plan.delete.slice(0, 60)) pushId(item.sessionId)
+    // 只读缓存：标题补全走独立的 titles op（客户端拿到快照后异步请求），不阻塞本次快照。
+    const titles = {}
+    for (const request of titleRequests) {
+      const title = cachedTitle(request.id, now, request.revision)
+      if (title !== undefined && title !== '') titles[request.id] = title
+    }
     const withTitle = (item) => (item.title ? item : { ...item, title: titles[item.sessionId] || '' })
+    const cachedTrashTitles = trash.items.some(item => !item.title) ? getTrashTitleReader().getMemoryTitles() : {}
+    const withTrashTitle = (item) => (item.title ? item : { ...item, title: cachedTrashTitles[item.sessionId] || titles[item.sessionId] || '' })
     let archived = 0
     let pinned = 0
     let live = 0
@@ -263,9 +389,10 @@ export function createTidyHost(deps) {
         archive: plan.archive.map(withTitle),
         delete: plan.delete.map(withTitle),
       },
-      trash: trash.items.map(withTitle),
+      trash: trash.items.map(withTrashTitle),
       audit,
       titles,
+      titleRequests,
       stats: {
         total: inv.sessions.length,
         active: Math.max(0, inv.sessions.length - archived),
@@ -279,41 +406,82 @@ export function createTidyHost(deps) {
     }
   }
 
-  /** 批量读取会话标题（只查快照将展示的少量会话；任何失败都静默降级为空标题）。 */
-  async function readSessionTitles(ids, inv) {
+  /**
+   * 异步补全会话标题：requests 为 { id, revision? } 数组（兼容纯字符串 id）。
+   * 缓存优先（revision 不同即失效）；有 readTitleSnapshots 时一次批量请求，
+   * 否则 8 worker 逐个 readTitle；最后用 live/snapshot header 标题兜底。
+   * 任何失败都静默降级为空标题，且不写缓存（下轮重试）。
+   */
+  async function readSessionTitles(requests, inv) {
     const out = {}
     const query = ctx.get('sessionQuery')
-    const list = Array.isArray(ids) ? ids : []
-    let cursor = 0
-    async function worker() {
-      while (cursor < list.length) {
-        const id = list[cursor++]
-        let title = ''
-        if (query && typeof query.readTitle === 'function') {
-          try {
-            const result = await query.readTitle(id)
-            if (typeof result === 'string') title = result
-            else if (result && typeof result.title === 'string') title = result.title
-          } catch {
-            title = ''
-          }
-        }
-        if (title === '') {
-          try {
-            const liveTitle = ctx.sessions?.get?.(id)?.header?.title
-            const snapTitle = inv?.snapshotsById?.get?.(id)?.header?.title
-            if (typeof liveTitle === 'string' && liveTitle !== '') title = liveTitle
-            else if (typeof snapTitle === 'string' && snapTitle !== '') title = snapTitle
-          } catch {
-            // 标题是辅助信息，读取失败留空
-          }
-        }
-        if (title !== '') out[id] = title
-      }
+    const now = Date.now()
+    const list = []
+    const seen = new Set()
+    for (const raw of Array.isArray(requests) ? requests : []) {
+      const isObject = raw !== null && typeof raw === 'object'
+      const id = typeof raw === 'string' ? raw : (isObject ? String(raw.id ?? '') : '')
+      if (id === '' || seen.has(id)) continue
+      seen.add(id)
+      list.push({ id, revision: isObject ? normalizeRevision(raw.revision) : undefined })
     }
-    const workers = []
-    for (let i = 0; i < Math.min(8, list.length); i++) workers.push(worker())
-    await Promise.all(workers)
+    const cached = new Map()
+    const pending = []
+    for (const request of list) {
+      const title = cachedTitle(request.id, now, request.revision)
+      if (title === undefined) pending.push(request)
+      else cached.set(request.id, title)
+    }
+    const resolved = new Map()
+    if (pending.length > 0 && query && typeof query.readTitleSnapshots === 'function') {
+      try {
+        const results = await query.readTitleSnapshots(pending.map(request => request.id))
+        if (Array.isArray(results)) {
+          results.forEach((entry, index) => {
+            if (entry?.status !== 'fulfilled') return
+            const value = entry.value
+            const id = String(entry.sessionId ?? value?.sessionId ?? pending[index]?.id ?? '')
+            if (id === '') return
+            resolved.set(id, typeof value === 'string' ? value : (typeof value?.title === 'string' ? value.title : ''))
+          })
+        }
+      } catch {
+        // 批量读取整体失败：本轮降级为 header 兜底，不写缓存、下轮重试
+      }
+    } else if (pending.length > 0) {
+      let cursor = 0
+      async function worker() {
+        while (cursor < pending.length) {
+          const request = pending[cursor++]
+          if (!query || typeof query.readTitle !== 'function') continue
+          try {
+            const result = await query.readTitle(request.id)
+            resolved.set(request.id, typeof result === 'string' ? result : (typeof result?.title === 'string' ? result.title : ''))
+          } catch {
+            // 失败的 id 不写缓存，下次重试
+          }
+        }
+      }
+      const workers = []
+      for (let i = 0; i < Math.min(8, pending.length); i++) workers.push(worker())
+      await Promise.all(workers)
+    }
+    for (const request of list) {
+      const id = request.id
+      let title = cached.has(id) ? cached.get(id) : (resolved.get(id) ?? '')
+      if (title === '') {
+        try {
+          const liveTitle = ctx.sessions?.get?.(id)?.header?.title
+          const snapTitle = inv?.snapshotsById?.get?.(id)?.header?.title
+          if (typeof liveTitle === 'string' && liveTitle !== '') title = liveTitle
+          else if (typeof snapTitle === 'string' && snapTitle !== '') title = snapTitle
+        } catch {
+          // 标题是辅助信息，读取失败留空
+        }
+      }
+      if (!cached.has(id) && resolved.has(id)) rememberTitle(id, resolved.get(id), now, request.revision)
+      if (title !== '') out[id] = title
+    }
     return out
   }
 
@@ -386,6 +554,8 @@ export function createTidyHost(deps) {
   /** 单会话归档（手动）。opts.silent=true 时不单独写审计（批量路径统一写一条）。 */
   async function archiveOne(sessionId, inv, actor, opts = {}) {
     const registry = ctx.get('workspaceRegistry')
+    const state = opts.state ?? await loadState()
+    if (protectedSetOf(state).has(sessionId)) return { ok: false, error: '受保护的对话不可归档（请先取消保护）' }
     const archived = (registry.archivedSessionIds ?? []).map(String)
     if (archived.includes(sessionId)) return { ok: false, error: '该对话已归档' }
     if ((registry.pinnedSessionIds ?? []).map(String).includes(sessionId)) return { ok: false, error: '置顶对话不可归档（请先取消置顶）' }
@@ -451,7 +621,7 @@ export function createTidyHost(deps) {
     for (const sessionId of normalizeSessionIds(sessionIds)) {
       const candidate = allowed.get(sessionId)
       if (candidate === undefined) { skipped.push({ sessionId, reason: '不在当前归档候选内（已归档/受保护/置顶/正在使用/未到阈值）' }); continue }
-      const result = await archiveOne(sessionId, inventory, actor, { silent: true })
+      const result = await archiveOne(sessionId, inventory, actor, { silent: true, state })
       if (result.ok) {
         archived.push({ sessionId, title: candidate.title, bytes: candidate.bytes, workspaceId: candidate.workspaceId })
         bytes += candidate.bytes
@@ -494,7 +664,10 @@ export function createTidyHost(deps) {
     try {
       const sessionsRoot = inv?.sessionsRoot ?? (await buildInventory().then(x => x.sessionsRoot).catch(() => fallbackSessionsRoot()))
       const manifest = await restoreTrashEntry(dataDirOf(), trashId, { sessionsRoot })
-      const item = { trashId, sessionId: manifest.sessionId, title: manifest.title ?? '', bytes: manifest.bytes ?? 0 }
+      if (typeof manifest.cleanupError === 'string' && manifest.cleanupError !== '') {
+        warn(`tidy restore cleanup failed for ${trashId}: ${manifest.cleanupError}`)
+      }
+      const item = { trashId, sessionId: manifest.sessionId, title: manifest.title ?? '', bytes: manifest.bytes ?? 0, ...(manifest.damaged === true ? { damaged: true } : {}) }
       await audit(dataDirOf(), { action: 'restore', actor, items: [item], count: 1, bytes: item.bytes })
       return { ok: true, item }
     } catch (error) {
@@ -503,34 +676,46 @@ export function createTidyHost(deps) {
   }
 
   async function purgeIds(ids, actor) {
-    if (ids.length === 0) return { ok: true, purged: [], bytesFreed: 0 }
+    if (ids.length === 0) return { ok: true, purged: [], errors: [], bytesFreed: 0 }
     const cli = await goCli()
     let purged = []
     let bytesFreed = 0
+    let remaining = [...ids]
     if (cli !== undefined) {
       const go = await runTidyPurgeTrashGo(cli.path, trashRoot(dataDirOf()), { trashIds: ids })
       if (go.ok) {
         purged = go.result.purged.map(item => ({ trashId: item.trashId, sessionId: item.sessionId, bytes: item.bytes ?? 0, trashedAt: item.trashedAt ?? 0 }))
         bytesFreed = go.result.bytesFreed ?? purged.reduce((sum, item) => sum + item.bytes, 0)
+        if (purged.length === 0) {
+          warn('go tidy-purge-trash returned ok with empty purged, falling back to JS')
+        } else {
+          const done = new Set(purged.map(item => item.trashId))
+          remaining = ids.filter(id => !done.has(id))
+        }
       } else {
         warn(`go tidy-purge-trash failed, falling back to JS: ${go.error}`)
       }
     }
-    if (purged.length === 0) {
-      for (const id of ids) {
-        try {
-          const manifest = await purgeTrashEntry(dataDirOf(), id)
-          purged.push({ trashId: id, sessionId: manifest.sessionId, bytes: manifest.bytes ?? 0, trashedAt: manifest.trashedAt })
-          bytesFreed += manifest.bytes ?? 0
-        } catch (error) {
-          if (ids.length === 1) return { ok: false, error: messageOf(error) }
-        }
+    const errors = []
+    for (const id of remaining) {
+      try {
+        const manifest = await purgeTrashEntry(dataDirOf(), id)
+        purged.push({ trashId: id, sessionId: manifest.sessionId, bytes: manifest.bytes ?? 0, trashedAt: manifest.trashedAt })
+        bytesFreed += manifest.bytes ?? 0
+      } catch (error) {
+        errors.push({ trashId: id, error: messageOf(error) })
       }
     }
     if (purged.length > 0) {
       await audit(dataDirOf(), { action: 'purge', actor, items: purged, count: purged.length, bytes: bytesFreed })
     }
-    return { ok: true, purged, bytesFreed }
+    if (errors.length > 0) {
+      const error = errors.length === 1
+        ? errors[0].error
+        : `${errors.length} 个回收站条目清理失败：${errors.map(item => `${item.trashId}（${item.error}）`).join('；')}`
+      return { ok: false, error, purged, errors, bytesFreed }
+    }
+    return { ok: true, purged, errors: [], bytesFreed }
   }
 
   async function purgeExpiredEntries(actor) {
@@ -538,21 +723,55 @@ export function createTidyHost(deps) {
     const now = Date.now()
     const trash = await trashPlan(state, now)
     const ids = trash.expired.map(entry => entry.id)
-    if (ids.length === 0) return { ok: true, purged: [], bytesFreed: 0 }
+    if (ids.length === 0) return { ok: true, purged: [], errors: [], bytesFreed: 0 }
     return purgeIds(ids, actor)
+  }
+
+  /** 只读标题补全：校验入参并批量取标题，不触碰状态文件。 */
+  async function titlesOp(op) {
+    const raw = op.requests !== undefined ? op.requests : op.ids
+    if (!Array.isArray(raw)) return { ok: false, error: 'requests 必须是数组' }
+    if (raw.length > 2000) return { ok: false, error: 'requests 最多 2000 项' }
+    const requests = []
+    for (const item of raw) {
+      const isObject = item !== null && typeof item === 'object'
+      const id = typeof item === 'string' ? item : (isObject ? item.id : undefined)
+      if (typeof id !== 'string' || id === '') return { ok: false, error: 'requests 每项 id 必须是非空字符串' }
+      const request = { id }
+      const revision = isObject ? normalizeRevision(item.revision) : undefined
+      if (revision !== undefined) request.revision = revision
+      requests.push(request)
+    }
+    const titles = await readSessionTitles(requests, { snapshotsById: await snapshotIndex() })
+    const missingIds = [...new Set(requests.map(request => request.id))].filter(id => !titles[id])
+    if (missingIds.length > 0) {
+      const trashTitles = await getTrashTitleReader().readTitles(missingIds)
+      for (const id of missingIds) {
+        if (!titles[id] && typeof trashTitles[id] === 'string' && trashTitles[id] !== '') titles[id] = trashTitles[id]
+      }
+    }
+    return { ok: true, json: JSON.stringify({ titles }) }
   }
 
   /** Remote `tidyCall(opJson)` 的统一分发。 */
   async function callOp(opJson, actor = 'ui') {
+    let op
+    try {
+      op = JSON.parse(String(opJson ?? ''))
+    } catch (error) {
+      return { ok: false, error: `op JSON 解析失败：${messageOf(error)}` }
+    }
+    if (op === null || typeof op !== 'object' || Array.isArray(op)) return { ok: false, error: 'op 必须是 JSON 对象' }
+    // 只读标题补全不占串行队列：它不改状态，不能挡住用户随后的归档/删除等写操作。
+    if (op.op === 'titles') {
+      try {
+        return await titlesOp(op)
+      } catch (error) {
+        return { ok: false, error: messageOf(error) }
+      }
+    }
     return runSerial(async () => {
       try {
-        let op
-        try {
-          op = JSON.parse(String(opJson ?? ''))
-        } catch (error) {
-          return { ok: false, error: `op JSON 解析失败：${messageOf(error)}` }
-        }
-        if (op === null || typeof op !== 'object' || Array.isArray(op)) return { ok: false, error: 'op 必须是 JSON 对象' }
         const name = op.op
         if (name === 'protect' || name === 'unprotect') {
           const sessionId = String(op.sessionId ?? '')
@@ -622,10 +841,10 @@ export function createTidyHost(deps) {
         }
         if (name === 'purge') {
           const trashId = String(op.trashId ?? '')
-          return toJsonResult(await purgeIds([trashId], actor))
+          return toPurgeResult(await purgeIds([trashId], actor))
         }
         if (name === 'purgeExpired') {
-          return toJsonResult(await purgeExpiredEntries(actor))
+          return toPurgeResult(await purgeExpiredEntries(actor))
         }
         if (name === 'batchArchive') {
           const result = await batchArchive(op.sessionIds, undefined, actor)
@@ -640,6 +859,17 @@ export function createTidyHost(deps) {
         return { ok: false, error: messageOf(error) }
       }
     })
+  }
+
+  function toPurgeResult(result) {
+    if (result?.ok !== true) {
+      return {
+        ok: false,
+        error: result?.error ?? '操作失败',
+        json: JSON.stringify({ purged: result?.purged ?? [], errors: result?.errors ?? [], bytesFreed: result?.bytesFreed ?? 0 }),
+      }
+    }
+    return { ok: true, json: JSON.stringify({ purged: result.purged, errors: result.errors ?? [], bytesFreed: result.bytesFreed }) }
   }
 
   function toJsonResult(result) {
@@ -739,7 +969,7 @@ export function createTidyHost(deps) {
         if (data.trash.length === 0) return { kind: 'success', text: 'kt-rewind tidy: 回收站为空。' }
         const lines = ['回收站条目：']
         for (const item of data.trash) {
-          lines.push(`  - ${item.id}  session ${item.sessionId}  ${formatBytes(item.bytes)}  ${new Date(item.trashedAt).toISOString()}${item.expired ? '  [已到期]' : ''}${item.title ? `  ${item.title}` : ''}`)
+          lines.push(`  - ${item.id}  session ${item.sessionId}  ${formatBytes(item.bytes)}  ${new Date(item.trashedAt).toISOString()}${item.expired ? '  [已到期]' : ''}${item.damaged ? '  [已损坏]' : ''}${item.title ? `  ${item.title}` : ''}`)
         }
         return { kind: 'success', text: lines.join('\n') }
       }
@@ -796,12 +1026,16 @@ export function createTidyHost(deps) {
   function startAutoCheck() {
     if (autoStarted) return
     autoStarted = true
+    scheduleTrashTitleWarmup()
     autoKick = () => { void runAutoCheck().catch((error) => warn(`auto tidy failed: ${messageOf(error)}`)) }
     autoTimer = setTimeout(autoKick, 5_000)
     autoTimer.unref?.()
     void rescheduleAutoInterval()
     ctx.effect(() => () => {
+      disposed = true
+      trashWarmupInFlight = false
       clearTimeout(autoTimer)
+      clearTimeout(trashWarmupTimer)
       if (autoInterval !== undefined) clearInterval(autoInterval)
     }, 'kt-rewind.tidy.auto')
   }
@@ -828,13 +1062,9 @@ export function createTidyHost(deps) {
       const result = await runSerial(() => batchTrash(deleteIds, inventory, state, 'auto'))
       summary.trashed = result.count
     }
-    // 自动删除默认关：没有任一生效策略开启 autoDelete 时，不自动物理清理回收站（手动清理/恢复仍可用）。
-    const anyAutoDelete = state.global?.autoDelete === true
-      || Object.values(state.workspaces ?? {}).some(policy => policy?.autoDelete === true)
-    if (anyAutoDelete) {
-      const purged = await runSerial(() => purgeExpiredEntries('auto'))
-      summary.purged = purged.ok ? purged.purged.length : 0
-    }
+    // 按条目所属工作区的生效策略判定是否自动物理清理（planTrashExpiry 已只挑 autoDelete===true 的条目）。
+    const purged = await runSerial(() => purgeExpiredEntries('auto'))
+    summary.purged = purged.ok ? purged.purged.length : (purged.purged?.length ?? 0)
     return summary
   }
 

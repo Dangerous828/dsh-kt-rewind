@@ -87,7 +87,12 @@ export function archiveFilePath(dataDir, sessionId, id) {
 export async function readArchiveIndex(dataDir) {
   try {
     const text = await fs.readFile(archiveIndexPath(dataDir), 'utf8')
-    const parsed = JSON.parse(text)
+    let parsed
+    try {
+      parsed = JSON.parse(text)
+    } catch (error) {
+      throw codedError('ARCHIVE_INDEX_CORRUPT', `归档索引 JSON 解析失败：${archiveIndexPath(dataDir)}（${messageOf(error)}）`)
+    }
     if (parsed === null || typeof parsed !== 'object' || !Array.isArray(parsed.entries)) {
       throw codedError('ARCHIVE_INDEX_CORRUPT', `归档索引格式非法：${archiveIndexPath(dataDir)}`)
     }
@@ -111,6 +116,82 @@ export async function writeArchiveIndex(dataDir, index) {
   const tmp = `${target}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`
   await fs.writeFile(tmp, `${JSON.stringify({ version: 1, entries: index.entries }, null, 2)}\n`, 'utf8')
   await fs.rename(tmp, target)
+}
+
+/**
+ * 索引锁文件路径。
+ * @param {string} dataDir - 数据目录。
+ * @returns {string} 锁文件路径。
+ */
+export function archiveLockPath(dataDir) {
+  return `${archiveIndexPath(dataDir)}.lock`
+}
+
+/**
+ * 在跨进程索引锁内执行 fn。锁文件用 fs.open('wx') 独占创建；
+ * 超时抛 ARCHIVE_LOCK_TIMEOUT，陈旧锁（mtime 超过 staleMs）会被清理后重试。
+ * @template T
+ * @param {string} dataDir - 数据目录。
+ * @param {() => Promise<T>} fn - 临界区回调。
+ * @param {{timeoutMs?: number, staleMs?: number, pollMs?: number}} [options] - 锁参数。
+ * @returns {Promise<T>} fn 返回值。
+ */
+export async function withArchiveLock(dataDir, fn, options = {}) {
+  const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 5000
+  const staleMs = Number.isFinite(options.staleMs) ? options.staleMs : 30000
+  const pollMs = Number.isFinite(options.pollMs) ? options.pollMs : 10
+  const lockPath = archiveLockPath(dataDir)
+  await fs.mkdir(path.dirname(lockPath), { recursive: true })
+  const deadline = Date.now() + timeoutMs
+  const token = `${process.pid} ${Date.now()} ${Math.random().toString(36).slice(2)}\n`
+  let handle
+  for (;;) {
+    try {
+      handle = await fs.open(lockPath, 'wx')
+      try {
+        await handle.writeFile(token, 'utf8')
+      } catch (writeError) {
+        await handle.close().catch(() => {})
+        await fs.rm(lockPath, { force: true }).catch(() => {})
+        throw writeError
+      }
+      break
+    } catch (error) {
+      if (/** @type {{code?: string}} */ (error).code !== 'EEXIST') throw error
+      try {
+        const stat = await fs.stat(lockPath)
+        if (Date.now() - stat.mtimeMs > staleMs) {
+          // 用 rename 原子接管陈旧锁，避免两个等待者同时 rm 后互删对方新建的锁。
+          const stalePath = `${lockPath}.stale-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`
+          await fs.rename(lockPath, stalePath)
+          await fs.rm(stalePath, { force: true }).catch(() => {})
+          continue
+        }
+      } catch (statError) {
+        if (/** @type {{code?: string}} */ (statError).code === 'ENOENT') continue
+        if (/** @type {{code?: string}} */ (statError).code === 'EPERM' || /** @type {{code?: string}} */ (statError).code === 'EACCES') {
+          // Windows 上 rename 可能因目标被占用失败，退回普通删除重试。
+          await fs.rm(lockPath, { force: true }).catch(() => {})
+          continue
+        }
+        throw statError
+      }
+      if (Date.now() >= deadline) {
+        throw codedError('ARCHIVE_LOCK_TIMEOUT', `等待归档索引锁超时（${lockPath}）`)
+      }
+      await new Promise(resolve => setTimeout(resolve, pollMs))
+    }
+  }
+  try {
+    return await fn()
+  } finally {
+    await handle.close().catch(() => {})
+    try {
+      // 只删除仍属于本次持锁者的锁文件：若锁已被判 stale 接管，不要误删新持有者的锁。
+      const current = await fs.readFile(lockPath, 'utf8')
+      if (current === token) await fs.rm(lockPath, { force: true })
+    } catch { /* 锁已被接管或不存在 */ }
+  }
 }
 
 /**
@@ -180,9 +261,11 @@ export async function readArchiveBlob(dataDir, entry) {
  * @returns {Promise<void>} 完成。
  */
 export async function appendArchiveEntry(dataDir, entry) {
-  const index = await readArchiveIndex(dataDir)
-  index.entries.push(entry)
-  await writeArchiveIndex(dataDir, index)
+  return withArchiveLock(dataDir, async () => {
+    const index = await readArchiveIndex(dataDir)
+    index.entries.push(entry)
+    await writeArchiveIndex(dataDir, index)
+  })
 }
 
 /**
@@ -193,15 +276,17 @@ export async function appendArchiveEntry(dataDir, entry) {
  * @returns {Promise<Record<string, any> | undefined>} 更新后的条目。
  */
 export async function updateArchiveEntry(dataDir, id, patch) {
-  const index = await readArchiveIndex(dataDir)
-  let updated
-  index.entries = index.entries.map((entry) => {
-    if (entry.id !== id) return entry
-    updated = { ...entry, ...patch }
+  return withArchiveLock(dataDir, async () => {
+    const index = await readArchiveIndex(dataDir)
+    let updated
+    index.entries = index.entries.map((entry) => {
+      if (entry.id !== id) return entry
+      updated = { ...entry, ...patch }
+      return updated
+    })
+    if (updated !== undefined) await writeArchiveIndex(dataDir, index)
     return updated
   })
-  if (updated !== undefined) await writeArchiveIndex(dataDir, index)
-  return updated
 }
 
 /**
@@ -224,18 +309,20 @@ export async function removeArchiveFile(dataDir, file) {
  * @returns {Promise<Array<Record<string, any>>>} 被删除的条目。
  */
 export async function removeArchiveEntries(dataDir, predicate) {
-  const index = await readArchiveIndex(dataDir)
-  const removed = []
-  const kept = []
-  for (const entry of index.entries) {
-    if (predicate(entry)) removed.push(entry)
-    else kept.push(entry)
-  }
-  if (removed.length === 0) return []
-  for (const entry of removed) await removeArchiveFile(dataDir, entry.file)
-  index.entries = kept
-  await writeArchiveIndex(dataDir, index)
-  return removed
+  return withArchiveLock(dataDir, async () => {
+    const index = await readArchiveIndex(dataDir)
+    const removed = []
+    const kept = []
+    for (const entry of index.entries) {
+      if (predicate(entry)) removed.push(entry)
+      else kept.push(entry)
+    }
+    if (removed.length === 0) return []
+    for (const entry of removed) await removeArchiveFile(dataDir, entry.file)
+    index.entries = kept
+    await writeArchiveIndex(dataDir, index)
+    return removed
+  })
 }
 
 /**
@@ -256,20 +343,22 @@ export async function clearArchives(dataDir, sessionId) {
  * @returns {Promise<{removedIds: string[], kept: number}>} 清理结果。
  */
 export async function enforceArchiveLimits(dataDir, limits) {
-  const index = await readArchiveIndex(dataDir)
-  if (index.entries.length === 0) return { removedIds: [], kept: 0 }
-  const plan = archivePrunePlan(index.entries, limits)
-  if (plan.removeIds.length === 0) return { removedIds: [], kept: index.entries.length }
-  const removeSet = new Set(plan.removeIds)
-  const removed = []
-  const kept = []
-  for (const entry of index.entries) {
-    if (removeSet.has(entry.id)) removed.push(entry)
-    else kept.push(entry)
-  }
-  for (const entry of removed) await removeArchiveFile(dataDir, entry.file)
-  await writeArchiveIndex(dataDir, { version: 1, entries: kept })
-  return { removedIds: removed.map(entry => entry.id), kept: kept.length }
+  return withArchiveLock(dataDir, async () => {
+    const index = await readArchiveIndex(dataDir)
+    if (index.entries.length === 0) return { removedIds: [], kept: 0 }
+    const plan = archivePrunePlan(index.entries, limits)
+    if (plan.removeIds.length === 0) return { removedIds: [], kept: index.entries.length }
+    const removeSet = new Set(plan.removeIds)
+    const removed = []
+    const kept = []
+    for (const entry of index.entries) {
+      if (removeSet.has(entry.id)) removed.push(entry)
+      else kept.push(entry)
+    }
+    for (const entry of removed) await removeArchiveFile(dataDir, entry.file)
+    await writeArchiveIndex(dataDir, { version: 1, entries: kept })
+    return { removedIds: removed.map(entry => entry.id), kept: kept.length }
+  })
 }
 
 /**

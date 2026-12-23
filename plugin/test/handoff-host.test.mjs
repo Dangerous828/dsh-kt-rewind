@@ -119,7 +119,7 @@ async function makeHarness(t, options = {}) {
   })
   holder.app = app
   t.after(() => app.dispose())
-  return { app, sessionController, llm, agentDefaultModel, tools, sessionQuery, workspaceRegistry, holder }
+  return { app, sessionController, llm, agentDefaultModel, tools, sessionQuery, workspaceRegistry, holder, dataDir }
 }
 
 function promptRequest(controller, index) {
@@ -161,8 +161,10 @@ describe('handoffSession（右击冷会话）', () => {
     assert.equal(streamOptions.model, 'test-model')
     assert.equal(streamOptions.system.includes('## 目标'), true)
     assert.match(streamOptions.messages[0].content[0].text, /原标题：老对话标题/u)
-    assert.match(streamOptions.messages[0].content[0].text, /下一段对话的重点：下一段重点：补测试/u)
+    // 底稿焦点无关：focus 不进入预写 prompt，而作为 ## 下一步任务 拼入首条消息
+    assert.equal(streamOptions.messages[0].content[0].text.includes('下一段对话的重点'), false)
     assert.match(streamOptions.messages[0].content[0].text, /老问题：请实现功能 X/u)
+    assert.equal(h.llm.calls[0].config.maxTokens, 3072)
   })
 
   it('模型失败降级为最近对话节选并在 warning 说明', async (t) => {
@@ -221,6 +223,196 @@ describe('handoffSession（右击冷会话）', () => {
     assert.equal(off.ok, false)
     assert.match(off.error, /禁用/u)
     assert.equal(disabled.sessionController.calls.length, 0)
+  })
+})
+
+describe('交接底稿预写命中与失效', () => {
+  it('连续两次 handoffSession 第二次命中草稿不新增 LLM 调用，且 prompt 不含 focus', async (t) => {
+    const h = await makeHarness(t)
+    const remote = h.app.root.get('ktRewind')
+    const first = await remote.handoffSession('session-cold', '下一段只做回归验证')
+    assert.equal(first.ok, true, first.error)
+    const firstPrompt = promptRequest(h.sessionController, 0).content[0].text
+    assert.match(firstPrompt, /## 下一步任务\n\n下一段只做回归验证/u)
+    const firstLlmCalls = h.llm.calls.length
+    assert.equal(firstLlmCalls, 2, 'prepareCall + stream 各一次')
+    const baseUserPrompt = h.llm.calls[1].options.messages[0].content[0].text
+    assert.equal(baseUserPrompt.includes('下一段只做回归验证'), false)
+
+    const second = await remote.handoffSession('session-cold', '另一个完全不同的焦点')
+    assert.equal(second.ok, true, second.error)
+    assert.equal(h.llm.calls.length, firstLlmCalls, '第二次直接命中交接底稿')
+    const secondPrompt = promptRequest(h.sessionController, 1).content[0].text
+    assert.match(secondPrompt, /## 下一步任务\n\n另一个完全不同的焦点/u)
+    assert.match(secondPrompt, /继续完成功能 X/u)
+  })
+
+  it('surface 变化后旧草稿不命中，重新生成新底稿', async (t) => {
+    const h = await makeHarness(t)
+    const remote = h.app.root.get('ktRewind')
+    const events = [...COLD_EVENTS]
+    h.sessionQuery.readSession = async (id) => {
+      if (id === 'session-cold') return { session: FIXTURES[id].header, events }
+      throw new Error(`session missing: ${id}`)
+    }
+    const first = await remote.handoffSession('session-cold', '')
+    assert.equal(first.ok, true, first.error)
+    assert.equal(h.llm.calls.length, 2)
+
+    events.push({
+      type: 'user/message', seq: 6, time: 1006, surfaceOp: 'append',
+      data: { id: 'u2', role: 'user', content: [{ type: 'text', text: '新增的第二轮用户要求' }], source: { kind: 'user' } },
+    })
+    const second = await remote.handoffSession('session-cold', '')
+    assert.equal(second.ok, true, second.error)
+    assert.equal(h.llm.calls.length, 4, 'surface key 变化后重新调用模型')
+    assert.match(h.llm.calls[3].options.messages[0].content[0].text, /新增的第二轮用户要求/u)
+  })
+
+  it('handoffOptions 触发后台预写并返回 draft，tidyCall handoffDraftStatus 可查状态，surface replace 作废草稿', async (t) => {
+    const h = await makeHarness(t)
+    runTurn(h.app.session, { turn: 1, userText: '实时会话的任务', assistantText: '做到一半' })
+    const remote = h.app.root.get('ktRewind')
+    const optRes = await remote.handoffOptions('session-under-test')
+    assert.equal(optRes.ok, true, optRes.error)
+    const info = JSON.parse(optRes.json)
+    assert.ok(info.draft && ['preparing', 'ready'].includes(info.draft.status), JSON.stringify(info.draft))
+
+    let status = info.draft.status
+    for (let i = 0; i < 50 && status !== 'ready'; i += 1) {
+      await new Promise(r => setTimeout(r, 5))
+      const poll = await remote.tidyCall(JSON.stringify({ op: 'handoffDraftStatus', sessionId: 'session-under-test' }))
+      assert.equal(poll.ok, true)
+      status = JSON.parse(poll.json).status
+    }
+    assert.equal(status, 'ready')
+
+    // 真实非 tool/result 的 surface replace 作废草稿并改变 surface key
+    const firstSeq = h.app.session.surface.nodes[0]
+    h.app.session.append('user/message', {
+      id: 'replace-marker', role: 'user', content: [{ type: 'text', text: '已回退' }], source: { kind: 'plugin:kt-rewind' },
+    }, { surfaceOp: { op: 'replace', startSeq: firstSeq, endSeq: firstSeq }, sourceEventSeqs: [firstSeq] })
+    const after = await remote.tidyCall(JSON.stringify({ op: 'handoffDraftStatus', sessionId: 'session-under-test' }))
+    assert.equal(JSON.parse(after.json).status, 'idle')
+  })
+
+  it('turn/end 防抖预写：连续触发重置计时器，origin 为 subagent 不预写', async (t) => {
+    const h = await makeHarness(t, { config: { tidyAutoArchive: false, tidyAutoDelete: false } })
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    runTurn(h.app.session, { turn: 1, userText: '防抖预写目标', assistantText: '第一轮结果' })
+    t.mock.timers.tick(3000)
+    h.app.session.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    t.mock.timers.tick(5999)
+    assert.equal(h.llm.calls.length, 0, '防抖期内未触发预写')
+    t.mock.timers.tick(1)
+    await new Promise(r => setImmediate(r))
+    await new Promise(r => setImmediate(r))
+    assert.equal(h.llm.calls.filter(call => call.kind === 'stream').length, 1, '6s 后触发一次后台预写')
+
+    // subagent / side 来源由 scheduleTurnEndPrebuild 入口直接过滤
+    const { createHandoffHost } = await import('../lib/handoff-host.mjs')
+    const isolated = createHandoffHost({ ctx: h.app.root, getLive: () => ({}), warn: () => {} })
+    const subSession = { id: 'sub-x', header: { origin: 'subagent' }, snapshotEvents: () => h.app.session.snapshotEvents() }
+    const sideSession = { id: 'side-x', header: { origin: 'side' }, snapshotEvents: () => h.app.session.snapshotEvents() }
+    isolated.scheduleTurnEndPrebuild(subSession)
+    isolated.scheduleTurnEndPrebuild(sideSession)
+    t.mock.timers.tick(7000)
+    await new Promise(r => setImmediate(r))
+    isolated.dispose()
+    assert.equal(h.llm.calls.filter(call => call.kind === 'stream').length, 1, '子代理/侧边会话不触发预写')
+  })
+})
+
+describe('交接附带图片', () => {
+  const PNG_DATA = Buffer.from('fake-png-bytes').toString('base64')
+
+  it('模型支持 image 且有 attachments 服务时走原生图片块，content[0] 为交接文本', async (t) => {
+    const attachments = { service: true }
+    const h = await makeHarness(t, { extraServices: { attachments } })
+    h.llm.resolveModelInfo = async (provider, model) => ({ provider, id: model, inputModalities: ['text', 'image'] })
+    const remote = h.app.root.get('ktRewind')
+    const result = await remote.handoffSessionWithOptions('session-cold', '', JSON.stringify({
+      images: [{ name: '示意图.png', mediaType: 'image/png', data: PNG_DATA }],
+    }))
+    assert.equal(result.ok, true, result.error)
+    assert.equal(result.warning, undefined)
+    const prompt = promptRequest(h.sessionController, 0)
+    assert.equal(prompt.content.length, 2)
+    assert.equal(prompt.content[0].type, 'text')
+    assert.match(prompt.content[0].text, /^## 交接\n\n来源会话 ID：session-cold/u)
+    assert.deepEqual(prompt.content[1], { type: 'image', data: PNG_DATA, mediaType: 'image/png', name: '示意图.png' })
+  })
+
+  it('模型不支持 image（inputModalities 仅 text）时图片落盘、content 只有 text 且 warning 说明', async (t) => {
+    const attachments = { service: true }
+    const h = await makeHarness(t, { extraServices: { attachments } })
+    h.llm.resolveModelInfo = async (provider, model) => ({ provider, id: model, inputModalities: ['text'] })
+    const remote = h.app.root.get('ktRewind')
+    const result = await remote.handoffSessionWithOptions('session-cold', '', JSON.stringify({
+      images: [{ name: 'local.png', mediaType: 'image/png', data: PNG_DATA }],
+    }))
+    assert.equal(result.ok, true, result.error)
+    assert.match(result.warning ?? '', /图片/u)
+    assert.match(result.warning ?? '', /保存到本地/u)
+    const prompt = promptRequest(h.sessionController, 0)
+    assert.equal(prompt.content.length, 1)
+    assert.equal(prompt.content[0].type, 'text')
+    assert.match(prompt.content[0].text, /附带图片（已保存为本地文件，可用 read_image 等工具查看）：\n- /u)
+    const match = prompt.content[0].text.match(/^- (.+)$/mu)
+    assert.ok(match, '包含图片绝对路径')
+    const filePath = match[1]
+    assert.equal(path.isAbsolute(filePath), true)
+    assert.ok(filePath.startsWith(path.join(h.dataDir, 'handoff-images', prompt.sessionId)))
+    const saved = await fs.readFile(filePath)
+    assert.equal(saved.toString(), 'fake-png-bytes')
+  })
+
+  it('原生 prompt 被图片错误拒绝时在同一新会话内降级落盘，不清理重建会话', async (t) => {
+    const h = await makeHarness(t, { extraServices: { attachments: {} } })
+    // 无 resolveModelInfo → 视为支持先尝试原生；第一次 prompt 抛图片不支持
+    const originalPrompt = h.sessionController.prompt.bind(h.sessionController)
+    let failFirst = true
+    h.sessionController.prompt = async function (request, signal) {
+      if (failFirst && request.content.some(block => block.type === 'image')) {
+        failFirst = false
+        this.calls.push({ kind: 'prompt-rejected', request })
+        throw new Error('MODEL_DOES_NOT_SUPPORT_IMAGES: model does not support image input')
+      }
+      return originalPrompt(request, signal)
+    }
+    const archived = []
+    h.workspaceRegistry.archiveSession = async (id) => { archived.push(id) }
+    const result = await h.app.root.get('ktRewind').handoffSessionWithOptions('session-cold', '', JSON.stringify({
+      images: [{ mediaType: 'image/jpeg', data: PNG_DATA }],
+    }))
+    assert.equal(result.ok, true, result.error)
+    assert.deepEqual(archived, [], '同一新会话内降级，不归档孤儿会话')
+    assert.equal(h.sessionController.calls.filter(call => call.kind === 'create').length, 1)
+    const prompts = h.sessionController.calls.filter(call => call.kind === 'prompt')
+    const rejected = h.sessionController.calls.filter(call => call.kind === 'prompt-rejected')
+    assert.equal(rejected.length, 1)
+    assert.equal(prompts.length, 1)
+    assert.equal(prompts[0].request.sessionId, rejected[0].request.sessionId)
+    assert.equal(prompts[0].request.content.length, 1)
+    assert.match(prompts[0].request.content[0].text, /附带图片/u)
+    assert.match(result.warning ?? '', /保存到本地/u)
+  })
+
+  it('非法 mediaType 或超过 6 张返回 ok:false 且不创建会话', async (t) => {
+    const h = await makeHarness(t)
+    const remote = h.app.root.get('ktRewind')
+    const badType = await remote.handoffSessionWithOptions('session-cold', '', JSON.stringify({
+      images: [{ name: 'a.svg', mediaType: 'image/svg+xml', data: PNG_DATA }],
+    }))
+    assert.equal(badType.ok, false)
+    assert.match(badType.error, /图片类型不支持/u)
+
+    const tooMany = await remote.handoffSessionWithOptions('session-cold', '', JSON.stringify({
+      images: Array.from({ length: 7 }, (_, i) => ({ name: `p${i}.png`, mediaType: 'image/png', data: PNG_DATA })),
+    }))
+    assert.equal(tooMany.ok, false)
+    assert.match(tooMany.error, /最多 6 张/u)
+    assert.equal(h.sessionController.calls.length, 0)
   })
 })
 
@@ -404,5 +596,65 @@ describe('/kt-rewind handoff 子命令（与 /kt-handoff 同入口）', () => {
     const bad = await remote.handoffSessionWithOptions('session-cold', '', '{bad json')
     assert.equal(bad.ok, false)
     assert.match(bad.error, /交接选项格式错误/u)
+  })
+})
+
+describe('handoff 孤儿会话清理、preset 回退与 focus 去重', () => {
+  it('prompt 失败时归档刚创建的新会话并返回错误', async (t) => {
+    const h = await makeHarness(t)
+    const archived = []
+    h.workspaceRegistry.archiveSession = async (id) => { archived.push(id) }
+    h.sessionController.prompt = async () => { throw new Error('prompt boom') }
+    const result = await h.app.root.get('ktRewind').handoffSession('session-cold', '')
+    assert.equal(result.ok, false)
+    assert.match(result.error, /prompt boom/u)
+    assert.deepEqual(archived, ['session-new-1'])
+  })
+
+  it('selectModel 失败时同样清理孤儿会话', async (t) => {
+    const h = await makeHarness(t)
+    const archived = []
+    h.workspaceRegistry.archiveSession = async (id) => { archived.push(id) }
+    h.sessionController.selectModel = async () => { throw new Error('model boom') }
+    const result = await h.app.root.get('ktRewind').handoffSessionWithOptions('session-cold', '', JSON.stringify({ provider: 'p', model: 'm' }))
+    assert.equal(result.ok, false)
+    assert.match(result.error, /model boom/u)
+    assert.deepEqual(archived, ['session-new-1'])
+  })
+
+  it('继承的源 preset 失效时回退默认 preset；显式选择的 preset 失效则报错', async (t) => {
+    const h = await makeHarness(t)
+    h.sessionController.create = async function create(request) {
+      this.calls.push({ kind: 'create', request })
+      if (request.agentPreset !== undefined) throw new Error(`unknown preset ${request.agentPreset}`)
+      this.count += 1
+      return { sessionId: `session-new-${this.count}` }
+    }
+    const inherited = await h.app.root.get('ktRewind').handoffSession('session-cold', '')
+    assert.equal(inherited.ok, true, inherited.error)
+    assert.match(inherited.warning ?? '', /原会话的 agent 预设「engineer」不可用/u)
+    assert.equal(h.sessionController.calls.filter(call => call.kind === 'create').length, 2)
+    assert.equal(h.sessionController.calls.filter(call => call.kind === 'create')[1].request.agentPreset, undefined)
+
+    const h2 = await makeHarness(t)
+    h2.sessionController.create = async function create(request) {
+      this.calls.push({ kind: 'create', request })
+      if (request.agentPreset === 'ghost') throw new Error('unknown preset ghost')
+      this.count += 1
+      return { sessionId: `session-new-${this.count}` }
+    }
+    const explicit = await h2.app.root.get('ktRewind').handoffSessionWithOptions('session-cold', '', JSON.stringify({ agentPreset: 'ghost' }))
+    assert.equal(explicit.ok, false)
+    assert.match(explicit.error, /unknown preset ghost/u)
+    assert.equal(h2.sessionController.calls.filter(call => call.kind === 'create').length, 1)
+  })
+
+  it('focus 已出现在摘要里时首条消息不重复追加任务', async (t) => {
+    const h = await makeHarness(t, { summary: '## 目标\n继续 X\n## 下一步\n下一段重点：补测试' })
+    const result = await h.app.root.get('ktRewind').handoffSession('session-cold', '下一段重点：补测试')
+    assert.equal(result.ok, true, result.error)
+    const text = promptRequest(h.sessionController, 0).content[0].text
+    assert.equal(text.split('下一段重点：补测试').length - 1, 1)
+    assert.equal(text.includes('## 下一步任务'), false)
   })
 })

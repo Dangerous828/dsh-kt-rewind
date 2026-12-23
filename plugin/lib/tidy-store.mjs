@@ -15,6 +15,8 @@ import { randomUUID } from 'node:crypto'
 import { codedError, messageOf } from './errors.mjs'
 import { normalizeTidyState } from './tidy.mjs'
 
+const MAX_AUDIT_BYTES = 2 * 1024 * 1024
+
 /** @param {string} dataDir @returns {string} 整理数据根目录。 */
 export function tidyRoot(dataDir) {
   return path.join(dataDir, 'tidy')
@@ -130,7 +132,19 @@ export async function saveTidyState(dataDir, state) {
 export async function appendTidyAudit(dataDir, record) {
   await fs.mkdir(tidyRoot(dataDir), { recursive: true })
   const entry = { at: Date.now(), ...record }
-  await fs.appendFile(tidyAuditPath(dataDir), `${JSON.stringify(entry)}\n`, 'utf8')
+  const auditPath = tidyAuditPath(dataDir)
+  // 审计长期增长：超过阈值时轮转到 audit.jsonl.1，主文件保持有界。
+  try {
+    const stat = await fs.stat(auditPath)
+    if (stat.size > MAX_AUDIT_BYTES) {
+      const rotated = `${auditPath}.1`
+      await fs.rm(rotated, { force: true }).catch(() => {})
+      await fs.rename(auditPath, rotated)
+    }
+  } catch {
+    // 文件不存在或轮转失败：继续追加
+  }
+  await fs.appendFile(auditPath, `${JSON.stringify(entry)}\n`, 'utf8')
 }
 
 /**
@@ -249,7 +263,15 @@ export async function listTrashEntries(dataDir) {
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.isSymbolicLink()) continue
     try {
-      list.push(await readTrashManifest(dataDir, entry.name))
+      const manifest = await readTrashManifest(dataDir, entry.name)
+      let damaged = false
+      try {
+        const sessionStat = await fs.lstat(path.join(trashRoot(dataDir), entry.name, 'session'))
+        damaged = sessionStat.isSymbolicLink() || !sessionStat.isDirectory()
+      } catch {
+        damaged = true
+      }
+      list.push(damaged ? { ...manifest, damaged: true } : manifest)
     } catch {
       // 损坏/不完整条目不出现在列表；恢复与清理时同样拒绝
     }
@@ -271,7 +293,13 @@ async function moveDirectory(from, to) {
   } catch (error) {
     if (/** @type {{code?: string}} */ (error).code !== 'EXDEV') throw error
   }
-  await fs.cp(from, to, { recursive: true, dereference: false, errorOnExist: true, force: false })
+  try {
+    await fs.cp(from, to, { recursive: true, dereference: false, errorOnExist: true, force: false })
+  } catch (error) {
+    // 跨设备拷贝中途失败：清掉不完整的 to，源目录保持不动
+    await fs.rm(to, { recursive: true, force: true }).catch(() => {})
+    throw error
+  }
   try {
     await fs.rm(from, { recursive: true, force: true })
   } catch (error) {
@@ -283,7 +311,7 @@ async function moveDirectory(from, to) {
 /**
  * 把会话目录移入回收站，写 manifest。
  * @param {string} dataDir - 数据目录。
- * @param {{ sessionDir: string, sessionsRoot: string, sessionId: string, workspaceId?: string, title?: string, cwd?: string, now?: number }} input - 输入。
+ * @param {{ sessionDir: string, sessionsRoot: string, sessionId: string, workspaceId?: string, title?: string, cwd?: string, now?: number, writeManifest?: (target: string, value: unknown) => Promise<void> }} input - 输入。
  * @returns {Promise<any>} manifest。
  */
 export async function moveSessionToTrash(dataDir, input) {
@@ -300,14 +328,9 @@ export async function moveSessionToTrash(dataDir, input) {
   const stats = await directoryStats(sessionDir)
   const trashId = randomUUID()
   const entryDir = path.join(trashRoot(dataDir), trashId)
-  await fs.mkdir(entryDir, { recursive: true })
   const target = path.join(entryDir, 'session')
-  try {
-    await moveDirectory(sessionDir, target)
-  } catch (error) {
-    await fs.rm(entryDir, { recursive: true, force: true }).catch(() => {})
-    throw error
-  }
+  const manifestPath = path.join(entryDir, 'manifest.json')
+  const tmpManifestPath = `${manifestPath}.tmp-${process.pid}-${Date.now()}`
   const trashedAt = Number.isFinite(input.now) ? input.now : Date.now()
   const manifest = {
     version: 1,
@@ -323,7 +346,27 @@ export async function moveSessionToTrash(dataDir, input) {
     fileCount: stats.fileCount,
     trashedAt,
   }
-  await writeJsonAtomic(path.join(entryDir, 'manifest.json'), manifest)
+  const writeManifest = typeof input.writeManifest === 'function' ? input.writeManifest : writeJsonAtomic
+  await fs.mkdir(entryDir, { recursive: true })
+  let moved = false
+  try {
+    // 先写临时 manifest，再搬目录，最后原子改名；任一步失败都回滚，保证原会话可恢复。
+    await writeManifest(tmpManifestPath, manifest)
+    await moveDirectory(sessionDir, target)
+    moved = true
+    await fs.rename(tmpManifestPath, manifestPath)
+  } catch (error) {
+    let rollbackOk = true
+    if (moved) {
+      try {
+        await moveDirectory(target, sessionDir)
+      } catch {
+        rollbackOk = false
+      }
+    }
+    if (rollbackOk) await fs.rm(entryDir, { recursive: true, force: true }).catch(() => {})
+    throw error
+  }
   return manifest
 }
 
@@ -331,8 +374,8 @@ export async function moveSessionToTrash(dataDir, input) {
  * 恢复回收站条目到原路径。
  * @param {string} dataDir - 数据目录。
  * @param {string} trashId - 条目 id。
- * @param {{ sessionsRoot: string }} options - 会话根（校验原路径）。
- * @returns {Promise<any>} manifest。
+ * @param {{ sessionsRoot: string, moveDirectory?: (from: string, to: string) => Promise<void>, removeEntryDir?: (dir: string) => Promise<void> }} options - 会话根（校验原路径）；moveDirectory/removeEntryDir 可注入测试。
+ * @returns {Promise<any>} manifest（清理失败时带 damaged/cleanupError）。
  */
 export async function restoreTrashEntry(dataDir, trashId, options) {
   const manifest = await readTrashManifest(dataDir, trashId)
@@ -361,8 +404,22 @@ export async function restoreTrashEntry(dataDir, trashId, options) {
     if (/** @type {{code?: string}} */ (error).code !== 'ENOENT') throw error
   }
   await fs.mkdir(path.dirname(original), { recursive: true })
-  await moveDirectory(moved, original)
-  await fs.rm(entryDir, { recursive: true, force: true }).catch(() => {})
+  const move = typeof options?.moveDirectory === 'function' ? options.moveDirectory : moveDirectory
+  try {
+    await move(moved, original)
+  } catch (error) {
+    // 跨设备 cp 中途失败可能留下不完整的 sessionDir；原位置原本不存在，直接清理
+    await fs.rm(original, { recursive: true, force: true }).catch(() => {})
+    throw error
+  }
+  const removeEntryDir = typeof options?.removeEntryDir === 'function'
+    ? options.removeEntryDir
+    : dir => fs.rm(dir, { recursive: true, force: true })
+  try {
+    await removeEntryDir(entryDir)
+  } catch (error) {
+    return { ...manifest, damaged: true, cleanupError: messageOf(error) }
+  }
   return manifest
 }
 

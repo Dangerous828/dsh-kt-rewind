@@ -21,10 +21,10 @@ function makeLog(entries) {
 function fixture() {
   const events = makeLog([
     { type: 'system/message', data: {} },      // 0 ← surface node 0 (system prompt)
-    { type: 'user/message', data: { text: 'u1' } }, // 1
+    { type: 'user/message', data: { text: 'u1', source: { kind: 'user' } } }, // 1
     { type: 'assistant/message', data: { text: 'a1' } }, // 2
     { type: 'tool/result', data: { text: 't1' } }, // 3
-    { type: 'user/message', data: { text: 'u2' } }, // 4
+    { type: 'user/message', data: { text: 'u2', source: { kind: 'user' } } }, // 4
     { type: 'assistant/message', data: { text: 'a2' } }, // 5
   ])
   return { events, surface: [0, 1, 2, 3, 4, 5] }
@@ -96,13 +96,13 @@ describe('planDelete（删除单条）', () => {
   function deleteFixture() {
     const events = makeLog([
       { type: 'system/message', data: {} }, // 0
-      { type: 'user/message', data: {} }, // 1 u1
+      { type: 'user/message', data: { source: { kind: 'user' } } }, // 1 u1
       { type: 'assistant/message', data: {} }, // 2 a1
       { type: 'tool/result', data: {} }, // 3 t1
       { type: 'tool/result', data: {} }, // 4 t2
       { type: 'assistant/message', data: {} }, // 5 a2
       { type: 'tool/result', data: {} }, // 6 t3
-      { type: 'user/message', data: {} }, // 7 u2
+      { type: 'user/message', data: { source: { kind: 'user' } } }, // 7 u2
       { type: 'assistant/message', data: {} }, // 8 a3
     ])
     return { events, surface: events.map(event => event.seq) }
@@ -284,7 +284,7 @@ describe('planRewindAfterMessage（回退到此，保留目标消息）', () => 
       { type: 'system/message', data: {} }, // 0
       { type: 'user/message', data: { source: { kind: 'user' } } }, // 1
       { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 't' }] } } }, // 2
-      { type: 'tool/result', data: { message: { role: 'tool', content: [{ type: 'text', text: '工具结果' }] } } }, // 3
+      { type: 'tool/result', data: { message: { role: 'tool', content: [{ type: 'text', text: '工具结果' }], source: { callId: 'c1' } } } }, // 3
       { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '最终回答' }] } } }, // 4
       { type: 'user/message', data: { source: { kind: 'user' } } }, // 5
       { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '下一轮' }] } } }, // 6
@@ -312,5 +312,46 @@ describe('planRewindAfterMessage（回退到此，保留目标消息）', () => 
     const shadowed = planRewindAfterMessage(events, [0, 1, 2, 4, 5], 3)
     assert.equal(shadowed.ok, false)
     assert.equal(shadowed.error.code, 'TARGET_SHADOWED')
+  })
+})
+
+describe('目标必须是真实用户消息（planRewindAfterMessage / planDelete）', () => {
+  it('注入的 user/message 不能作为删除单条或回退到的目标', () => {
+    const events = makeLog([
+      { type: 'system/message', data: {} },
+      { type: 'user/message', data: { source: { kind: 'runtime-context' }, content: [{ type: 'text', text: '注入' }] } },
+      { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '真实' }] } },
+      { type: 'assistant/message', data: { message: { role: 'assistant', content: [{ type: 'text', text: '回答' }] } } },
+    ])
+    const surface = [0, 1, 2, 3]
+    const del = planDelete(events, surface, 1)
+    assert.equal(del.ok, false)
+    assert.equal(del.error.code, 'TARGET_NOT_REAL_USER_MESSAGE')
+    const after = planRewindAfterMessage(events, surface, 1)
+    assert.equal(after.ok, false)
+    assert.equal(after.error.code, 'TARGET_NOT_REAL_USER_MESSAGE')
+  })
+})
+
+describe('planRewindAfterMessage 工具调用完整性（多调用 / snake_case）', () => {
+  it('多个工具调用必须全部有 callId 匹配的结果，缺一个即拒绝', () => {
+    const events = makeLog([
+      { type: 'system/message', data: {} },
+      { type: 'user/message', data: { source: { kind: 'user' } } },
+      { type: 'assistant/message', data: { message: { role: 'assistant', content: [
+        { type: 'tool-call', id: 'c1', name: 'a' },
+        { type: 'tool_call', id: 'c2', name: 'b' },
+      ] } } },
+      { type: 'tool/result', data: { message: { role: 'tool', source: { callId: 'c1' }, content: [] } } },
+      { type: 'tool/result', data: { message: { role: 'tool', source: { callId: 'c2' }, content: [] } } },
+      { type: 'user/message', data: { source: { kind: 'user' } } },
+    ])
+    const surface = [0, 1, 2, 3, 4, 5]
+    const ok = planRewindAfterMessage(events, surface, 2)
+    assert.equal(ok.ok, true)
+    assert.deepEqual(ok.shadowedSeqs, [5])
+    const missingOne = planRewindAfterMessage(events, [0, 1, 2, 3, 5], 2)
+    assert.equal(missingOne.ok, false)
+    assert.equal(missingOne.error.code, 'TOOL_RESULT_MISSING')
   })
 })

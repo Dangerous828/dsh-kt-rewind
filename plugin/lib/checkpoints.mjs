@@ -61,11 +61,12 @@ export function planShortNumbers(records, highWater = 0) {
  * @returns {string} 预览。
  */
 export function previewText(text, limit = LIMITS.PREVIEW_LENGTH) {
+  const effective = Number.isFinite(limit) ? Math.floor(limit) : LIMITS.PREVIEW_LENGTH
   const flat = String(text ?? '').replace(/\s+/gu, ' ').trim()
   const chars = Array.from(flat)
-  if (chars.length <= limit) return flat
-  if (limit <= 1) return chars.slice(0, Math.max(0, limit)).join('')
-  return `${chars.slice(0, limit - 1).join('')}…`
+  if (chars.length <= effective) return flat
+  if (effective <= 1) return chars.slice(0, Math.max(0, effective)).join('')
+  return `${chars.slice(0, effective - 1).join('')}…`
 }
 
 /**
@@ -94,17 +95,7 @@ export function extractUserMessageText(data) {
  * @returns {string} 预览文本。
  */
 export function previewOfUserMessage(data, limit = LIMITS.PREVIEW_LENGTH) {
-  const content = /** @type {{content?: unknown}} */ (data)?.content
-  if (!Array.isArray(content)) return ''
-  const texts = []
-  for (const block of content) {
-    if (block !== null && typeof block === 'object'
-      && /** @type {{type?: unknown}} */ (block).type === 'text'
-      && typeof /** @type {{text?: unknown}} */ (block).text === 'string') {
-      texts.push(/** @type {{text: string}} */ (block).text)
-    }
-  }
-  return previewText(texts.join(' '), limit)
+  return previewText(extractUserMessageText(data), limit)
 }
 
 /**

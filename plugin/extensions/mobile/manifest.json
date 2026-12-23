@@ -1,0 +1,27 @@
+{
+  "name": "对话管理",
+  "version": "0.2.0",
+  "apiVersion": "1",
+  "main": "index.html",
+  "description": "在手机上对当前对话执行撤回重发、删除单条/整轮、回退到此、一键撤销，以及生成交接新对话。",
+  "purpose": "管理对话上下文：回退、删除、撤回重发与交接为新对话",
+  "capabilities": [
+    "content.read",
+    "host.data",
+    "host.action",
+    "clipboard.write"
+  ],
+  "hostData": {
+    "service": "kt-rewind-mobile",
+    "match": [
+      "/api/ktRewind/",
+      "/api/session/"
+    ]
+  },
+  "entry": {
+    "name": "对话管理",
+    "slot": "normal",
+    "icon": true
+  },
+  "sourceUrl": "https://github.com/Dangerous828/dsh-kt-rewind"
+}

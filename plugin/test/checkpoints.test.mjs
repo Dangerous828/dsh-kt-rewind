@@ -64,6 +64,9 @@ describe('预览', () => {
     assert.equal(long.endsWith('…'), true)
     assert.equal(Array.from(previewText('😀'.repeat(10), 5)).length, 5)
     assert.equal(previewText('abc', 80), 'abc')
+    assert.equal(previewText('abc', NaN), 'abc')
+    assert.equal(previewText('abc', Infinity), 'abc')
+    assert.equal(previewText('a'.repeat(100), NaN), previewText('a'.repeat(100)))
   })
 
   it('previewOfUserMessage 只取 text 块并截断', () => {

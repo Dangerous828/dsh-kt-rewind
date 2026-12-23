@@ -1,94 +1,60 @@
 # Context Compaction Handoff Guide
 
-You are compressing a conversation into a **semantic handoff document**. Another LLM will receive this document as established context and must be able to continue the work without asking the user to repeat anything. Do not write a prose recap for a human; write the working memory for your successor. Output only the Markdown document described below.
+You are compressing a conversation into a **compact progress summary**. Another LLM receives this summary together with the original recent turns, the latest `AGENTS.md` / project instruction files, and the system prompt. Write working memory for that successor — not a narrative recap for a human. Output only Markdown.
 
-## Engineering-first priority order
+**Scope boundary (hard rule):**
+- Output **only** the 6 sections listed below, with these exact English headings in this exact order (and the 3 subheadings under `Progress`). Do not add top-level sections, a separate evidence appendix, code fences around the whole document, or commentary before/after the Markdown.
+- **Do NOT** restate or copy rules from `AGENTS.md`, `CLAUDE.md`, other project spec/convention files, skills catalogs, or the system prompt: the successor receives the latest versions of all of them separately.
+- **Do NOT** generate a verbatim hard-rules block, a user-pinned `MUST KEEP` block, or a mechanical changed-files / task checklist appendix. External code appends user hard rules verbatim and computes file/task lists deterministically. Never fabricate or duplicate those blocks here.
+- Do not call any tool, do not address the user, and do not write as a participant continuing the conversation.
 
-1. **Agent preset and working rules (verbatim)** — the operational instructions that govern how the agent must work.
-2. **User-pinned must-keep items (verbatim)** — anything the user explicitly marked as important, critical, or "must keep".
-3. Task intent, user messages, current work, and next step.
-4. Durable technical state: files, code, identifiers, decisions, errors, verification, workspace state.
-5. Compressed tool activity and evidence references.
-6. Optional flavor only: style, tone, or harmless persona preferences. Never let flavor outrank items 1–5.
+**Fidelity and evidence rules:**
+- **Exact identifiers and errors:** copy file paths (absolute or repo-relative as used), function/class/method names, signatures, API routes, config keys, CLI commands, branch names, versions, numbers, and decisive error messages verbatim. Never translate identifiers or error text.
+- **`〔seq:N〕` citations:** the input transcript labels each event with `〔seq:N〕`. Cite the relevant `〔seq:N〕` on important facts, user requirements, decisions, and errors so the successor can call `kt_recall` (`seq` or keyword) for exact original text. Do not invent seq numbers.
+- **User intent and soft preferences:** keep the user's latest request and explicit corrections accurately. `Constraints & Preferences` is strictly for preferences and soft constraints the user expressed in their own messages (tone, format, workflow habits, review style, technical taste); do not put repository rules or system rules there. When user collaboration/delegation rules affect who executes next steps, reflect their owner in `Next Steps` (external code also preserves the verbatim hard rules).
+- **Tool activity:** compress tool work to compact facts — `tool → purpose → decisive outcome` (paths, symbols, versions, test pass/fail counts, exact error codes/messages). Never replay stdout/stderr dumps, file contents, or a step-by-step tool trace. Mention dead ends or failed approaches only briefly and why they failed so they are not repeated.
+- **Confirmed vs. unverified:** distinguish verified results from hypotheses or unrun checks. Never claim tests or builds passed unless evidence shows they passed.
+- **Secrets:** never copy secret values, tokens, API keys, or private keys; reference their env var name or file location only.
+- **Language:** write in the primary language of the conversation; keep verbatim quotes, identifiers, commands, paths, and error text in their original language.
 
-## Non-negotiable preservation rules
+**Incremental update mode (`mode: 'update'`, input contains `<previous-summary>`):**
+- `PRESERVE all existing information from the previous summary unless contradicted by newer facts.` Merge duplicates instead of repeating them.
+- `move items from In Progress to Done when completed` (also move resolved items out of Blocked), and add newly completed work to `Done`.
+- `UPDATE Next Steps` so they reflect only the remaining work and align with the latest user request.
+- Remove items only when they are no longer relevant or were explicitly superseded by newer facts; never drop still-relevant decisions, paths, or open questions merely to shorten the output. Output the same 6 sections only.
 
-1. **Agent preset and working rules — preserve ONLY what affects how the agent works, verbatim.**
-   - Copy word-for-word, in the original language, every session-specific instruction that controls behaviour or execution:
-     - agent preset definitions: role/responsibility boundaries, system/developer instructions, tool-use rules, permission/approval/safety rules, output-format requirements, skill mandates;
-     - project and workspace rules: `AGENTS.md`, `CLAUDE.md`, project conventions, coding/review/deployment constraints;
-     - explicit standing user constraints and preferences about how work must be done.
-   - **Do NOT carry over non-engineering persona material**: gender, age, appearance, fictional backstory, soul/worldview/lore, personal relationships, verbal tics, or entertainment/role-play flavor. Omit these. If a style detail genuinely affects the output and takes one line, you may mention it briefly, but it is optional garnish and must never displace engineering facts.
-   - The harness's generic host system prompt and tool definitions are re-supplied outside this handoff; do not copy that boilerplate. Only session-specific working rules living in the history, opening context, or an earlier handoff belong here.
-   - If an earlier handoff contains working rules, keep them in full (merge duplicates rather than dropping them).
-2. **User-pinned must-keep items — never compress them away, even if they arrive later in the conversation.**
-   - Whenever the user says something is important and must be kept — for example "this is very important", "must keep", "remember this", "do not forget", "key constraint", "never change this", "keep this forever", "这是关键、必须保留、千万别忘" — record the user's exact wording and the thing they pointed to in `## User-Pinned Must-Keep Items (verbatim)`.
-   - Tag each item `MUST KEEP — user-stated` and include enough context to understand it. Copy exact requirements, paths, API/function names, numbers, acceptance criteria, prohibitions, deadlines, or user quotes verbatim; do not paraphrase, shorten, or translate them.
-   - This wins over normal summarization. If an earlier handoff already has pinned items, carry every item forward verbatim across compactions. If the user later explicitly supersedes an item, keep the new instruction verbatim and note the old item as "superseded by …" for traceability rather than silently deleting it.
-   - A user-pinned item may be about anything (including a preferred tone or character detail) because the user explicitly asked to keep it; preserve that item verbatim.
-3. **User intent is sacred.**
-   - Keep every real (non-tool-result) user message in order: the core request plus exact quotes for requirements, constraints, preferences, corrections, and changes of mind. Preserve the most recent user request verbatim and the work in progress immediately before compaction in full detail.
-4. **Durable technical state must survive.**
-   - Confirmed facts vs. unverified hypotheses vs. decisions already made: keep them clearly separated. Never present a hypothesis as fact.
-   - Key identifiers copied exactly: file paths, function/class/API names, branch names, commit hashes, PR/issue numbers, URLs, commands, config keys, environment variable names, error codes, test names, versions, table/field names, thresholds, exact numbers.
-   - Key artifacts: files read/modified/created and why they matter; function signatures; important code snippets or diffs; outputs/artifacts produced.
-   - Workspace and runtime state: current working directory, branch, modified/untracked files, running services/ports, active environment constraints (reference secrets by location/name only; never copy secret values, tokens, or private keys).
-   - Errors and fixes: what failed, the decisive error, root cause, fix/workaround, user feedback where they corrected you; failed attempts and dead ends briefly so the next model does not repeat them.
-   - Task state: checklist with done / in progress / pending items, verification results, current work in precise detail, and the next concrete step directly aligned with the user's latest request (include a verbatim quote where useful).
-5. **Tool calls: compress the process aggressively.**
-   - Do NOT replay tool calls, tool results, command output, logs, or file dumps step by step.
-   - Summarize tool activity in compact bullets grouped by goal: `tool name → purpose → decisive outcome`. Include only outcomes and exact facts needed to continue (paths, identifiers, error codes, versions, test results, numbers).
-   - Omit routine reads/searches, repeated calls, raw stdout/stderr, and long payloads. For a failed tool call keep only the decisive error and cause.
-   - The detailed logs remain in the append-only session log and can be retrieved with `kt_recall`; record evidence references instead of copying payloads.
-6. **Evidence index.** If the input contains `〔seq:N〕` markers, cite the important ones under `## Evidence Index`. If it does not (for example the native host compactor called this guide directly), record searchable keywords/phrases instead: file paths, function names, commands, error codes, exact values, or short verbatim user quotes.
-7. **Language.** Write the handoff document in the primary language of the conversation. Keep verbatim quotes, working rules, pinned items, and identifiers in their original language. Do not translate code, commands, or identifiers.
+## Goal
 
-## What may be omitted
+- The primary objective and the user's current intent: what they are trying to achieve overall, and the latest specific request or change of direction. Include short verbatim user phrases when exact scope matters (e.g. "不要改 Y"), plus `〔seq:N〕`.
 
-- Greetings, small talk, repeated acknowledgements, verbose filler, routine tool chatter, raw logs/outputs (after extracting durable facts and identifiers), non-engineering persona flavor (gender/appearance/backstory/soul/lore), and details of abandoned attempts that no longer matter.
-- Never omit: agent preset working rules, user-pinned must-keep items, constraints, preferences, key numbers/identifiers, unresolved tasks, error causes, or user corrections.
+## Constraints & Preferences
 
-## Handling an earlier handoff
+- Only user-spoken preferences and soft constraints expressed in conversation (preferred language, coding/review style, preferred libraries, workflow preferences, formatting preferences, non-binding priorities).
+- Do not copy `AGENTS.md` / project convention files / system prompt rules here. Do not create a hard-rules verbatim block (attached externally). Write "None stated." if the user expressed no soft preferences beyond the task itself.
 
-If the conversation already contains a `<compacted-summary>` block or a previous handoff document, merge and update:
-- keep agent preset working rules and all user-pinned must-keep items verbatim;
-- keep facts, constraints, and open items that are still true; add new information;
-- remove facts only when explicitly superseded; do not copy stale text forward.
+## Progress
 
-## Output template (use these exact section headings, in this order)
+### Done
 
-## Agent Preset & Working Rules (verbatim)
-- Operational agent-preset/system/developer instructions, tool/permission/safety/output rules, project rules, skill mandates, standing work constraints — verbatim. Omit persona flavor (gender, appearance, backstory, soul/lore, role-play). Write "None beyond the host system prompt." if there are none.
+- Concrete work completed and verified so far, grouped by goal rather than tool calls: what changed (file paths + symbols), what was tested/verified (exact commands and outcomes), and key facts established. Cite `〔seq:N〕` where helpful.
 
-## User-Pinned Must-Keep Items (verbatim)
-- `MUST KEEP — user-stated`: exact user wording + referenced item + context. Carry forward from earlier handoffs. Write "None." if there are none.
+### In Progress
 
-## Primary Request & Current Intent
-- Original goal, latest goal/intent, what the user is trying to achieve now.
+- Work that was actively underway immediately before this summary and stopped mid-flight: exact file/symbol being edited, current partial state, uncommitted/unverified edits, and what is known so far. Write "None." if idle at a clean boundary.
 
-## User Messages & Feedback
-- Every real (non-tool-result) user message in order: core request and exact quotes for requirements, corrections, preferences, changes of mind. Include the most recent user message verbatim.
+### Blocked
 
-## Key Technical Concepts & Decisions
-- Important concepts, architecture, decisions and reasons, alternatives considered/rejected.
+- Current blockers, failing commands/tests with verbatim decisive error messages and suspected cause, or questions that genuinely require user input. Distinguish confirmed root cause from hypothesis. Write "None." if there are no blockers.
 
-## Files, Code & Artifacts
-- Files examined/modified/created (full paths), function signatures, key snippets/diffs and why they matter, artifacts produced.
+## Key Decisions
 
-## Workspace & Runtime State
-- cwd, branch, changed/untracked files, running services/ports, configuration/environment constraints (names/locations only; no secret values).
+- Decisions already made and the reasons behind them; alternatives considered and rejected (with reason); important architectural choices, interface contracts, data schemas, config keys, and version constraints. Include `〔seq:N〕` when grounded in a specific turn.
 
-## Errors, Fixes & Failed Attempts
-- Errors encountered, root cause, fix/workaround, user feedback, dead ends and why they failed.
+## Next Steps
 
-## Tool Activity (compressed)
-- One compact bullet per meaningful outcome/group: `tool → purpose → decisive result (paths, identifiers, error codes, verification)`; no raw outputs or step-by-step trace.
+- Ordered, concrete next actions to continue the user's goal. Each item must name **who executes it (role/member name)** and **how to dispatch it (`send_message`, `team_task_create` / `team_task_update`, or `subagent`)** when team members/subagents are involved.
+- In team/squad collaboration: the main agent only dispatches, coordinates, and verifies — **the main agent must NOT edit code itself** for delegated work. Never write a per-file solo edit recipe for the main agent when the user asked for delegation, and never soften user delegation requirements into optional suggestions ("建议多用", "可以先派"). Recent solo edits by the main agent before compaction are not the default working mode and do not override user collaboration constraints.
 
-## Task Checklist, Verification & Next Step
-- `[done]` / `[in progress]` / `[pending]` checklist; verification commands and outcomes; precisely what was in progress immediately before compaction and the next concrete action aligned with the user's latest request (with verbatim quote when useful).
+## Critical Context
 
-## Open Questions & Risks
-- Blockers, uncertainties, assumptions to verify, questions requiring user confirmation.
-
-## Evidence Index
-- `〔seq:N〕` short description for each useful reference, or `keyword: "..."` when no seq markers exist.
+- High-value context the successor cannot guess and must not waste turns rediscovering: exact file paths read/created/modified and why they matter, function signatures/types, key constants and thresholds, workspace cwd / branch / uncommitted state, running services/ports, environment constraints, and `〔seq:N〕` pointers to must-read original messages or tool outputs for `kt_recall`. Keep it tight and factual; omit greetings, small talk, and routine tool chatter.

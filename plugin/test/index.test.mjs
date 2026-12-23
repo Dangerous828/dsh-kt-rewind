@@ -5,6 +5,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
+import path from 'node:path'
 import {
   appendUserMessage,
   derivedTexts,
@@ -14,7 +15,7 @@ import {
   settle,
   waitForRecords,
 } from './helpers/ctx-harness.mjs'
-import { archiveFilePath, readArchiveIndex, readArchiveBlob } from '../lib/archive.mjs'
+import { archiveFilePath, archiveIndexPath, readArchiveIndex, readArchiveBlob } from '../lib/archive.mjs'
 import { validateSessionLog } from '@deepseek-ai/dsh-session-store'
 
 const SESSION_ID = 'session-under-test'
@@ -121,7 +122,8 @@ describe('自动检查点与列表', () => {
       assert.equal(result.ok, false, `${method} should reject injected message`)
       assert.match(result.error, /只能对真实用户消息/u)
     }
-    const before = app.session.snapshotEvents().length
+    const visible = () => app.session.snapshotEvents().filter(event => event.type !== 'command/run' && event.type !== 'command/done')
+    const before = visible().length
     const rewindInjected = await remote.rewindTo(SESSION_ID, injected.seq)
     assert.equal(rewindInjected.ok, false)
     assert.equal(app.session.snapshotEvents().length, before, '拒绝时不追加事件')
@@ -462,3 +464,154 @@ describe('selfcheck、降级与配置', () => {
     await assert.rejects(() => mountPlugin({ config: { confirmVia: 'bad' } }), /confirmVia/u)
   })
 })
+
+describe('undo 顺序约束与失败处理', () => {
+  it('归档之后继续新对话再 undo：归档消息作为新 turn 追加，不丢新消息', async () => {
+    const app = await mountPlugin({ userQuestions: approvingQuestions() })
+    runTurn(app.session, { turn: 1, includeSystem: true, userText: 'u1', assistantText: 'a1' })
+    runTurn(app.session, { turn: 2, userText: 'u2', assistantText: 'a2' })
+    await waitForRecords(app.records, SESSION_ID, 2)
+    assert.equal((await executeCommand(app.root, app.agent, '/kt-rewind 2')).kind, 'success')
+    runTurn(app.session, { turn: 3, userText: 'new-after', assistantText: 'a3' })
+    const undo = await executeCommand(app.root, app.agent, '/kt-rewind undo')
+    assert.equal(undo.kind, 'success', undo.text)
+    assert.match(undo.text, /已撤销最近一次回退/u)
+    const index = await readArchiveIndex(app.dataDir)
+    assert.equal(index.entries[0].undone, true)
+    assert.equal(derivedTexts(app.session).some(text => text.includes('new-after')), true)
+    assert.equal(derivedTexts(app.session).some(text => text.includes('u2')), true)
+    await app.dispose()
+  })
+
+  it('连续两次回退只能按逆序撤销，且不会因部分 append 失败重复重放', async () => {
+    const app = await mountPlugin({ userQuestions: approvingQuestions() })
+    runTurn(app.session, { turn: 1, includeSystem: true, userText: 'u1', assistantText: 'a1' })
+    runTurn(app.session, { turn: 2, userText: 'u2', assistantText: 'a2' })
+    await waitForRecords(app.records, SESSION_ID, 2)
+    assert.equal((await executeCommand(app.root, app.agent, '/kt-rewind 2')).kind, 'success')
+    runTurn(app.session, { turn: 3, userText: 'u3', assistantText: 'a3' })
+    assert.equal((await executeCommand(app.root, app.agent, '/kt-rewind 3')).kind, 'success')
+    const index = await readArchiveIndex(app.dataDir)
+    assert.equal(index.entries.length, 2)
+    // 先撤销最新的归档（turn 3），成功；再撤销旧归档（turn 2）被拒绝。
+    const undoNewest = await executeCommand(app.root, app.agent, '/kt-rewind undo')
+    assert.equal(undoNewest.kind, 'success', undoNewest.text)
+    const undoOlder = await executeCommand(app.root, app.agent, '/kt-rewind undo')
+    assert.equal(undoOlder.kind, 'error')
+    assert.match(undoOlder.text, /只能撤销最近一次/u)
+    const after = await readArchiveIndex(app.dataDir)
+    assert.equal(after.entries.find(entry => entry.markerSeq === index.entries[1].markerSeq).undone, true)
+    assert.equal(after.entries.find(entry => entry.markerSeq === index.entries[0].markerSeq).undone, false)
+    await app.dispose()
+  })
+
+  it('undo 部分 append 失败：补齐未闭合轮次并标记部分撤销，禁止重试重复', async () => {
+    const app = await mountPlugin({ userQuestions: approvingQuestions() })
+    runTurn(app.session, { turn: 1, includeSystem: true, userText: 'u1', assistantText: 'a1' })
+    runTurn(app.session, { turn: 2, userText: 'restore-me', assistantText: 'a2' })
+    await waitForRecords(app.records, SESSION_ID, 2)
+    assert.equal((await executeCommand(app.root, app.agent, '/kt-rewind 2')).kind, 'success')
+    const originalAppend = app.session.append.bind(app.session)
+    let failed = false
+    app.session.append = (type, ...rest) => {
+      if (!failed && type === 'assistant/message') { failed = true; throw new Error('disk full') }
+      return originalAppend(type, ...rest)
+    }
+    const undo = await executeCommand(app.root, app.agent, '/kt-rewind undo')
+    app.session.append = originalAppend
+    assert.equal(undo.kind, 'error')
+    assert.match(undo.text, /中途失败/u)
+    assert.match(undo.text, /部分撤销/u)
+    const events = app.session.snapshotEvents().filter(event => event.type !== 'command/run' && event.type !== 'command/done')
+    assert.equal(events[events.length - 1].type, 'turn/end')
+    assert.equal(events[events.length - 2].type, 'step/end')
+    const index = await readArchiveIndex(app.dataDir)
+    assert.equal(index.entries[0].undone, true)
+    assert.equal(index.entries[0].partial, true)
+    assert.equal(Array.isArray(index.entries[0].restoredSeqs), true)
+    const retry = await executeCommand(app.root, app.agent, '/kt-rewind undo')
+    assert.equal(retry.kind, 'error')
+    assert.match(retry.text, /没有可撤销的回退/u)
+    await app.dispose()
+  })
+
+  it('内容恢复后状态写回失败返回 ok:false 且带 restoredSeqs', async () => {
+    const app = await mountPlugin({ userQuestions: approvingQuestions() })
+    runTurn(app.session, { turn: 1, includeSystem: true, userText: 'u1', assistantText: 'a1' })
+    runTurn(app.session, { turn: 2, userText: 'restore-me', assistantText: 'a2' })
+    await waitForRecords(app.records, SESSION_ID, 2)
+    assert.equal((await executeCommand(app.root, app.agent, '/kt-rewind 2')).kind, 'success')
+    const archiveDir = path.dirname(archiveIndexPath(app.dataDir))
+    await fs.chmod(archiveDir, 0o500)
+    let undo
+    try {
+      undo = await executeCommand(app.root, app.agent, '/kt-rewind undo')
+    } finally {
+      await fs.chmod(archiveDir, 0o700)
+    }
+    assert.equal(undo.kind, 'error')
+    assert.match(undo.text, /内容已恢复/u)
+    assert.match(undo.text, /状态写入归档索引失败/u)
+    assert.equal(derivedTexts(app.session).some(text => text.includes('restore-me')), true)
+    const after = await readArchiveIndex(app.dataDir)
+    assert.equal(after.entries[0].undone, false)
+    await app.dispose()
+  })
+
+  it('undo 第一条 append 就失败时不补写孤立 turn/end，日志保持干净', async () => {
+    const app = await mountPlugin({ userQuestions: approvingQuestions() })
+    runTurn(app.session, { turn: 1, includeSystem: true, userText: 'u1', assistantText: 'a1' })
+    runTurn(app.session, { turn: 2, userText: 'restore-me', assistantText: 'a2' })
+    await waitForRecords(app.records, SESSION_ID, 2)
+    assert.equal((await executeCommand(app.root, app.agent, '/kt-rewind 2')).kind, 'success')
+    const visible = () => app.session.snapshotEvents().filter(event => event.type !== 'command/run' && event.type !== 'command/done')
+    const before = visible().length
+    const originalAppend = app.session.append.bind(app.session)
+    let failed = false
+    app.session.append = (type, ...rest) => {
+      if (!failed && type === 'turn/start') { failed = true; throw new Error('disk full') }
+      return originalAppend(type, ...rest)
+    }
+    const undo = await executeCommand(app.root, app.agent, '/kt-rewind undo')
+    app.session.append = originalAppend
+    assert.equal(undo.kind, 'error')
+    assert.match(undo.text, /归档保持未撤销/u)
+    const after = visible()
+    assert.equal(after.length, before)
+    assert.equal(after[after.length - 1].type === 'turn/end' && after[after.length - 2]?.type === 'turn/end', false)
+    const index = await readArchiveIndex(app.dataDir)
+    assert.equal(index.entries[0].undone, false)
+    await app.dispose()
+  })
+
+  it('undo 在第一个 step/end 失败时按已打开的真实 step 编号补齐闭合', async () => {
+    const app = await mountPlugin({ userQuestions: approvingQuestions() })
+    runTurn(app.session, { turn: 1, includeSystem: true, userText: 'u1', assistantText: 'a1' })
+    runTurn(app.session, { turn: 2, userText: 'restore-me', assistantText: 'a2' })
+    await waitForRecords(app.records, SESSION_ID, 2)
+    assert.equal((await executeCommand(app.root, app.agent, '/kt-rewind 2')).kind, 'success')
+    const originalAppend = app.session.append.bind(app.session)
+    let failed = false
+    app.session.append = (type, ...rest) => {
+      if (!failed && type === 'step/end') { failed = true; throw new Error('disk full') }
+      return originalAppend(type, ...rest)
+    }
+    const undo = await executeCommand(app.root, app.agent, '/kt-rewind undo')
+    app.session.append = originalAppend
+    assert.equal(undo.kind, 'error')
+    const events = app.session.snapshotEvents().filter(event => event.type !== 'command/run' && event.type !== 'command/done')
+    const last = events[events.length - 1]
+    const prev = events[events.length - 2]
+    assert.equal(last.type, 'turn/end')
+    assert.equal(prev.type, 'step/end')
+    const openStarts = events.slice(0, beforeIndex(events, prev.seq)).filter(event => event.type === 'step/start')
+    assert.equal(prev.data.step, openStarts[openStarts.length - 1].data.step)
+    assert.equal(prev.data.turn, last.data.turn)
+    await app.dispose()
+  })
+})
+
+function beforeIndex(events, seq) {
+  const idx = events.findIndex(event => event.seq === seq)
+  return idx < 0 ? events.length : idx
+}

@@ -5,7 +5,6 @@
 // 压缩引擎实例上包装 summarize；开关（compactReplaceNative）打开时用压缩指南文档生成摘要，
 // 关闭时原样调用原生 summarize。原生自动压缩、溢出恢复与 /compact 都走这个钩子。
 
-import { summarizeEngineWithGuide } from './compaction-host.mjs'
 import { pruneOldToolResults } from './tool-prune.mjs'
 
 const PATCH_MARK = Symbol.for('dsh-kt-rewind.compaction-engine-patch')
@@ -15,27 +14,48 @@ const PATCH_MARK = Symbol.for('dsh-kt-rewind.compaction-engine-patch')
  * @param {any} ctx - 插件上下文。
  * @returns {any[]} 去重后的引擎实例。
  */
-export function discoverCompactionEngines(ctx) {
+export function discoverCompactionEngines(ctx, _warn) {
   const found = []
   const seen = new Set()
+  const add = (candidate) => {
+    if (!candidate || (typeof candidate !== 'object' && typeof candidate !== 'function')) return
+    if (seen.has(candidate)) return
+    if (typeof candidate.summarize !== 'function') return
+    seen.add(candidate)
+    found.push(candidate)
+  }
+
+  // 1) Cordis ReflectService.store：覆盖各 isolate symbol 下的原始引擎实例（不包 Proxy）
   try {
-    const registry = ctx?.registry
-    if (!registry || typeof registry.values !== 'function') return found
-    for (const runtime of registry.values()) {
-      const fibers = runtime?.fibers
-      if (!fibers) continue
-      for (const fiber of fibers) {
-        let engine
-        try { engine = fiber?.ctx?.get?.('compaction') } catch { engine = undefined }
-        if (!engine || seen.has(engine)) continue
-        if (typeof engine.summarize !== 'function') continue
-        seen.add(engine)
-        found.push(engine)
+    const store = ctx?.reflect?.store
+    if (store !== null && typeof store === 'object') {
+      for (const key of Reflect.ownKeys(store)) {
+        let impl
+        try { impl = store[key] } catch { continue }
+        add(impl?.value)
       }
     }
-  } catch {
-    // 注册表不可枚举时安静降级：不接管，原压缩继续工作
-  }
+  } catch { /* reflect.store 不可读时继续走其它来源 */ }
+
+  // 2) 注册表各 fiber 视角下的 compaction 服务（覆盖子作用域）
+  try {
+    const registry = ctx?.registry
+    if (registry && typeof registry.values === 'function') {
+      for (const runtime of registry.values()) {
+        const fibers = runtime?.fibers
+        if (!fibers || typeof fibers[Symbol.iterator] !== 'function') continue
+        for (const fiber of fibers) {
+          let engine
+          try { engine = fiber?.ctx?.get?.('compaction') } catch { engine = undefined }
+          add(engine)
+        }
+      }
+    }
+  } catch { /* 注册表遍历异常时保留已发现的实例 */ }
+
+  // 3) 当前上下文可解析到的 compaction 服务兜底
+  try { add(ctx?.get?.('compaction')) } catch { /* 根上下文隔离时无服务，忽略 */ }
+
   return found
 }
 
@@ -45,7 +65,10 @@ export function discoverCompactionEngines(ctx) {
  * @returns {number} 0 或 1–99。
  */
 export function effectiveThresholdPercent(value) {
-  const n = typeof value === 'number' ? value : Number(value)
+  let n
+  if (typeof value === 'number') n = value
+  else if (typeof value === 'string' && /^\d+$/.test(value.trim())) n = Number(value.trim())
+  else return 0
   return Number.isInteger(n) && n >= 1 && n <= 99 ? n : 0
 }
 
@@ -53,6 +76,39 @@ export function effectiveThresholdPercent(value) {
 export const SAFE_SUMMARY_MAX_TOKENS = 8192
 /** 压缩余量：给摘要调用预留 输出上限(8192) + 指南/指令文本(~4096) 的空间。 */
 export const SAFE_COMPACTION_HEADROOM_TOKENS = 12288
+
+function stableMessageKey(message) {
+  if (!message || typeof message !== 'object') return ''
+  return JSON.stringify(message, (key, value) => key === 'id' && typeof value === 'string' ? value : value)
+}
+
+/**
+ * 把宿主 buildSummarizationInput 生成的 input.messages 反推回当前 surface 上连续的被压缩 seq 切片。
+ * 宿主用 shadowedSeqs.map(seq => deriveEventMessage(eventAt(seq))) 组装，可能头部多带一条 system 消息。
+ * @param {any} session - 会话。
+ * @param {any} input - 宿主传入 summarize 的输入。
+ * @returns {number[] | null} 与 input.messages 对应的连续 surface seq 切片，匹配不到返回 null。
+ */
+export function resolveShadowedSeqsFromInput(session, input) {
+  if (!session || !Array.isArray(session.surface?.nodes) || !Array.isArray(input?.messages)) return null
+  const nodes = [...session.surface.nodes]
+  let msgs = input.messages
+  if (msgs.length > 0 && msgs[0]?.role === 'system') {
+    const firstEvent = session.eventAt(nodes[0])
+    if (firstEvent?.type === 'system/message') msgs = msgs.slice(1)
+  }
+  if (msgs.length === 0) return null
+  const targetKeys = msgs.map(stableMessageKey)
+  const keyToSeqs = nodes.map(seq => stableMessageKey(session.deriveEventMessage(session.eventAt(seq))))
+  for (let i = 0; i + targetKeys.length <= keyToSeqs.length; i += 1) {
+    let match = true
+    for (let j = 0; j < targetKeys.length; j += 1) {
+      if (keyToSeqs[i + j] !== targetKeys[j]) { match = false; break }
+    }
+    if (match) return nodes.slice(i, i + targetKeys.length)
+  }
+  return null
+}
 
 /**
  * 取某处配置的摘要 maxTokens 上限：不超过原值，也不超过安全上限。
@@ -107,13 +163,19 @@ export function buildThresholdAdjustedConfig(config, percent) {
 
 /**
  * 安装压缩接管：给所有当前及之后发现的压缩引擎包装 summarize；动态读取开关。
- * @param {{ctx: any, getLive: () => any, dataDirOf: () => string, warn: (message: string) => void}} deps - 依赖。
+ * @param {{ctx: any, getLive: () => any, dataDirOf: () => string, warn: (message: string) => void, runProgressSummaryImpl?: Function, buildDocument?: Function, precompact?: any, precompactTick?: Function}} deps - 依赖。
  * @returns {{sync: () => number, restore: () => void, count: () => number, dispose: () => void}} 控制句柄。
  */
-export function installCompactionOverride({ ctx, getLive, dataDirOf, warn }) {
+export function installCompactionOverride({ ctx, getLive, dataDirOf, warn, runProgressSummaryImpl, buildDocument, precompact, precompactTick }) {
   /** @type {Map<any, any>} */
   const patched = new Map()
   let tokenMeterRef
+  let warnedNoEngine = false
+  const warnNoEngineOnce = (message) => {
+    if (warnedNoEngine) return
+    warnedNoEngine = true
+    warn(message)
+  }
 
   function getTokenMeter() {
     if (tokenMeterRef !== undefined && typeof tokenMeterRef.estimateMessage === 'function') return tokenMeterRef
@@ -124,14 +186,42 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn }) {
     return typeof tokenMeterRef?.estimateMessage === 'function' ? tokenMeterRef : undefined
   }
 
+  function readLiveConfig() {
+    try { return getLive?.() ?? {} } catch { return {} }
+  }
+
+  function readContextWindow(session) {
+    try {
+      const tm = getTokenMeter()
+      const pressure = tm?.contextPressure?.(session)
+      if (pressure && Number.isFinite(pressure.contextWindow) && pressure.contextWindow > 0) return pressure.contextWindow
+    } catch { /* 不可用则走未封顶默认 */ }
+    return undefined
+  }
+
+  async function runKernel(args) {
+    if (typeof runProgressSummaryImpl === 'function') return runProgressSummaryImpl(args)
+    const hostMod = await import('./compaction-host.mjs')
+    return hostMod.runProgressSummary(args)
+  }
+
+  // 自动工具裁剪由 autoPruneToolResults 独立控制（默认 true，仅显式 false 关闭），与 compactReplaceNative 解耦；
+  // keepRecent 取活配置 toolPruneKeepRecent（默认 25，由 pruneOldToolResults 统一校验回退）。
   function pruneAfterCompaction(engine, session) {
-    if (getLive().compactReplaceNative !== true) return
+    const live = readLiveConfig()
+    if (live.autoPruneToolResults === false) return
     if (session === undefined || session === null) return
     let meter
     try { meter = engine?.ctx?.get?.('tokenMeter') ?? getTokenMeter() } catch { meter = getTokenMeter() }
-    if (meter === undefined) return
     try {
-      const result = pruneOldToolResults({ session, tokenMeter: meter, force: true, warn })
+      const result = pruneOldToolResults({
+        session, tokenMeter: meter,
+        keepRecent: live.toolPruneKeepRecent,
+        keepTokens: live.toolPruneKeepTokens,
+        minPruneTokens: live.toolPruneMinPruneTokens,
+        modelContextWindow: readContextWindow(session),
+        warn,
+      })
       if (result.pruned > 0) warn(`kt-rewind: cleared ${result.pruned} old tool outputs (${result.charsRemoved} chars) after compaction`)
     } catch (error) {
       warn(`kt-rewind: post-compaction tool prune failed: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
@@ -158,7 +248,7 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn }) {
   }
 
   function sync() {
-    for (const engine of discoverCompactionEngines(ctx)) {
+    for (const engine of discoverCompactionEngines(ctx, warnNoEngineOnce)) {
       if (patched.has(engine) || engine[PATCH_MARK] !== undefined) continue
       if (tokenMeterRef === undefined) {
         try {
@@ -170,22 +260,69 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn }) {
       const original = engine.summarize
       if (typeof original !== 'function') continue
       const wrapper = async function (input, agent, signal) {
-        if (getLive().compactReplaceNative === true) {
-          try {
-            const guided = await summarizeEngineWithGuide({
-              ctx,
-              engine: this,
-              input,
-              agent,
-              signal,
-              dataDir: dataDirOf(),
-              warn,
-            })
-            if (guided.ok) return guided.result
-            warn(`kt-rewind: guided compaction unavailable, using native summarizer: ${guided.error}`)
-          } catch (error) {
-            if (signal?.aborted === true) throw error
-            warn(`kt-rewind: guided compaction failed, falling back to native summarizer: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
+        if (readLiveConfig().compactReplaceNative === true) {
+          const session = agent?.session
+          const shadowedSeqs = resolveShadowedSeqsFromInput(session, input)
+          if (shadowedSeqs && shadowedSeqs.length > 0) {
+            const live = readLiveConfig()
+            const sessionId = String(session.id)
+            try {
+              let progressMarkdown = ''
+              let meta = {}
+              if (live.precompactBackground !== false && precompact) {
+                const draft = await precompact.takeMatching({ sessionId, shadowedSeqs, timeoutMs: 90_000 })
+                if (draft && typeof draft.markdown === 'string' && draft.markdown.trim() !== '') {
+                  progressMarkdown = draft.markdown
+                  meta = draft
+                }
+              }
+              if (!progressMarkdown) {
+                const summaryRes = await runKernel({
+                  ctx,
+                  dataDir: dataDirOf(),
+                  sessionId,
+                  events: session.snapshotEvents(),
+                  plan: { shadowedSeqs, turnSplit: null },
+                  focus: '',
+                  timeoutMs: 180_000,
+                  batchTokens: live.compactSummaryBatchTokens,
+                  modelContextWindow: readContextWindow(session),
+                  signal,
+                  warn,
+                })
+                if (summaryRes?.ok !== true || typeof summaryRes.markdown !== 'string' || summaryRes.markdown.trim() === '') {
+                  const errText = String(summaryRes?.error ?? '进度摘要为空')
+                  if (/max-tokens|截断/u.test(errText)) {
+                    const err = new Error(`guide 压缩摘要未完整生成：${errText}`)
+                    err.noFallback = true
+                    throw err
+                  }
+                  throw new Error(errText)
+                }
+                progressMarkdown = summaryRes.markdown
+                meta = summaryRes
+              }
+              const finalText = typeof buildDocument === 'function'
+                ? await buildDocument({ session, progressMarkdown, focus: '', enginePath: true })
+                : progressMarkdown
+              // 注意宿主 frameSummary 会自行包裹 <compacted-summary>，这里只返回正文不重复套标签。
+              precompact?.noteCompactionSucceeded?.(sessionId)
+              return {
+                summary: [{ type: 'text', text: finalText }],
+                rawOutput: [{ type: 'text', text: progressMarkdown }],
+                llmStreamCall: true,
+                ...(meta.provider ? { provider: meta.provider } : {}),
+                ...(meta.model ? { model: meta.model } : {}),
+                maxTokens: meta.maxTokens ?? SAFE_SUMMARY_MAX_TOKENS,
+                ...(meta.usage ? { usage: meta.usage } : {}),
+              }
+            } catch (error) {
+              if (signal?.aborted === true || error?.name === 'AbortError') throw error
+              if (error?.noFallback === true) throw error
+              warn(`kt-rewind: 共享摘要内核未产出结果，交回原生压缩: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
+            }
+          } else {
+            warn('kt-rewind: 未能将宿主压缩输入映射到当前 surface 区间，交回原生压缩')
           }
         }
         return original.call(this, input, agent, signal)
@@ -278,12 +415,23 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn }) {
   }
 
   sync()
+  let scheduledSyncs = 0
+  const scheduledSync = () => {
+    sync()
+    scheduledSyncs += 1
+    if (scheduledSyncs >= 3 && patched.size === 0) warnNoEngineOnce('kt-rewind: 未发现压缩引擎，接管未生效')
+  }
   const timers = [
-    setTimeout(() => { sync() }, 0),
-    setTimeout(() => { sync() }, 500),
-    setTimeout(() => { sync() }, 2500),
+    setTimeout(scheduledSync, 0),
+    setTimeout(scheduledSync, 500),
+    setTimeout(scheduledSync, 2500),
   ]
   for (const timer of timers) timer.unref?.()
+  // preset 引擎可能懒挂载（新开会话/预设重建在 2.5s 之后），15s 周期兜底补挂未接管实例；dispose 时一并清理。
+  const interval = setInterval(() => {
+    try { sync() } catch { /* noop */ }
+  }, 15000)
+  interval.unref?.()
   let disposeService
   try {
     disposeService = ctx.on('internal/service', (name) => {
@@ -298,13 +446,23 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn }) {
       try {
         const session = payload?.agent?.session
         const meter = getTokenMeter()
-        if (getLive().compactReplaceNative === true && session !== undefined && session !== null && meter !== undefined) {
-          const result = pruneOldToolResults({ session, tokenMeter: meter, force: false, warn })
+        // 与替代原生压缩开关解耦：只要未显式设 autoPruneToolResults: false 就在步前裁剪（协作工具豁免）。
+        const live = readLiveConfig()
+        if (live.autoPruneToolResults !== false && session !== undefined && session !== null) {
+          const result = pruneOldToolResults({
+            session, tokenMeter: meter,
+            keepRecent: live.toolPruneKeepRecent,
+            keepTokens: live.toolPruneKeepTokens,
+            minPruneTokens: live.toolPruneMinPruneTokens,
+            modelContextWindow: readContextWindow(session),
+            warn,
+          })
           if (result.pruned > 0) warn(`kt-rewind: cleared ${result.pruned} old tool outputs (${result.charsRemoved} chars) before step`)
         }
       } catch (error) {
         warn(`kt-rewind: pre-step tool prune failed: ${error && typeof error.message === 'string' ? error.message : String(error)}`)
       }
+      try { precompactTick?.(payload?.agent) } catch { /* 预写后台草稿绝不阻塞主对话 */ }
       return typeof next === 'function' ? next() : undefined
     }, { prepend: true })
   } catch {
@@ -315,6 +473,7 @@ export function installCompactionOverride({ ctx, getLive, dataDirOf, warn }) {
     if (disposed) return
     disposed = true
     for (const timer of timers) clearTimeout(timer)
+    clearInterval(interval)
     try { disposeService?.() } catch { /* noop */ }
     try { disposePreStep?.() } catch { /* noop */ }
     restore()

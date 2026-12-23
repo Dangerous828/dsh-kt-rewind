@@ -15,14 +15,63 @@
 import { COMPACT_SOURCE_KIND, MARKER_SOURCE_KIND } from './constants.mjs'
 
 /**
- * 事件类型查询。
+ * 建立 seq → 事件 的索引（入口一次 O(n)，避免逐节点 find 的 O(n²)）。
  * @param {readonly {type: string, seq: number}[]} events - 事件日志。
+ * @returns {Map<number, {type: string, seq: number, data?: any}>} 索引。
+ */
+export function indexEvents(events) {
+  /** @type {Map<number, any>} */
+  const map = new Map()
+  if (Array.isArray(events)) {
+    for (const event of events) {
+      if (event !== null && typeof event === 'object' && typeof event.seq === 'number') map.set(event.seq, event)
+    }
+  }
+  return map
+}
+
+/**
+ * 事件类型查询。
+ * @param {Map<number, {type: string}>} bySeq - seq 索引。
  * @param {number} seq - 事件 seq。
  * @returns {string | undefined} 事件类型。
  */
-function typeAt(events, seq) {
-  const event = events.find(item => item.seq === seq)
-  return event?.type
+function typeAt(bySeq, seq) {
+  return bySeq.get(seq)?.type
+}
+
+/**
+ * 是否为工具调用内容块（兼容 camelCase 与 snake_case）。
+ * @param {unknown} block - 内容块。
+ * @returns {boolean} 是工具调用块返回 true。
+ */
+export function isToolCallBlock(block) {
+  if (block === null || typeof block !== 'object') return false
+  const type = /** @type {{type?: unknown}} */ (block).type
+  return type === 'tool-call' || type === 'tool_call'
+}
+
+/**
+ * tool/result 事件对应的 callId。
+ * @param {any} event - tool/result 事件。
+ * @returns {string | undefined} callId。
+ */
+export function toolResultCallId(event) {
+  const id = event?.data?.message?.source?.callId ?? event?.data?.message?.toolCallId ?? event?.data?.callId
+  return typeof id === 'string' ? id : undefined
+}
+
+/**
+ * 真实用户消息守卫：user/message 必须带 source.kind==='user'。
+ * @param {{type: string, seq: number, data?: {source?: {kind?: string}}}} event - 已定位的目标事件。
+ * @param {number} targetSeq - 目标 seq。
+ * @param {string} actionLabel - 操作名称（用于报错）。
+ * @returns {{ok: false, error: {code: string, message: string}} | null} 非真实用户消息时返回失败。
+ */
+function guardRealUserMessage(event, targetSeq, actionLabel) {
+  if (event.type !== 'user/message') return null
+  if (event.data?.source?.kind === 'user') return null
+  return fail('TARGET_NOT_REAL_USER_MESSAGE', `${actionLabel}的目标必须是真实用户消息（seq ${targetSeq} 的 source.kind 是 ${String(event.data?.source?.kind ?? 'undefined')}）`)
 }
 
 /**
@@ -50,14 +99,15 @@ function locate(events, surfaceNodes, targetSeq) {
     return fail('INVALID_TARGET', `目标 seq 必须是非负整数，收到 ${String(targetSeq)}`)
   }
   const index = surfaceNodes.indexOf(targetSeq)
+  const bySeq = indexEvents(events)
   if (index !== -1) {
-    const event = events.find(item => item.seq === targetSeq)
+    const event = bySeq.get(targetSeq)
     if (event === undefined) {
       return fail('TARGET_NOT_FOUND', `目标 seq ${targetSeq} 在事件日志中不存在`)
     }
     return { ok: true, index, event }
   }
-  const inLog = events.some(item => item.seq === targetSeq)
+  const inLog = bySeq.has(targetSeq)
   if (inLog) {
     return fail('TARGET_SHADOWED', `目标消息 seq ${targetSeq} 已被回退或遮蔽，不在当前 surface 中`)
   }
@@ -151,19 +201,32 @@ export function planRewindAfterMessage(events, surfaceNodes, targetSeq) {
   if (targetType !== 'user/message' && targetType !== 'assistant/message') {
     return fail('UNSUPPORTED_TARGET', `只能回退到用户或助手消息（seq ${targetSeq} 的类型是 ${targetType}）`)
   }
+  const notReal = guardRealUserMessage(located.event, targetSeq, '回退到此消息')
+  if (notReal !== null) return notReal
   // 选中的助手消息若带工具调用，其后的 tool/result 组是这条消息的一部分，必须一起保留；
-  // 只删到下一个 user/assistant 消息之前的节点。没有结果可配对的工具调用直接拒绝，避免留下残缺请求。
+  // 只删到下一个 user/assistant 消息之前的节点。每个 toolCall 都必须有对应 callId 的 tool/result。
+  const bySeq = indexEvents(events)
   let keepEndIndex = located.index
   if (targetType === 'assistant/message') {
     for (let index = located.index + 1; index < surfaceNodes.length; index += 1) {
-      const nextType = typeAt(events, surfaceNodes[index])
+      const nextType = typeAt(bySeq, surfaceNodes[index])
       if (nextType === 'user/message' || nextType === 'assistant/message') break
       keepEndIndex = index
     }
     const content = located.event.data?.message?.content
-    const hasToolCalls = Array.isArray(content) && content.some(block => block !== null && typeof block === 'object' && (block.type === 'tool-call' || block.type === 'tool_call'))
-    if (hasToolCalls && keepEndIndex === located.index) {
-      return fail('TOOL_RESULT_MISSING', '选中的助手消息带工具调用，但后面找不到对应的工具结果，无法保留整组；请改用「删除单条」或回退到它之前的消息')
+    const toolCalls = Array.isArray(content) ? content.filter(isToolCallBlock) : []
+    if (toolCalls.length > 0) {
+      const resultCallIds = new Set()
+      for (let index = located.index + 1; index <= keepEndIndex; index += 1) {
+        const next = bySeq.get(surfaceNodes[index])
+        if (next?.type !== 'tool/result') continue
+        const callId = toolResultCallId(next)
+        if (callId !== undefined) resultCallIds.add(callId)
+      }
+      const complete = toolCalls.every(block => typeof block.id === 'string' && resultCallIds.has(block.id))
+      if (!complete) {
+        return fail('TOOL_RESULT_MISSING', '选中的助手消息带工具调用，但后面找不到对应 callId 的工具结果，无法保留整组；请改用「删除单条」或回退到它之前的消息')
+      }
     }
   }
   const shadowedSeqs = surfaceNodes.slice(keepEndIndex + 1)
@@ -199,10 +262,13 @@ export function planDelete(events, surfaceNodes, targetSeq) {
   if (targetType !== 'user/message' && targetType !== 'assistant/message') {
     return fail('UNSUPPORTED_TARGET', `只支持删除用户或助手消息（seq ${targetSeq} 的类型是 ${targetType}）`)
   }
+  const notReal = guardRealUserMessage(located.event, targetSeq, '删除单条')
+  if (notReal !== null) return notReal
+  const bySeq = indexEvents(events)
   let endIndex = located.index
   if (targetType === 'assistant/message') {
     for (let index = located.index + 1; index < surfaceNodes.length; index += 1) {
-      const nextType = typeAt(events, surfaceNodes[index])
+      const nextType = typeAt(bySeq, surfaceNodes[index])
       if (nextType === 'user/message' || nextType === 'assistant/message') break
       endIndex = index
     }
@@ -237,12 +303,12 @@ export function planDeleteTurn(events, surfaceNodes, targetSeq) {
   if (located.event.type !== 'user/message') {
     return fail('UNSUPPORTED_TARGET', `删除整轮只支持从用户消息开始（seq ${targetSeq} 的类型是 ${located.event.type}）`)
   }
-  if (located.event.data?.source?.kind !== 'user') {
-    return fail('TARGET_NOT_REAL_USER_MESSAGE', `删除整轮的目标必须是真实用户消息（seq ${targetSeq} 的 source.kind 是 ${String(located.event.data?.source?.kind ?? 'undefined')}）`)
-  }
+  const notReal = guardRealUserMessage(located.event, targetSeq, '删除整轮')
+  if (notReal !== null) return notReal
+  const bySeq = indexEvents(events)
   let endIndex = surfaceNodes.length - 1
   for (let index = located.index + 1; index < surfaceNodes.length; index += 1) {
-    const next = events.find(item => item.seq === surfaceNodes[index])
+    const next = bySeq.get(surfaceNodes[index])
     if (next?.type === 'user/message' && next?.data?.source?.kind === 'user') {
       endIndex = index - 1
       break
@@ -273,8 +339,9 @@ export function isLastRealUserMessage(events, surfaceNodes, targetSeq) {
   if (!Array.isArray(events) || !Array.isArray(surfaceNodes)) return false
   const index = surfaceNodes.indexOf(targetSeq)
   if (index === -1) return false
+  const bySeq = indexEvents(events)
   for (let cursor = index + 1; cursor < surfaceNodes.length; cursor += 1) {
-    const event = events.find(item => item.seq === surfaceNodes[cursor])
+    const event = bySeq.get(surfaceNodes[cursor])
     if (event?.type === 'user/message' && event?.data?.source?.kind === 'user') return false
   }
   return true

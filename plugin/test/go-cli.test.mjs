@@ -84,3 +84,43 @@ describe('runTidyPurgeTrashGo', () => {
     assert.match(failed.error, /go tidy-purge-trash 失败/u)
   })
 })
+
+describe('runTidyPurgeTrashGo 参数校验与错误详情（审计 #36）', () => {
+  it('olderThanDays 只接受 >=0 整数', async () => {
+    const seen = []
+    const fake = async (file, args) => { seen.push(args); return { stdout: JSON.stringify({ purged: [] }) } }
+    for (const bad of [-1, 1.5, '7', Number.NaN]) {
+      const out = await runTidyPurgeTrashGo('/bin/kt', '/trash', { olderThanDays: bad }, { execFileImpl: fake })
+      assert.equal(out.ok, false)
+      assert.match(out.error, /olderThanDays/u)
+    }
+    assert.equal(seen.length, 0)
+    const zero = await runTidyPurgeTrashGo('/bin/kt', '/trash', { olderThanDays: 0 }, { execFileImpl: fake })
+    assert.equal(zero.ok, true)
+    assert.deepEqual(seen[0], ['tidy-purge-trash', '--trash-dir', '/trash', '--older-than-days', '0', '--json'])
+  })
+
+  it('trashIds 走白名单校验，拒绝路径分隔符/空白/空项', async () => {
+    const seen = []
+    const fake = async (file, args) => { seen.push(args); return { stdout: JSON.stringify({ purged: [] }) } }
+    for (const bad of [['../x'], ['a,b'], ['a b'], [''], [42], ['ok', 'bad/id']]) {
+      const out = await runTidyPurgeTrashGo('/bin/kt', '/trash', { trashIds: bad }, { execFileImpl: fake })
+      assert.equal(out.ok, false)
+      assert.match(out.error, /trashIds/u)
+    }
+    assert.equal(seen.length, 0)
+    const ok = await runTidyPurgeTrashGo('/bin/kt', '/trash', { trashIds: ['A-b_9', 'c'] }, { execFileImpl: fake })
+    assert.equal(ok.ok, true)
+  })
+
+  it('失败信息优先使用 stderr，其次 error.message', async () => {
+    const withStderr = async () => { throw Object.assign(new Error('exit 1'), { stderr: '  permission denied\n' }) }
+    const purge = await runTidyPurgeTrashGo('/bin/kt', '/trash', { olderThanDays: 1 }, { execFileImpl: withStderr })
+    assert.equal(purge.ok, false)
+    assert.match(purge.error, /permission denied/u)
+    assert.doesNotMatch(purge.error, /exit 1/u)
+    const scan = await runTidyScanGo('/bin/kt', '/root', { execFileImpl: withStderr })
+    assert.equal(scan.ok, false)
+    assert.match(scan.error, /permission denied/u)
+  })
+})

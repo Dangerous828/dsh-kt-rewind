@@ -7,8 +7,10 @@
 
 import { createRequire } from 'node:module'
 
-/** 已验证的宿主版本（@deepseek-ai/dsh-session 的版本口径）。 */
+/** 已验证的宿主版本基线（@deepseek-ai/dsh-session 的版本口径）。 */
 export const SUPPORTED_DSH_VERSIONS = Object.freeze(['0.3.0-rc.4'])
+/** 支持的宿主版本区间（与 package.json peerDependencies / engines.dsh 同源）。 */
+export const SUPPORTED_DSH_RANGE = '>=0.3.0-0 <0.4.0-0'
 /** 用于读取宿主版本的口径包。 */
 export const HOST_VERSION_PACKAGE = '@deepseek-ai/dsh-session'
 
@@ -18,7 +20,74 @@ export const HOST_VERSION_PACKAGE = '@deepseek-ai/dsh-session'
  * @returns {boolean} 是否支持。
  */
 export function isSupportedDshVersion(version) {
-  return typeof version === 'string' && SUPPORTED_DSH_VERSIONS.includes(version)
+  return typeof version === 'string' && satisfiesRange(version, SUPPORTED_DSH_RANGE)
+}
+
+/**
+ * 解析 semver 字符串为可比较结构（只支持数字三段 + 可选 prerelease）。
+ * @param {string} text - 版本字符串。
+ * @returns {{core: number[], pre: string[]} | null} 解析结果。
+ */
+function parseSemver(text) {
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u.exec(text)
+  if (match === null) return null
+  return { core: [Number(match[1]), Number(match[2]), Number(match[3])], pre: match[4] === undefined ? [] : match[4].split('.') }
+}
+
+/**
+ * 比较两个已解析版本。
+ * @param {{core: number[], pre: string[]}} a - 版本 A。
+ * @param {{core: number[], pre: string[]}} b - 版本 B。
+ * @returns {number} 负数 / 0 / 正数。
+ */
+function compareParsed(a, b) {
+  for (let index = 0; index < 3; index += 1) {
+    if (a.core[index] !== b.core[index]) return a.core[index] - b.core[index]
+  }
+  if (a.pre.length === 0 && b.pre.length === 0) return 0
+  if (a.pre.length === 0) return 1
+  if (b.pre.length === 0) return -1
+  const length = Math.max(a.pre.length, b.pre.length)
+  for (let index = 0; index < length; index += 1) {
+    const left = a.pre[index]
+    const right = b.pre[index]
+    if (left === undefined) return -1
+    if (right === undefined) return 1
+    if (left === right) continue
+    const leftNum = /^\d+$/u.test(left)
+    const rightNum = /^\d+$/u.test(right)
+    if (leftNum && rightNum) return Number(left) - Number(right)
+    if (leftNum) return -1
+    if (rightNum) return 1
+    return left < right ? -1 : 1
+  }
+  return 0
+}
+
+/**
+ * 判断版本是否满足简单的空格分隔比较符区间（>=、>、<=、<、=）。
+ * @param {string} version - 版本字符串。
+ * @param {string} range - 区间表达式。
+ * @returns {boolean} 是否满足。
+ */
+export function satisfiesRange(version, range) {
+  const parsed = parseSemver(version.trim())
+  if (parsed === null) return false
+  const comparators = range.trim().split(/\s+/u).filter(Boolean)
+  if (comparators.length === 0) return false
+  for (const comparator of comparators) {
+    const match = /^(>=|<=|>|<|=)?(.+)$/u.exec(comparator)
+    const target = parseSemver(match[2])
+    if (target === null) return false
+    const diff = compareParsed(parsed, target)
+    const op = match[1] ?? '='
+    if (op === '>=' && diff < 0) return false
+    if (op === '>' && diff <= 0) return false
+    if (op === '<=' && diff > 0) return false
+    if (op === '<' && diff >= 0) return false
+    if (op === '=' && diff !== 0) return false
+  }
+  return true
 }
 
 /**
@@ -38,7 +107,7 @@ export function checkHostCompatibility(version) {
     ok: false,
     unknown: false,
     version: value,
-    detail: `dsh-session@${value} 不在已验证清单 [${SUPPORTED_DSH_VERSIONS.join(', ')}]；插件已停用，等待适配`,
+    detail: `dsh-session@${value} 不在支持区间 [${SUPPORTED_DSH_RANGE}]；插件已停用，等待适配`,
   }
 }
 

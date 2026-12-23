@@ -70,6 +70,7 @@ export function applyKtRewindProjection(state, event) {
   const op = /** @type {{op: 'replace', startSeq: number, endSeq: number}} */ (/** @type {unknown} */ (event.surfaceOp))
   if (!Number.isInteger(op.startSeq) || !Number.isInteger(op.endSeq) || !Number.isInteger(event.seq)) return state
   return {
+    ...state,
     version: 1,
     hidden: [...state.hidden, { startSeq: op.startSeq, endSeq: op.endSeq, markerSeq: event.seq }],
   }

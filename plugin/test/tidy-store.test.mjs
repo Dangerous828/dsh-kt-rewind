@@ -167,3 +167,89 @@ describe('回收站与目录统计', () => {
     assert.deepEqual(await listTrashEntries(dataDir), [])
   })
 })
+
+describe('回收站原子性（审计 #6 / #29）', () => {
+  it('manifest 写入失败时原会话不动、不留下幽灵条目', async (t) => {
+    const dataDir = await tempDir(t)
+    const sessionsRoot = await tempDir(t)
+    const sessionDir = await makeSession(sessionsRoot, 'proj-a', 'session-w')
+    await assert.rejects(
+      () => moveSessionToTrash(dataDir, {
+        sessionDir,
+        sessionsRoot,
+        sessionId: 'session-w',
+        writeManifest: async () => { throw new Error('injected write failure') },
+      }),
+      /injected write failure/u,
+    )
+    assert.equal(await fs.readFile(path.join(sessionDir, 'session.v4.jsonl.zstd'), 'utf8'), 'hello')
+    assert.deepEqual(await listTrashEntries(dataDir), [])
+  })
+
+  it('搬目录后 manifest 改名失败会回滚 session 并清理 entryDir', async (t) => {
+    const dataDir = await tempDir(t)
+    const sessionsRoot = await tempDir(t)
+    const sessionDir = await makeSession(sessionsRoot, 'proj-a', 'session-r')
+    await assert.rejects(
+      () => moveSessionToTrash(dataDir, {
+        sessionDir,
+        sessionsRoot,
+        sessionId: 'session-r',
+        writeManifest: async (target) => {
+          // 让临时文件不存在，且 manifest.json 位置被目录占用，迫使 rename 失败
+          await fs.mkdir(path.join(path.dirname(target), 'manifest.json'), { recursive: true })
+        },
+      }),
+    )
+    assert.equal(await fs.readFile(path.join(sessionDir, 'session.v4.jsonl.zstd'), 'utf8'), 'hello')
+    assert.deepEqual(await listTrashEntries(dataDir), [])
+    const leftovers = await fs.readdir(trashRoot(dataDir))
+    assert.deepEqual(leftovers, [])
+  })
+
+  it('恢复时跨设备 cp 中途失败：清理不完整 sessionDir，回收站条目保持完整', async (t) => {
+    const dataDir = await tempDir(t)
+    const sessionsRoot = await tempDir(t)
+    const sessionDir = await makeSession(sessionsRoot, 'proj-a', 'session-cp')
+    const manifest = await moveSessionToTrash(dataDir, { sessionDir, sessionsRoot, sessionId: 'session-cp' })
+    await assert.rejects(
+      () => restoreTrashEntry(dataDir, manifest.id, {
+        sessionsRoot,
+        moveDirectory: async (from, to) => {
+          await fs.mkdir(to, { recursive: true })
+          await fs.writeFile(path.join(to, 'partial.tmp'), 'half')
+          throw new Error('ENOSPC')
+        },
+      }),
+      /ENOSPC/u,
+    )
+    await assert.rejects(() => fs.stat(sessionDir), { code: 'ENOENT' })
+    const listed = await listTrashEntries(dataDir)
+    assert.equal(listed.length, 1)
+    assert.equal(listed[0].damaged, undefined)
+    assert.equal(await fs.readFile(path.join(trashRoot(dataDir), manifest.id, 'session', 'session.v4.jsonl.zstd'), 'utf8'), 'hello')
+    // 之后仍可正常恢复
+    await restoreTrashEntry(dataDir, manifest.id, { sessionsRoot })
+    assert.equal(await fs.readFile(path.join(sessionDir, 'session.v4.jsonl.zstd'), 'utf8'), 'hello')
+  })
+
+  it('恢复成功但 entryDir 删除失败：返回 cleanupError/damaged，列表标注损坏', async (t) => {
+    const dataDir = await tempDir(t)
+    const sessionsRoot = await tempDir(t)
+    const sessionDir = await makeSession(sessionsRoot, 'proj-a', 'session-rm')
+    const manifest = await moveSessionToTrash(dataDir, { sessionDir, sessionsRoot, sessionId: 'session-rm' })
+    const entryDir = path.join(trashRoot(dataDir), manifest.id)
+    const restored = await restoreTrashEntry(dataDir, manifest.id, {
+      sessionsRoot,
+      removeEntryDir: async () => { throw new Error('EBUSY injected') },
+    })
+    assert.equal(restored.sessionId, 'session-rm')
+    assert.equal(restored.damaged, true)
+    assert.match(restored.cleanupError, /EBUSY injected/u)
+    assert.equal(await fs.readFile(path.join(sessionDir, 'session.v4.jsonl.zstd'), 'utf8'), 'hello')
+    const listed = await listTrashEntries(dataDir)
+    assert.equal(listed.length, 1)
+    assert.equal(listed[0].damaged, true)
+    await fs.rm(entryDir, { recursive: true, force: true })
+  })
+})

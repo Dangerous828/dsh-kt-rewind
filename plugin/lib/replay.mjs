@@ -15,6 +15,7 @@
 
 import { randomUUID } from 'node:crypto'
 import { COMPACT_SOURCE_KIND } from './constants.mjs'
+import { isToolCallBlock, toolResultCallId } from './truncation-plan.mjs'
 
 /**
  * @typedef {object} ReplayEvent
@@ -83,7 +84,7 @@ export function planUndoReplay(existingEvents, archivedEvents) {
     const parts = []
     for (const block of blocks) {
       if (block?.type === 'text' && typeof block.text === 'string') parts.push(block.text)
-      else if (block?.type === 'tool-call') parts.push(`[调用工具 ${String(block.name ?? '')}：${String(block.arguments ?? '')}]`)
+      else if (isToolCallBlock(block)) parts.push(`[调用工具 ${String(block.name ?? '')}：${String(block.arguments ?? '')}]`)
     }
     return parts.join('\n')
   }
@@ -116,7 +117,7 @@ export function planUndoReplay(existingEvents, archivedEvents) {
       const message = data.message
       if (message === null || typeof message !== 'object') { skipped += 1; continue }
       // 预看：这条 assistant 的工具调用是否都能在本段归档里找到对应 tool/result。
-      const toolCalls = (Array.isArray(message.content) ? message.content : []).filter(block => block?.type === 'tool-call')
+      const toolCalls = (Array.isArray(message.content) ? message.content : []).filter(isToolCallBlock)
       /** @type {Map<string, any>} */
       const results = new Map()
       let lookahead = index + 1
@@ -124,8 +125,8 @@ export function planUndoReplay(existingEvents, archivedEvents) {
         const next = archived[lookahead]
         if (next.type === 'assistant/message' || next.type === 'user/message') break
         if (next.type === 'tool/result') {
-          const callId = next.data?.message?.source?.callId ?? next.data?.message?.toolCallId
-          if (typeof callId === 'string') results.set(callId, next)
+          const callId = toolResultCallId(next)
+          if (callId !== undefined) results.set(callId, next)
         }
         lookahead += 1
       }
@@ -157,8 +158,8 @@ export function planUndoReplay(existingEvents, archivedEvents) {
       for (let after = index + 1; after < lookahead; after += 1) {
         const next = archived[after]
         if (next.type !== 'tool/result') continue
-        const callId = next.data?.message?.source?.callId ?? next.data?.message?.toolCallId
-        if (typeof callId !== 'string' || !pending.has(callId)) { skipped += 1; continue }
+        const callId = toolResultCallId(next)
+        if (callId === undefined || !pending.has(callId)) { skipped += 1; continue }
         out.push({
           type: 'tool/result',
           data: { ...next.data, turn, step },

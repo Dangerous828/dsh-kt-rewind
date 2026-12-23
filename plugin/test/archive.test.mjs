@@ -108,3 +108,44 @@ describe('归档 blob 与索引往返', () => {
     assert.equal(archiveRoot(dataDir).endsWith('archive'), true)
   })
 })
+
+describe('归档索引并发锁与损坏处理', () => {
+  it('索引 JSON 语法错误映射为 ARCHIVE_INDEX_CORRUPT', async () => {
+    const dataDir = await tempDir()
+    const { archiveIndexPath } = await import('../lib/archive.mjs')
+    await fs.mkdir(path.dirname(archiveIndexPath(dataDir)), { recursive: true })
+    await fs.writeFile(archiveIndexPath(dataDir), '{not json', 'utf8')
+    await assert.rejects(() => readArchiveIndex(dataDir), (error) => error.code === 'ARCHIVE_INDEX_CORRUPT')
+  })
+
+  it('并发 append 不丢条目（跨进程锁串行化）', async () => {
+    const dataDir = await tempDir()
+    await Promise.all(Array.from({ length: 16 }, (_, index) => appendArchiveEntry(dataDir, {
+      id: `c${index}`, sessionId: 's1', checkpointShort: index + 1, startSeq: 1, endSeq: 2, affected: 1,
+      markerSeq: 10 + index, createdAt: index + 1, file: `s1/c${index}.json.zst`, bytes: 1, undone: false,
+    })))
+    const index = await readArchiveIndex(dataDir)
+    assert.equal(index.entries.length, 16)
+    assert.equal(new Set(index.entries.map(entry => entry.id)).size, 16)
+  })
+
+  it('陈旧锁会被清理并继续；未过期的锁超时报 ARCHIVE_LOCK_TIMEOUT', async () => {
+    const dataDir = await tempDir()
+    const { archiveLockPath, withArchiveLock } = await import('../lib/archive.mjs')
+    await fs.mkdir(path.dirname(archiveLockPath(dataDir)), { recursive: true })
+    await fs.writeFile(archiveLockPath(dataDir), '999999 0\n', 'utf8')
+    const old = new Date(Date.now() - 60_000)
+    await fs.utimes(archiveLockPath(dataDir), old, old)
+    const value = await withArchiveLock(dataDir, async () => 42, { timeoutMs: 500, staleMs: 1000 })
+    assert.equal(value, 42)
+    await assert.rejects(() => fs.access(archiveLockPath(dataDir)))
+    // 未过期锁：持锁期间另一调用超时
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    const holder = withArchiveLock(dataDir, async () => { await gate; return 'held' }, { timeoutMs: 500, staleMs: 60_000 })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    await assert.rejects(() => withArchiveLock(dataDir, async () => 'x', { timeoutMs: 60, staleMs: 60_000 }), (error) => error.code === 'ARCHIVE_LOCK_TIMEOUT')
+    release()
+    assert.equal(await holder, 'held')
+  })
+})

@@ -59,12 +59,14 @@ import * as archive from './lib/archive.mjs'
 import { KtRewindRemoteService } from './lib/remote.mjs'
 import { planUndoReplay } from './lib/replay.mjs'
 import { createHandoffHost } from './lib/handoff-host.mjs'
-import { COMPACT_KEEP_TURNS, COMPACT_MAX_INPUT_CHARS, composeCompactReplacement, planCompact, searchEvidence, transcriptForCompaction } from './lib/compaction.mjs'
-import { COMPACTION_PRESERVE_FILENAME, summarizeForCompaction } from './lib/compaction-host.mjs'
+import { composeCompactReplacement, planCompact, searchEvidence } from './lib/compaction.mjs'
+import { COMPACTION_PRESERVE_FILENAME } from './lib/compaction-host.mjs'
 import { installCompactionOverride } from './lib/compaction-engine.mjs'
-import { collectPreservationFromEvents } from './lib/preservation.mjs'
+import { createPrecompactManager, sameSeqList } from './lib/precompact.mjs'
+import { pruneOldToolResults } from './lib/tool-prune.mjs'
 import { truncateChars } from './lib/handoff.mjs'
 import { createTidyHost } from './lib/tidy-host.mjs'
+import { createContextGuard } from './lib/context-guard.mjs'
 import { checkHostCompatibility, readHostDshVersion } from './lib/compat.mjs'
 
 export const name = PLUGIN_NAME
@@ -153,6 +155,15 @@ export function resolveConfig(config = {}) {
     goCliPath: readConfigField(raw.goCliPath) ?? DEFAULTS.GO_CLI_PATH,
     compactReplaceNative: readConfigField(raw.compactReplaceNative) ?? DEFAULTS.COMPACT_REPLACE_NATIVE,
     compactThresholdPercent: readConfigField(raw.compactThresholdPercent) ?? DEFAULTS.COMPACT_THRESHOLD_PERCENT,
+    autoPruneToolResults: readConfigField(raw.autoPruneToolResults) ?? DEFAULTS.AUTO_PRUNE_TOOL_RESULTS,
+    toolPruneKeepRecent: readConfigField(raw.toolPruneKeepRecent) ?? DEFAULTS.TOOL_PRUNE_KEEP_RECENT,
+    compactKeepTokens: readConfigField(raw.compactKeepTokens) ?? DEFAULTS.COMPACT_KEEP_TOKENS,
+    compactRuleBudgetTokens: readConfigField(raw.compactRuleBudgetTokens) ?? DEFAULTS.COMPACT_RULE_BUDGET_TOKENS,
+    compactSummaryBatchTokens: readConfigField(raw.compactSummaryBatchTokens) ?? DEFAULTS.COMPACT_SUMMARY_BATCH_TOKENS,
+    precompactBackground: readConfigField(raw.precompactBackground) ?? DEFAULTS.PRECOMPACT_BACKGROUND,
+    handoffPrebuild: readConfigField(raw.handoffPrebuild) ?? DEFAULTS.HANDOFF_PREBUILD,
+    toolPruneKeepTokens: readConfigField(raw.toolPruneKeepTokens) ?? DEFAULTS.TOOL_PRUNE_KEEP_TOKENS,
+    toolPruneMinPruneTokens: readConfigField(raw.toolPruneMinPruneTokens) ?? DEFAULTS.TOOL_PRUNE_MIN_PRUNE_TOKENS,
   }
   if (resolved.enabled === false) return resolved
   if (typeof resolved.enabled !== 'boolean') throw badConfig('enabled must be a boolean')
@@ -162,8 +173,8 @@ export function resolveConfig(config = {}) {
   if (!Number.isInteger(resolved.maxArchives) || resolved.maxArchives < LIMITS.MIN_MAX_ARCHIVES || resolved.maxArchives > LIMITS.MAX_MAX_ARCHIVES) {
     throw badConfig(`maxArchives must be an integer in [${LIMITS.MIN_MAX_ARCHIVES}, ${LIMITS.MAX_MAX_ARCHIVES}]`)
   }
-  if (!Number.isFinite(resolved.maxArchiveBytes) || resolved.maxArchiveBytes < LIMITS.MIN_MAX_ARCHIVE_BYTES) {
-    throw badConfig(`maxArchiveBytes must be ≥ ${LIMITS.MIN_MAX_ARCHIVE_BYTES}`)
+  if (!Number.isInteger(resolved.maxArchiveBytes) || resolved.maxArchiveBytes < LIMITS.MIN_MAX_ARCHIVE_BYTES || resolved.maxArchiveBytes > LIMITS.MAX_MAX_ARCHIVE_BYTES) {
+    throw badConfig(`maxArchiveBytes must be an integer in [${LIMITS.MIN_MAX_ARCHIVE_BYTES}, ${LIMITS.MAX_MAX_ARCHIVE_BYTES}]`)
   }
   if (typeof resolved.dataDir !== 'string') throw badConfig('dataDir must be a string')
   try {
@@ -208,10 +219,176 @@ export async function apply(ctx, config = {}) {
     return liveConfig
   }
   const dataDirOf = () => archive.resolveDataDir(getLive().dataDir)
-  const handoffHost = createHandoffHost({ ctx, getLive, warn })
+  const handoffHost = createHandoffHost({ ctx, getLive, warn, dataDirOf, getPrecompact: () => precompact })
+  try { ctx.effect(() => () => handoffHost.dispose?.(), 'kt-rewind.handoff-draft.dispose') } catch { /* noop */ }
   const tidyHost = createTidyHost({ ctx, getLive, warn, dataDirOf })
+  // 上下文守护（Context Guard）：重型全局 MCP 按需挂载/卸载（非遮罩）；独立落盘 context-guard.json，不走 volatile Config。
+  // createContextGuard 内部通过 ctx.effect 注册 dispose，插件 fiber 卸载时会自动 dispose 所有按需句柄并关闭 watcher/timer。
+  let contextGuard = null
+  try {
+    contextGuard = createContextGuard({ ctx, dataDir: dataDirOf(), logger, warn })
+    ctx.effect(() => () => contextGuard?.dispose(), 'kt-rewind.context-guard.plugin-dispose')
+  } catch (error) {
+    warn(`context-guard init failed: ${messageOf(error)}`)
+  }
+  /**
+   * @param {{sessionId?: unknown}} [op] - contextGuardGet 入参。
+   * @returns {{ok: true, json: string} | {ok: false, error: string}}
+   */
+  const contextGuardGet = (op = {}) => {
+    try {
+      if (!contextGuard) return { ok: false, error: '上下文守护未初始化' }
+      const sessionId = typeof op?.sessionId === 'string' && op.sessionId !== '' ? op.sessionId : undefined
+      return { ok: true, json: JSON.stringify(contextGuard.getSnapshot(sessionId)) }
+    } catch (error) {
+      return { ok: false, error: messageOf(error) }
+    }
+  }
+  /**
+   * @param {Record<string, any>} op - contextGuardAction 入参。
+   * @returns {Promise<{ok: true, json: string} | {ok: false, error: string}>}
+   */
+  const contextGuardAction = async (op) => {
+    try {
+      if (!contextGuard) return { ok: false, error: '上下文守护未初始化' }
+      const data = await contextGuard.applyAction(op)
+      return { ok: true, json: JSON.stringify(data) }
+    } catch (error) {
+      return { ok: false, error: messageOf(error) }
+    }
+  }
+  // 后台预写草稿管理器（纯内存；不写会话事件/归档，回退与压缩时自动作废）
+  const precompact = createPrecompactManager({
+    getLive,
+    warn,
+    generate: async ({ sessionId, signal, shadowedSeqs, batchTokens, modelContextWindow }) => {
+      const session = resolveSessionForPrecompact(sessionId)
+      if (!session) return { ok: false, error: '预写时会话不可用' }
+      const { runProgressSummary } = await import('./lib/compaction-host.mjs')
+      const r = await runProgressSummary({
+        ctx, dataDir: dataDirOf(), sessionId, events: sessionEvents(session),
+        plan: { shadowedSeqs, turnSplit: null },
+        focus: '', batchTokens, modelContextWindow, signal, warn,
+      })
+      if (!r || r.ok !== true || typeof r.markdown !== 'string') return { ok: false, error: r?.error || '预写摘要未产出正文' }
+      return { ok: true, markdown: r.markdown, provider: r.provider, model: r.model }
+    },
+  })
+  try { ctx.effect(() => () => precompact.dispose(), 'kt-rewind.precompact.dispose') } catch { /* noop */ }
+
+  function resolveSessionForPrecompact(sessionId) {
+    try {
+      const s = ctx.get('sessions')?.get?.(sessionId)
+      if (s) return s
+    } catch { /* noop */ }
+    try { return ctx.get('agents')?.get?.(sessionId)?.session } catch { return undefined }
+  }
+
+  // 非 tool/result 的 surface replace（回退/删除标记、压缩交接文档、撤销标记）一律作废预写草稿；
+  // 只有插件回退/删除标记进入回退冷静期，压缩替换只递增 epoch 清草稿。
+  ctx.on('session/event', (session, event) => {
+    try {
+      if (!session || !event || event.type === 'tool/result') return
+      if (event.type === 'turn/end') {
+        handoffHost.scheduleTurnEndPrebuild?.(session)
+        return
+      }
+      if (event.surfaceOp?.op !== 'replace') return
+      const kind = String(event.data?.source?.kind || '')
+      precompact.invalidate(String(session.id), { rewind: kind === MARKER_SOURCE_KIND, reason: `surface replace ${kind}` })
+      try { handoffHost.invalidateDraft?.(String(session.id)) } catch { /* noop */ }
+    } catch { /* 绝不干扰会话事件提交 */ }
+  })
+
+  function readContextWindowTokens(session) {
+    try {
+      const tm = ctx.get('tokenMeter')
+      const p = tm?.contextPressure?.(session)
+      if (p && Number.isFinite(p.contextWindow) && p.contextWindow > 0) return p.contextWindow
+    } catch { /* noop */ }
+    return undefined
+  }
+
+  /**
+   * 统一拼接最终进度摘要正文 + 用户硬规则原话区 + 机械实时清单 + 元数据注释（不含外层 <compacted-summary> 包装）。
+   * 手动压缩再用 composeCompactReplacement 包装；引擎接管直接把返回值交给宿主 frameSummary。
+   */
+  async function buildCompactDocument({ session, progressMarkdown, focus = '' }) {
+    const { collectHardRulesBlock, collectMechanicalBlocks, renderMetaComment, parseMetaFromText } = await import('./lib/preserve-blocks.mjs')
+    const allEvents = sessionEvents(session)
+    const bySeq = new Map(allEvents.map(e => [e.seq, e]))
+    const surfaceEvents = (session.surface?.nodes || []).map(seq => bySeq.get(seq)).filter(Boolean)
+    const live = getLive()
+    const hardRules = collectHardRulesBlock({ allEvents, surfaceEvents, focus, maxTokens: live.compactRuleBudgetTokens })
+
+    let prevMechanical = { readFiles: [], modifiedFiles: [] }
+    for (let i = surfaceEvents.length - 1; i >= 0; i -= 1) {
+      const e = surfaceEvents[i]
+      if (e.type === 'user/message' && String(e.data?.source?.kind || '').includes('compact')) {
+        const text = (e.data?.content || []).map(b => b?.text || '').join('')
+        const meta = parseMetaFromText(text)
+        if (meta && (Array.isArray(meta.readFiles) || Array.isArray(meta.modifiedFiles))) {
+          prevMechanical = { readFiles: Array.isArray(meta.readFiles) ? meta.readFiles : [], modifiedFiles: Array.isArray(meta.modifiedFiles) ? meta.modifiedFiles : [] }
+        }
+        break
+      }
+    }
+    const mech = collectMechanicalBlocks({ surfaceEvents, prevMechanical })
+    const parts = [String(progressMarkdown || '').trim(), hardRules.text, mech.text].filter(s => typeof s === 'string' && s.trim() !== '')
+    const metaText = renderMetaComment({
+      ruleSeqs: Array.isArray(hardRules.ruleSeqs) ? hardRules.ruleSeqs : [],
+      readFiles: mech.readFiles || [],
+      modifiedFiles: mech.modifiedFiles || [],
+    })
+    return parts.join('\n\n') + metaText
+  }
+
+  // 自动压缩后台预写：只在接近自动压缩触发线（阈值 - 60,000 token）时尝试启动，内部再做开关与冷静期判定。
+  function precompactTick(agent) {
+    const session = agent?.session
+    if (!session) return
+    const live = getLive()
+    if (live.precompactBackground === false || live.compactReplaceNative !== true) return
+    if (precompact.status(String(session.id)).cooldown) return
+    let contextTokens
+    let contextWindow
+    try {
+      const tm = ctx.get('tokenMeter')
+      const p = tm?.contextPressure?.(session)
+      if (p) {
+        if (Number.isFinite(p.tokens)) contextTokens = p.tokens
+        if (Number.isFinite(p.contextWindow) && p.contextWindow > 0) contextWindow = p.contextWindow
+      }
+    } catch { /* fallback 到最近 usage */ }
+    if (!contextWindow) contextWindow = readContextWindowTokens(session)
+    if (!contextWindow || contextWindow <= 0) return
+    if (!Number.isFinite(contextTokens)) {
+      const tail = sessionEvents(session).slice(-120)
+      for (let i = tail.length - 1; i >= 0; i -= 1) {
+        const u = tail[i]?.type === 'assistant/message' ? tail[i].data?.usage : undefined
+        if (u) { contextTokens = (u.inputTokens || 0) + (u.cacheReadTokens || 0); break }
+      }
+    }
+    if (!Number.isFinite(contextTokens)) return
+    const pct = Number(live.compactThresholdPercent)
+    const ratio = Number.isFinite(pct) && pct > 0 ? Math.min(pct, 99) / 100 : 0.8
+    const triggerTokens = Math.floor(contextWindow * ratio)
+    const shadowedSeqs = (() => {
+      try {
+        const plan = planCompact(sessionEvents(session), surfaceNodesOf(session), { keepTokens: Math.max(2000, Math.floor(contextWindow * 0.16)) })
+        return plan.ok ? plan.shadowedSeqs : null
+      } catch { return null }
+    })()
+    if (!shadowedSeqs) return
+    precompact.maybeStart({
+      sessionId: String(session.id), contextTokens, triggerTokens,
+      modelContextWindow: contextWindow, batchTokens: live.compactSummaryBatchTokens,
+      shadowedSeqs,
+    })
+  }
+
   // 可选：接管宿主原生压缩（compactReplaceNative 开关打开时生效；关闭时原样走原生摘要）。
-  const compactionOverride = installCompactionOverride({ ctx, getLive, dataDirOf, warn })
+  const compactionOverride = installCompactionOverride({ ctx, getLive, dataDirOf, warn, buildDocument: buildCompactDocument, precompact, precompactTick })
 
   // --- 存储领域 'kt-rewind'：惰性解析 + 记忆化（storageDomain 可选；缺失时命令返回结构化错误）。
   /** @type {Promise<any> | undefined} */
@@ -288,16 +465,25 @@ export async function apply(ctx, config = {}) {
    * @param {string} sessionId - 会话 id。
    * @returns {Promise<number>} 高水位。
    */
+  /** @type {Map<string, any[]>} 每会话检查点记录缓存：首次从表加载，后续增量更新，避免每次全表扫描 O(n²)。 */
+  const shortRecordsBySession = new Map()
   async function ensureShortNumbers(table, sessionId) {
-    const mine = [...table.entries()]
-      .filter(([, record]) => record.sessionId === sessionId)
-      .map(([, record]) => record)
+    let mine = shortRecordsBySession.get(sessionId)
+    if (mine === undefined) {
+      mine = [...table.entries()]
+        .filter(([, record]) => record.sessionId === sessionId)
+        .map(([, record]) => record)
+      shortRecordsBySession.set(sessionId, mine)
+    }
     const watermark = shortWatermarkOf(sessionId)
     const plan = planShortNumbers(mine, watermark)
     for (const assignment of plan.assignments) {
       const current = table.get(assignment.id)
       if (current === undefined) continue
-      await table.put(assignment.id, { ...current, short: assignment.short })
+      const updated = { ...current, short: assignment.short }
+      await table.put(assignment.id, updated)
+      const cached = mine.find(record => record.id === assignment.id)
+      if (cached !== undefined) cached.short = assignment.short
     }
     if (plan.high !== watermark) await raiseShortWatermark(sessionId, plan.high)
     return plan.high
@@ -330,6 +516,7 @@ export async function apply(ctx, config = {}) {
           preview,
         }
         await table.put(record.id, record)
+        shortRecordsBySession.get(sessionId)?.push(record)
         await raiseShortWatermark(sessionId, short)
       } catch (error) {
         warn(`auto checkpoint failed: ${messageOf(error)}`)
@@ -565,6 +752,7 @@ export async function apply(ctx, config = {}) {
    * @returns {Promise<{ok: true, affected: number, restoredSeqs: number[], entryId: string, text: string} | {ok: false, error: string}>} 结果。
    */
   async function performUndo(session) {
+    precompact.invalidate(String(session.id), { rewind: true, reason: 'undo' })
     return schedule(async () => {
       const busy = busyReason(sessionEvents(session))
       if (busy !== null) {
@@ -581,6 +769,14 @@ export async function apply(ctx, config = {}) {
       }
       if (entry === undefined) {
         return { ok: false, error: '当前会话没有可撤销的回退' }
+      }
+      // 顺序约束：只能撤销日志里最后一个 surface replace，避免连续 undo 顺序颠倒。
+      // 回退后继续对话再 undo 是受支持的流程：归档消息会作为新 turn 追加到末尾。
+      const logEvents = sessionEvents(session)
+      // tool/result 的占位符替换不算结构性回退标记，不能挡住随后立即 undo。
+      const lastReplace = [...logEvents].reverse().find(event => event?.surfaceOp?.op === 'replace' && event.type !== 'tool/result')
+      if (lastReplace === undefined || lastReplace.seq !== entry.markerSeq) {
+        return { ok: false, error: `只能撤销最近一次回退/压缩：归档 ${String(entry.id).slice(0, 8)} 的标记 seq ${String(entry.markerSeq)} 不是当前日志最后一个 surface replace（最新是 ${lastReplace === undefined ? '无' : `seq ${lastReplace.seq}`}）` }
       }
       let blob
       try {
@@ -604,18 +800,59 @@ export async function apply(ctx, config = {}) {
       const restoredSeqs = []
       // undo 重放期间抑制自动检查点：session/event 在 append 内同步触发，故用同步标志位。
       undoReplay = session
+      let appendError
+      let openTurn
+      let openStep
       try {
         for (const item of plan.events) {
           const out = session.append(item.type, item.data, item.opts)
           restoredSeqs.push(out.seq)
+          if (item.type === 'turn/start') { openTurn = item.data?.turn; openStep = undefined }
+          else if (item.type === 'step/start') { openStep = item.data?.step }
+          else if (item.type === 'step/end') { openStep = undefined }
+          else if (item.type === 'turn/end') { openStep = undefined; openTurn = undefined }
         }
       } catch (error) {
-        return {
-          ok: false,
-          error: `恢复归档事件失败（已重放 ${restoredSeqs.length}/${plan.events.length} 条，归档保持未撤销）：${messageOf(error)}`,
-        }
+        appendError = error
       } finally {
         undoReplay = undefined
+      }
+      if (appendError !== undefined) {
+        // 部分 append 失败：尽力补齐未闭合的 step/turn，避免日志留下半开生命周期。
+        try {
+          if (openStep !== undefined) {
+            session.append('step/end', { turn: openTurn ?? plan.turn, step: openStep }, {})
+            openStep = undefined
+          }
+          if (openTurn !== undefined) {
+            session.append('turn/end', { turn: openTurn, reason: { kind: 'completed' } }, {})
+            openTurn = undefined
+          }
+        } catch (closeError) {
+          warn(`undo partial failure close lifecycle failed: ${messageOf(closeError)}`)
+        }
+        if (restoredSeqs.length === 0) {
+          return {
+            ok: false,
+            error: `恢复归档事件失败（已重放 0/${plan.events.length} 条，归档保持未撤销）：${messageOf(appendError)}`,
+          }
+        }
+        // 已有消息恢复成功：标记归档为部分撤销，禁止重试导致重复重放。
+        try {
+          await archive.updateArchiveEntry(dataDir, entry.id, {
+            undone: true,
+            undoneAt: Date.now(),
+            restoredSeqs,
+            partial: true,
+          })
+        } catch (stateError) {
+          warn(`archive undo partial state update failed: ${messageOf(stateError)}`)
+        }
+        return {
+          ok: false,
+          error: `恢复归档事件中途失败（已重放 ${restoredSeqs.length}/${plan.events.length} 条，已补齐未闭合轮次并标记为部分撤销，不能重试以免重复）：${messageOf(appendError)}`,
+          restoredSeqs,
+        }
       }
       let undoWarning = ''
       let hiddenDocSeq
@@ -646,8 +883,14 @@ export async function apply(ctx, config = {}) {
           ...(hiddenDocSeq === undefined ? {} : { hiddenDocSeq }),
         })
       } catch (error) {
-        undoWarning += `（注意：撤销状态写入失败：${messageOf(error)}）`
         warn(`archive undo state update failed: ${messageOf(error)}`)
+        return {
+          ok: false,
+          error: `内容已恢复到会话（${restoredSeqs.length} 条消息），但撤销状态写入归档索引失败，归档仍显示未撤销；请勿重试 undo，以免重复恢复：${messageOf(error)}`,
+          restoredSeqs,
+          entryId: entry.id,
+          ...(hiddenDocSeq === undefined ? {} : { hiddenDocSeq }),
+        }
       }
       const firstSeq = restoredSeqs[0]
       const lastSeq = restoredSeqs[restoredSeqs.length - 1]
@@ -1008,38 +1251,57 @@ export async function apply(ctx, config = {}) {
     await drain()
     const busy = busyReason(sessionEvents(session))
     if (busy !== null) return { kind: 'error', text: `kt-rewind compact: 会话正忙（${busy}），无法压缩；请等待当前生成/工具调用结束后再试` }
+    precompact.noteCompactionStarted(String(session.id))
     const events = sessionEvents(session)
     const surface = surfaceNodesOf(session)
-    const plan = planCompact(events, surface, { keepTurns: COMPACT_KEEP_TURNS })
+    const plan = planCompact(events, surface, { keepTokens: getLive().compactKeepTokens })
     if (!plan.ok) return { kind: 'error', text: `kt-rewind compact: ${plan.error.message}（${plan.error.code}）` }
-    const transcript = transcriptForCompaction(events, plan.shadowedSeqs)
-    if (transcript.trim() === '') return { kind: 'error', text: 'kt-rewind compact: 可压缩范围内没有可读文本，未修改会话' }
-    const transcriptChars = Array.from(transcript).length
-    if (transcriptChars > COMPACT_MAX_INPUT_CHARS) {
-      return {
-        kind: 'error',
-        text: `kt-rewind compact: 可压缩的历史记录约 ${transcriptChars} 字符，超过手动压缩上限 ${COMPACT_MAX_INPUT_CHARS} 字符；为避免摘要丢失中间内容，未修改会话。可用宿主 /compact，或打开设置「用本插件替代原生压缩」由宿主按上下文窗口自动分批压缩。`,
-      }
-    }
-    const preservation = collectPreservationFromEvents(events, plan.shadowedSeqs)
-    const summary = await summarizeForCompaction({ ctx, dataDir: dataDirOf(), transcript, focus, preservation, warn })
+    const { runProgressSummary } = await import('./lib/compaction-host.mjs')
+    const summary = await runProgressSummary({
+      ctx, dataDir: dataDirOf(), sessionId: String(session.id), events, plan,
+      focus, timeoutMs: 180_000, batchTokens: getLive().compactSummaryBatchTokens,
+      modelContextWindow: readContextWindowTokens(session), warn,
+    })
     if (!summary.ok) return { kind: 'error', text: `kt-rewind compact: ${summary.error}（未修改会话）` }
-    const replacementText = composeCompactReplacement(summary.doc)
-    return schedule(async () => {
+    const docBody = await buildCompactDocument({ session, progressMarkdown: summary.markdown, focus })
+    const replacementText = composeCompactReplacement(docBody)
+    const commitWork = async () => {
       const busyAgain = busyReason(sessionEvents(session))
       if (busyAgain !== null) return { kind: 'error', text: `kt-rewind compact: 会话正忙（${busyAgain}），未执行压缩` }
-      const fresh = planCompact(sessionEvents(session), surfaceNodesOf(session), { keepTurns: COMPACT_KEEP_TURNS })
+      const fresh = planCompact(sessionEvents(session), surfaceNodesOf(session), { keepTokens: getLive().compactKeepTokens })
       if (!fresh.ok) return { kind: 'error', text: `kt-rewind compact: ${fresh.error.message}（${fresh.error.code}）` }
-      if (fresh.startSeq !== plan.startSeq || fresh.endSeq !== plan.endSeq) {
-        return { kind: 'error', text: 'kt-rewind compact: 生成交接文档期间会话有新消息，未修改会话；请重新执行 /kt-rewind compact' }
+      if (fresh.startSeq !== plan.startSeq || fresh.endSeq !== plan.endSeq || !sameSeqList(fresh.shadowedSeqs, plan.shadowedSeqs)) {
+        return { kind: 'error', text: 'kt-rewind compact: 生成交接文档期间会话可见区间有变化，未修改会话；请重新执行 /kt-rewind compact' }
       }
       const replaced = await archiveAndReplace(session, fresh, { replacementText, sourceKind: COMPACT_SOURCE_KIND, archiveKind: 'compact' })
       if (!replaced.ok) return { kind: 'error', text: `kt-rewind compact: ${replaced.error}` }
-      const docLength = Array.from(summary.doc).length
+      precompact.noteCompactionSucceeded(String(session.id))
+      try {
+        const live = getLive()
+        const prune = pruneOldToolResults({
+          session, tokenMeter: compactionOverride.getTokenMeter(), warn,
+          keepRecent: live.toolPruneKeepRecent, keepTokens: live.toolPruneKeepTokens,
+          minPruneTokens: live.toolPruneMinPruneTokens, modelContextWindow: readContextWindowTokens(session),
+        })
+        if (prune.pruned > 0) warn(`kt-rewind: cleared ${prune.pruned} old tool outputs (${prune.charsRemoved} chars) after manual compact`)
+      } catch (error) {
+        warn(`kt-rewind: manual compact tool prune failed: ${messageOf(error)}`)
+      }
+      const docLength = Array.from(replacementText).length
+      const keptNote = fresh.turnSplit ? `含当前长回合后半段原文，前半段已生成接续摘要` : `含最近 ${fresh.keptTurns} 轮用户对话`
       return {
         kind: 'success',
-        text: `kt-rewind compact: 已压缩 ${replaced.affected} 个节点（seq ${replaced.startSeq}..${replaced.endSeq}），保留最近 ${fresh.keptTurns} 轮原文；交接文档 ${docLength} 字已写入上下文。可用 /kt-rewind undo 撤销；文档中的〔seq:N〕可用 kt_recall 或 /kt-rewind recall <seq|关键词> 取回原始证据。${replaced.warning}`,
+        text: `kt-rewind compact: 已压缩 ${replaced.affected} 个节点（seq ${replaced.startSeq}..${replaced.endSeq}），保留尾部约 ${fresh.keptTokens ?? getLive().compactKeepTokens} token 原文（${keptNote}）；交接文档 ${docLength} 字已写入上下文。可用 /kt-rewind undo 撤销；文档中的〔seq:N〕可用 kt_recall 或 /kt-rewind recall <seq|关键词> 取回原始证据。${replaced.warning}`,
       }
+    }
+    return schedule(async () => {
+      if (agent && typeof agent.runMaintenance === 'function') {
+        try { return await agent.runMaintenance(commitWork) } catch (error) {
+          if (/already has active work/.test(messageOf(error))) return { kind: 'error', text: 'kt-rewind compact: 会话正忙，未执行压缩' }
+          return { kind: 'error', text: `kt-rewind compact: 维护锁内压缩未执行（未修改会话）：${messageOf(error)}` }
+        }
+      }
+      return commitWork()
     })
   }
 
@@ -1300,8 +1562,13 @@ export async function apply(ctx, config = {}) {
         const op = JSON.parse(String(opJson ?? ''))
         if (op !== null && typeof op === 'object') {
           if (op.op === 'compactSettingsGet') return await compactionSettingsInfo()
+          if (op.op === 'contextGuardGet') return contextGuardGet(op)
+          if (op.op === 'contextGuardAction') return await contextGuardAction(op)
           if (op.op === 'compactSettingsSet') return await setCompactionSettings(op)
           if (op.op === 'preserveDocSet') return await setPreserveDocument(op)
+          if (op.op === 'handoffDraftStatus') {
+            return { ok: true, json: JSON.stringify(handoffHost.handoffDraftStatus(typeof op.sessionId === 'string' ? op.sessionId : '')) }
+          }
         }
       } catch {
         // 非 JSON / 其他 op 交给 tidyHost 处理并返回其错误

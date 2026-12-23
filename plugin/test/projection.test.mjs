@@ -106,3 +106,16 @@ describe('handoff 提示折叠', () => {
     }
   })
 })
+
+describe('marker 分支保留已有 handoff 字段', () => {
+  it('先折叠 handoff 再应用 replace marker，state.handoff 不丢失', () => {
+    let state = initKtRewindProjection()
+    state = applyKtRewindProjection(state, {
+      type: 'plugin:kt-rewind/handoff', seq: 3, time: 1003, ignorable: true, data: { to: 'session-new', title: '交接 · A', open: true },
+    })
+    state = applyKtRewindProjection(state, marker(5, 1, 2))
+    assert.deepEqual(state.handoff, { to: 'session-new', title: '交接 · A', seq: 3, time: 1003, open: true })
+    assert.deepEqual(state.hidden, [{ startSeq: 1, endSeq: 2, markerSeq: 5 }])
+    assert.equal(ktRewindProjectionSchema.safeParse(state).success, true)
+  })
+})

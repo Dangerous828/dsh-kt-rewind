@@ -12,6 +12,12 @@ import { messageOf } from './errors.mjs'
 
 const execFileAsync = promisify(execFile)
 const MAX_BUFFER = 32 * 1024 * 1024
+const TRASH_ID_PATTERN = /^[A-Za-z0-9_-]+$/u
+
+function errorDetail(error) {
+  const stderr = typeof error?.stderr === 'string' ? error.stderr.trim() : ''
+  return stderr !== '' ? stderr : messageOf(error)
+}
 
 function expandHome(value, homedir) {
   if (value === '~') return homedir
@@ -81,7 +87,7 @@ export async function runTidyScanGo(cliPath, sessionsRoot, options = {}) {
     }
     return { ok: true, result: { root: String(parsed.root ?? sessionsRoot), count: sessions.length, totalBytes: sessions.reduce((sum, item) => sum + item.bytes, 0), sessions } }
   } catch (error) {
-    return { ok: false, error: `go tidy-scan 失败：${messageOf(error)}` }
+    return { ok: false, error: `go tidy-scan 失败：${errorDetail(error)}` }
   }
 }
 
@@ -96,9 +102,16 @@ export async function runTidyScanGo(cliPath, sessionsRoot, options = {}) {
 export async function runTidyPurgeTrashGo(cliPath, trashDir, selector, options = {}) {
   const run = options.execFileImpl ?? execFileAsync
   const args = ['tidy-purge-trash', '--trash-dir', String(trashDir)]
-  if (Number.isFinite(selector?.olderThanDays)) {
+  if (selector?.olderThanDays !== undefined && selector?.olderThanDays !== null) {
+    if (!Number.isInteger(selector.olderThanDays) || selector.olderThanDays < 0) {
+      return { ok: false, error: 'go tidy-purge-trash olderThanDays 必须是 >=0 的整数' }
+    }
     args.push('--older-than-days', String(selector.olderThanDays))
   } else if (Array.isArray(selector?.trashIds) && selector.trashIds.length > 0) {
+    const invalid = selector.trashIds.find(id => typeof id !== 'string' || !TRASH_ID_PATTERN.test(id))
+    if (invalid !== undefined) {
+      return { ok: false, error: `go tidy-purge-trash trashIds 含非法 id：${String(invalid)}` }
+    }
     args.push('--trash-id', selector.trashIds.join(','))
   } else {
     return { ok: false, error: 'go tidy-purge-trash 需要 olderThanDays 或 trashIds' }
@@ -117,6 +130,6 @@ export async function runTidyPurgeTrashGo(cliPath, trashDir, selector, options =
     }
     return { ok: true, result: parsed }
   } catch (error) {
-    return { ok: false, error: `go tidy-purge-trash 失败：${messageOf(error)}` }
+    return { ok: false, error: `go tidy-purge-trash 失败：${errorDetail(error)}` }
   }
 }

@@ -14,6 +14,12 @@ DeepSeek Harness（DSH）纯插件：在同一个会话里原地回退、删除�
 - 架构决策：[`docs/adr/`](docs/adr/)，术语：[`GLOSSARY.md`](GLOSSARY.md)，接手说明：[`HANDOFF.md`](HANDOFF.md)
 - Go 离线日志/整理批处理 CLI：[`vacuum/README.md`](vacuum/README.md)
 
+## 长上下文基准测试
+
+![长上下文主动压缩基准测试](plugin/assets/compaction-benchmark-subq.png)
+
+基于 SubQ Savant 1.4 Free（4M 上下文窗口）的多工具项目负载测试：在 142M–184M 累计处理 token 与多轮主动交接压缩下，单请求上下文峰值保持在 38 万 token 以内，初始系统提示词与核心工作规则完整保留（详见 [`plugin/README.md`](plugin/README.md#基准测试长上下文主动压缩)）。
+
 ## 目录
 
 | 路径 | 内容 |

@@ -1,10 +1,16 @@
-// lib/preservation.mjs — 引擎级确定性保留：用户点名必须保留项、既有工作规则、工具输出摘要裁剪。
+// lib/preservation.mjs — 引擎级确定性保留：显式必须保留标记、既有工作规则、工具输出摘要裁剪。
 //
-// 不依赖模型“记得保留”：从模型生成的旧摘要/旧交接文档里机械提取受保护两节，
-// 从真实用户消息里提取明确要求“必须保留/记住/不能改”的内容，并把送进压缩模型的工具结果裁成头+尾。
+// 语义分层：
+// - 自然语言里的强调（“这个很重要，别动”“一字不能改”“硬性要求”等）由压缩模型按指南语义判断并逐字写入；
+//   引擎不用关键词正则猜语义。
+// - 引擎只做确定性的两件事：收集带显式“必须保留：/MUST KEEP:”标记的用户消息原话；
+//   从旧摘要/旧交接文档里机械搬运受保护两节。
 // 所有保留内容受总字符预算约束（优先最新项），超出预算时保留截断标记与原文检索提示。
 
-const PINNED_TRIGGER = /(?:必须(?:保留|记住|记牢|保留下来)|一定要(?:保留|记住|记牢|记下来)|务必(?:保留|记住)|千万(?:不要?)?忘(?:记)?|千万别忘|别忘记|不要忘记|不能忘记|不可忘记|请记住|记住(?:这个|这点|这条|这一点|这件事|了|[:：])|(?:绝对|一定|永远)(?:不能|不要|不许|别)(?:改|动|删)|永远(?:不能|不要|别)(?:改|动|删)|永久保留|永远保留|不能丢失|不可丢失|不要丢失|关键(?:约束|要求)|重要约束|核心约束|重点保留|(?:很重要|非常重要|特别重要)[^。！？\n]{0,20}(?:必须|一定|务必|千万|要)(?:保留|记住)|(?:必须|一定|务必|千万|要)(?:保留|记住)[^。！？\n]{0,20}(?:很重要|非常重要|特别重要)|must[- ]keep|must[- ]preserve|must[- ]remember|remember this|do not forget|don't forget|never forget|keep this forever|keep forever|never change (?:this|it)|do not change (?:this|it)|do not remove|critical constraint|key constraint|important constraint|make sure to remember|always remember)/i
+import { COMPACT_SOURCE_KIND } from './constants.mjs'
+
+// 用户显式标记：行首（允许空白和可选列表符号）以「必须保留：」「MUST KEEP:」等开头。
+const EXPLICIT_KEEP_MARKER = /^[ \t]*(?:[-*+•]\s+|\d+[.)]\s+)?(?:必须保留\s*[:：]|MUST[\s-]KEEP\s*[:：])/imu
 
 const SUMMARY_MARKERS = [
   '<compacted-summary>',
@@ -69,10 +75,14 @@ function extractSections(text, headingPattern) {
   const isKnownSectionHeading = (line) => isTemplateHeading(line) || headingPattern.test(line)
   for (const line of lines) {
     const trimmed = line.trim()
-    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/)
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})(.*)$/)
     if (fenceMatch) {
-      if (fence === null) fence = fenceMatch[1]
-      else if (trimmed.startsWith(fence) && fenceMatch[1][0] === fence[0]) fence = null
+      if (fence === null) {
+        fence = fenceMatch[1]
+      } else if (fenceMatch[1][0] === fence[0] && fenceMatch[1].length >= fence.length && fenceMatch[2].trim() === '') {
+        // 闭合围栏只认无语言标注的围栏行（```js 之类不能提前闭合代码块）
+        fence = null
+      }
       if (current !== null) current.push(line)
       continue
     }
@@ -101,9 +111,12 @@ function extractSections(text, headingPattern) {
   return unique.join('\n\n')
 }
 
+const AGENT_HEADING = /^#{1,6}\s+Agent Preset(?:\s*&\s*Working Rules)?(?:\s*\(verbatim\))?\s*$/i
+const PINNED_HEADING = /^#{1,6}\s+User-Pinned Must-Keep Items(?:\s*\(verbatim\))?\s*$/i
+
 const TEMPLATE_HEADINGS = [
-  /^#{1,6}\s+Agent Preset(?:\s*&\s*Working Rules)?(?:\s*\(verbatim\))?\s*$/i,
-  /^#{1,6}\s+User-Pinned Must-Keep Items(?:\s*\(verbatim\))?\s*$/i,
+  AGENT_HEADING,
+  PINNED_HEADING,
   /^#{1,6}\s+Standing Instructions(?:\s*&\s*Persona)?(?:\s*\(verbatim\))?\s*$/i,
   /^#{1,6}\s+Primary Request(?:\s*&\s*Current Intent)?\s*$/i,
   /^#{1,6}\s+User Messages(?:\s*&\s*Feedback)?\s*$/i,
@@ -125,18 +138,6 @@ function isTemplateHeading(line) {
   return TEMPLATE_HEADINGS.some(pattern => pattern.test(line))
 }
 
-const AGENT_HEADING = /^#{1,6}\s+Agent Preset(?:\s*&\s*Working Rules)?(?:\s*\(verbatim\))?\s*$/i
-const PINNED_HEADING = /^#{1,6}\s+User-Pinned Must-Keep Items(?:\s*\(verbatim\))?\s*$/i
-
-/**
- * 文本是否包含受保护的交接模板标题（例如用户粘贴了旧交接文档/测试夹具）。
- * @param {string} text - 文本。
- * @returns {boolean} 是否包含。
- */
-function hasProtectedTemplateHeading(text) {
-  return String(text ?? '').split(/\r?\n/).some(line => AGENT_HEADING.test(line.trim()) || PINNED_HEADING.test(line.trim()))
-}
-
 /**
  * 从旧交接文档/旧摘要里提取两节受保护内容（只应对 summary-like 文档调用）。
  * @param {string} text - 旧文档文本。
@@ -153,12 +154,12 @@ export function extractProtectedSections(text) {
 }
 
 /**
- * 判断一条用户消息是否包含明确的“必须保留/很重要”类表达（只认保留指令，不匹配普通口语）。
+ * 判断一条用户消息是否含显式“必须保留：/MUST KEEP:”标记（只认行首标记，不做语义猜测）。
  * @param {string} text - 用户消息文本。
- * @returns {boolean} 是否命中。
+ * @returns {boolean} 是否含显式标记。
  */
-export function matchesPinnedTrigger(text) {
-  return PINNED_TRIGGER.test(String(text ?? ''))
+export function hasExplicitKeepMarker(text) {
+  return EXPLICIT_KEEP_MARKER.test(String(text ?? ''))
 }
 
 /**
@@ -236,19 +237,27 @@ export function collectPreservationFromMessages(messages) {
     const message = list[index]
     if (message === null || typeof message !== 'object') continue
     const text = contentText(message.content)
+    const explicit = hasExplicitKeepMarker(text)
+    const realUser = message.source?.kind === 'user'
     if (isSummaryLike(text)) {
       // 只有 user 角色的旧摘要/旧交接才搬运两节；工具/助手读到的日志或文档不参与提取。
-      if (message.role === 'user') {
+      // 若消息本身带显式行首标记，按显式标记收集（粘贴旧交接片段 + 必须保留：… 时不能只搬旧节）。
+      if (message.role === 'user' && !(realUser && explicit)) {
         const extracted = extractProtectedSections(text)
         if (extracted.agentRules !== undefined) pushUnique(agentRules, extracted.agentRules)
         if (extracted.pinnedItems !== undefined) pushUnique(pinnedSections, extracted.pinnedItems)
+      }
+      if (realUser && explicit) {
+        const source = `message #${index + 1}${message.id ? ` (${String(message.id)})` : ''}`
+        pinnedItems.push({ source, text: capPreservedText(text, PRESERVED_ITEM_MAX_CHARS, source) })
       }
       continue
     }
     // 宿主 system/developer 消息（含 in-history system prompt 更新）不机械搬运：
     // 宿主 system prompt/agent 预设由宿主每轮重新下发，整段复制会带入通用模板/人设并挤掉规则预算。
     // 工作规则由指南要求模型保留，并在下一次压缩从交接文档的受保护节原样携带。
-    if (message.role === 'user' && !hasProtectedTemplateHeading(text) && matchesPinnedTrigger(text)) {
+    // 显式标记只认带 source.kind='user' 的真实用户消息；宿主注入的 user 消息（技能目录等）与无 source 消息不收。
+    if (message.role === 'user' && realUser && explicit) {
       const source = `message #${index + 1}${message.id ? ` (${String(message.id)})` : ''}`
       pinnedItems.push({ source, text: capPreservedText(text, PRESERVED_ITEM_MAX_CHARS, source) })
     }
@@ -258,7 +267,7 @@ export function collectPreservationFromMessages(messages) {
 
 /**
  * 从手动压缩的事件范围里机械收集受保护内容。
- * 只对旧摘要/旧交接 user/message 提取两节；真实用户消息按 seq 命中触发词；system/developer 消息作为规则保留。
+ * 只对旧摘要/旧交接 user/message 提取两节；真实用户消息带显式必须保留标记时收集；system/developer 消息不机械搬运。
  * @param {readonly any[]} events - 会话事件。
  * @param {readonly number[]} seqs - 本次压缩的 surface 节点 seq。
  * @returns {{agentRules: string[], pinnedSections: string[], pinnedItems: {source: string, text: string}[]}} 收集结果。
@@ -278,14 +287,20 @@ export function collectPreservationFromEvents(events, seqs) {
     if (event.type !== 'user/message') continue
     const sourceKind = data.source?.kind
     const text = contentText(data.content)
-    const summaryLike = isSummaryLike(text) || sourceKind === 'compact-checkpoint' || sourceKind === 'plugin:kt-rewind-compact'
+    const explicit = hasExplicitKeepMarker(text)
+    const summaryLike = isSummaryLike(text) || sourceKind === 'compact-checkpoint' || sourceKind === COMPACT_SOURCE_KIND
     if (summaryLike) {
-      const extracted = extractProtectedSections(text)
-      if (extracted.agentRules !== undefined) pushUnique(agentRules, extracted.agentRules)
-      if (extracted.pinnedItems !== undefined) pushUnique(pinnedSections, extracted.pinnedItems)
+      if (sourceKind === 'user' && explicit) {
+        const source = `〔seq:${seq}〕`
+        pinnedItems.push({ source, text: capPreservedText(text, PRESERVED_ITEM_MAX_CHARS, source) })
+      } else {
+        const extracted = extractProtectedSections(text)
+        if (extracted.agentRules !== undefined) pushUnique(agentRules, extracted.agentRules)
+        if (extracted.pinnedItems !== undefined) pushUnique(pinnedSections, extracted.pinnedItems)
+      }
       continue
     }
-    if (sourceKind === 'user' && !hasProtectedTemplateHeading(text) && matchesPinnedTrigger(text)) {
+    if (sourceKind === 'user' && explicit) {
       const source = `〔seq:${seq}〕`
       pinnedItems.push({ source, text: capPreservedText(text, PRESERVED_ITEM_MAX_CHARS, source) })
     }
@@ -359,6 +374,38 @@ function pinnedEntryBody(entry) {
   return body.join(' ').trim()
 }
 
+const KEEP_MARKER_PREFIX = /^[ \t]*(?:[-*+•]\s+|\d+[.)]\s+)?(?:必须保留\s*[:：]|MUST[\s-]KEEP\s*[:：])\s*/iu
+
+/**
+ * 去掉行首的列表符号与显式保留标记前缀，得到条目正文。
+ * @param {string} text - 文本。
+ * @returns {string} 正文。
+ */
+function stripKeepMarker(text) {
+  return String(text ?? '').replace(KEEP_MARKER_PREFIX, '').trim()
+}
+
+/**
+ * 生成一条 pinned 内容的归一化候选（整条文本、去标记正文、旧条目正文），用于新旧条目互查去重。
+ * @param {string} text - 文本。
+ * @param {string} [bodyText] - 旧条目正文（可选）。
+ * @returns {Set<string>} 候选集合。
+ */
+function pinnedCandidates(text, bodyText) {
+  const set = new Set()
+  const add = (value) => {
+    const norm = normalizeForCompare(value)
+    if (norm !== '') set.add(norm)
+  }
+  add(text)
+  add(stripKeepMarker(text))
+  if (bodyText !== undefined) {
+    add(bodyText)
+    add(stripKeepMarker(bodyText))
+  }
+  return set
+}
+
 /**
  * 组装确定性保留附录（Markdown）。没有可保留内容时返回空字符串。
  * 传入 existingText（模型刚生成的文档）时，按对应的受保护节判断是否已逐字写出：
@@ -404,27 +451,26 @@ export function buildPreservationAppendix(preservation, options = {}) {
   // 用户点名项：最新在前；旧交接里的 pinned 节逐条拆开，按归一化文本/正文去重，避免模型改写格式后重复累积
   const pinnedBlocks = []
   const seenPinned = new Set()
-  const alreadyPinned = (text) => {
-    const norm = normalizeForCompare(text)
-    return norm !== '' && existingPinnedNorm.includes(norm)
-  }
+  const alreadyPinned = (candidates) => [...candidates].some(candidate => candidate.length >= 6 && existingPinnedNorm.includes(candidate))
+  const isDuplicatePinned = (candidates) => [...candidates].some(candidate => seenPinned.has(candidate))
+  const rememberPinned = (candidates) => { for (const candidate of candidates) seenPinned.add(candidate) }
   const pinnedItems = [...(preservation?.pinnedItems ?? [])].reverse()
   for (const item of pinnedItems) {
     const text = String(item?.text ?? '').trim()
-    const norm = normalizeForCompare(text)
-    if (text === '' || norm === '' || seenPinned.has(norm) || alreadyPinned(text)) continue
-    seenPinned.add(norm)
+    if (text === '') continue
+    const candidates = pinnedCandidates(text)
+    if (candidates.size === 0 || isDuplicatePinned(candidates) || alreadyPinned(candidates)) continue
+    rememberPinned(candidates)
     const source = String(item?.source ?? 'conversation')
     const quoted = text.split('\n').map(line => `  > ${line}`).join('\n')
     pinnedBlocks.push(`- MUST KEEP — user-stated — ${source}\n${quoted}`)
   }
   for (const section of preservation?.pinnedSections ?? []) {
     for (const entry of pinnedEntriesOf(section)) {
-      const norm = normalizeForCompare(entry)
-      const bodyNorm = normalizeForCompare(pinnedEntryBody(entry))
-      if (norm === '' || seenPinned.has(norm) || alreadyPinned(entry)) continue
-      if (bodyNorm.length >= 6 && existingPinnedNorm.includes(bodyNorm)) continue
-      seenPinned.add(norm)
+      const body = pinnedEntryBody(entry)
+      const candidates = pinnedCandidates(entry, body)
+      if (candidates.size === 0 || isDuplicatePinned(candidates) || alreadyPinned(candidates)) continue
+      rememberPinned(candidates)
       pinnedBlocks.push(entry)
     }
   }

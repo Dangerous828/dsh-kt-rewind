@@ -4,17 +4,24 @@
 // 或抛出可读错误（命令/工具由上层包装）。
 
 import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import { BlockAssembler, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { HANDOFF_RECORD_TYPE } from './constants.mjs'
 import { messageOf } from './errors.mjs'
+import { createHandoffDraftManager, keyForSurfaceSeqs } from './handoff-draft.mjs'
 import {
   HANDOFF_MAX_INPUT_CHARS,
   buildFallbackHandoff,
+  buildHandoffBasePrompt,
+  buildHandoffSourceMaterial,
   buildHandoffSummaryPrompt,
   checkHandoffSourceHeader,
   composeHandoffFirstMessage,
   composeHandoffTitle,
+  normalizeHandoffImages,
   normalizeRequestedTitle,
   redactSecrets,
   transcriptFromEvents,
@@ -24,6 +31,7 @@ import {
 import { buildPreservationAppendix, collectPreservationFromEvents } from './preservation.mjs'
 
 const SUMMARY_TIMEOUT_MS = 60_000
+const PREBUILD_TIMEOUT_MS = 120_000
 const MAX_FOCUS_CHARS = 2_000
 
 /** 兼容老宿主的会话事件快照。 */
@@ -38,10 +46,18 @@ function eventsOf(session) {
  *   ctx: any,
  *   getLive: () => any,
  *   warn: (message: string) => void,
+ *   dataDirOf?: () => string,
+ *   getPrecompact?: () => any,
  * }} deps - 依赖。
  */
 export function createHandoffHost(deps) {
   const { ctx, getLive, warn } = deps
+  const dataDirOf = typeof deps.dataDirOf === 'function' ? deps.dataDirOf : undefined
+  const getPrecompact = typeof deps.getPrecompact === 'function' ? deps.getPrecompact : undefined
+  const draftManager = createHandoffDraftManager({ getLive, warn })
+  /** @type {Map<string, ReturnType<typeof setTimeout>>} */
+  const prebuildTimers = new Map()
+  let hostDisposed = false
   /** 取活动的宿主会话对象（不存在/不可解析返回 undefined）。 */
   const liveSessionOf = (id) => {
     try {
@@ -195,11 +211,9 @@ export function createHandoffHost(deps) {
     const provider = requestedProvider ?? defaultModel?.provider
     const model = requestedModel ?? defaultModel?.model
     let reasoningEffort
-    if (requestedProvider !== undefined || requestedModel !== undefined) {
-      if (typeof requested.reasoningEffort === 'string' && requested.reasoningEffort !== '') reasoningEffort = requested.reasoningEffort
-    } else if (typeof requested.reasoningEffort === 'string' && requested.reasoningEffort !== '') {
+    if (typeof requested.reasoningEffort === 'string' && requested.reasoningEffort !== '') {
       reasoningEffort = requested.reasoningEffort
-    } else if (defaultModel?.reasoningEffort !== undefined) {
+    } else if (requestedProvider === undefined && requestedModel === undefined && defaultModel?.reasoningEffort !== undefined) {
       reasoningEffort = defaultModel.reasoningEffort
     }
     const teamEnabled = typeof requested.teamEnabled === 'boolean' ? requested.teamEnabled : currentTeamOf({ agent, events })
@@ -208,7 +222,7 @@ export function createHandoffHost(deps) {
       ...(provider !== undefined && model !== undefined ? { provider, model } : {}),
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       teamEnabled,
-      explicitPreset: requestedPreset !== undefined,
+      explicitPreset: typeof requested.explicitPreset === 'boolean' ? requested.explicitPreset : requestedPreset !== undefined,
     }
   }
 
@@ -253,8 +267,8 @@ export function createHandoffHost(deps) {
     return { header, events, title, sessionId: id }
   }
 
-  /** 默认模型单次调用生成交接摘要。 */
-  async function summarize({ title, transcript, focus, preservationAppendix, timeoutMs = SUMMARY_TIMEOUT_MS }) {
+  /** 默认模型单次流式文本调用（支持外部 signal 联动中止与超时清理）。 */
+  async function runSummaryStream({ system, user, timeoutMs = SUMMARY_TIMEOUT_MS, signal, sessionId, maxTokens = 3072 }) {
     const llm = ctx.get('llm')
     const defaults = ctx.get('agentDefaultModel')
     if (llm === undefined || typeof llm.prepareCall !== 'function') throw new Error('LLM 服务不可用')
@@ -265,22 +279,34 @@ export function createHandoffHost(deps) {
       || typeof selection.model !== 'string' || selection.model === '') {
       throw new Error('默认模型未配置（provider/model 为空）')
     }
-    const { system, user } = buildHandoffSummaryPrompt({ title, transcript, focus, preservationAppendix })
     const controller = new AbortController()
+    const onExternalAbort = () => {
+      try { controller.abort(signal?.reason ?? new Error('交接摘要已中止')) } catch { controller.abort() }
+    }
+    if (signal) {
+      if (signal.aborted) onExternalAbort()
+      else signal.addEventListener('abort', onExternalAbort, { once: true })
+    }
     const timer = setTimeout(() => controller.abort(new Error('交接摘要超时')), timeoutMs)
     timer.unref?.()
     try {
+      controller.signal.throwIfAborted()
       const call = await llm.prepareCall({
         provider: selection.provider,
         model: selection.model,
-        maxTokens: 4096,
+        maxTokens,
       }, controller.signal)
       const options = {
         ...call.config,
+        maxTokens,
         messages: [createUserMessage({ content: [{ type: 'text', text: user }], source: { kind: 'user' } })],
         system,
         signal: controller.signal,
+        purpose: 'compaction',
+        ...(sessionId !== undefined && sessionId !== '' ? { sessionId: String(sessionId) } : {}),
       }
+      delete options.tools
+      delete options.toolHistory
       const assembler = new BlockAssembler()
       for await (const chunk of call.stream(options)) {
         controller.signal.throwIfAborted()
@@ -303,16 +329,69 @@ export function createHandoffHost(deps) {
       return text
     } finally {
       clearTimeout(timer)
+      signal?.removeEventListener?.('abort', onExternalAbort)
+    }
+  }
+
+  /** 默认模型单次调用生成交接摘要（保留原签名与抛错行为）。 */
+  async function summarize({ title, transcript, focus, preservationAppendix, timeoutMs = SUMMARY_TIMEOUT_MS }) {
+    const { system, user } = buildHandoffSummaryPrompt({ title, transcript, focus, preservationAppendix })
+    return runSummaryStream({ system, user, timeoutMs, maxTokens: 3072 })
+  }
+
+  /** 生成焦点无关的交接底稿（供后台预写与现场兜底共用，永不向外抛异常）。 */
+  async function buildBase({ source, sessionId, signal, timeoutMs = PREBUILD_TIMEOUT_MS }) {
+    try {
+      const events = Array.isArray(source?.events) ? source.events : []
+      const surfaceSeqs = currentSurfaceSeqs(events)
+      const material = buildHandoffSourceMaterial(events, { surfaceSeqs })
+      if (material.transcript.trim() === '') return { ok: false, error: '来源会话没有可交接的对话内容' }
+      let precompactSummary = ''
+      try {
+        const precompact = typeof getPrecompact === 'function' ? getPrecompact() : undefined
+        const markdown = precompact?.peek?.(String(sessionId))?.markdown
+        if (typeof markdown === 'string' && markdown !== '') precompactSummary = truncateChars(markdown, 8_000)
+      } catch { /* precompact 参考读取失败不影响底稿 */ }
+      const { system, user } = buildHandoffBasePrompt({
+        title: source?.title ?? '',
+        transcript: material.transcript,
+        priorSummaries: material.priorSummaries,
+        firstUserText: material.firstUserText,
+        precompactSummary,
+      })
+      const markdown = await runSummaryStream({
+        system,
+        user,
+        timeoutMs,
+        signal,
+        sessionId: String(sessionId ?? ''),
+        maxTokens: 3072,
+      })
+      return { ok: true, markdown }
+    } catch (error) {
+      return { ok: false, error: messageOf(error) }
     }
   }
 
   /** 在来源会话所在 workspace 新建普通会话并发送首条消息。 */
-  async function createHandoffSession({ sourceHeader, sourceSessionId, title, firstMessage, options }) {
+  async function createHandoffSession({ sourceHeader, sourceSessionId, title, firstMessage, options, images = [] }) {
+    const imageCheck = normalizeHandoffImages(images)
+    if (!imageCheck.ok) throw new Error(imageCheck.error)
+    const safeImages = imageCheck.images
     const controller = ctx.get('sessionController')
     if (controller === undefined || typeof controller.create !== 'function') {
       throw new Error('sessionController 服务不可用，无法创建新会话')
     }
     if (typeof controller.prompt !== 'function') throw new Error('sessionController.prompt 不可用')
+    if (options?.provider !== undefined && options?.model !== undefined && typeof controller.selectModel !== 'function') {
+      throw new Error('sessionController.selectModel 不可用，无法设置模型')
+    }
+    if (options?.teamEnabled === true) {
+      const teamServiceCheck = teamServiceOf()
+      if (!teamServiceCheck || typeof teamServiceCheck.setEnabled !== 'function') {
+        throw new Error('团队协作服务不可用，无法开启团队协作')
+      }
+    }
     const registry = ctx.get('workspaceRegistry')
     let workspaceId
     if (registry !== undefined && typeof registry.list === 'function') {
@@ -344,6 +423,19 @@ export function createHandoffHost(deps) {
         }
       }
     }
+    /** 清理刚创建但初始化失败的孤儿会话（官方归档，失败只警告）。 */
+    const cleanupOrphan = async () => {
+      try {
+        const cleanupRegistry = ctx.get('workspaceRegistry')
+        if (cleanupRegistry && typeof cleanupRegistry.archiveSession === 'function') {
+          await cleanupRegistry.archiveSession(newId)
+          return
+        }
+      } catch (error) {
+        warn(`handoff orphan cleanup failed: ${messageOf(error)}`)
+      }
+      warn(`handoff orphan session ${newId} could not be cleaned up`)
+    }
     let created
     let presetFallback = false
     try {
@@ -363,48 +455,115 @@ export function createHandoffHost(deps) {
     if (preset !== undefined && presetFallback === false && typeof created?.agentPreset === 'string' && created.agentPreset !== preset) {
       warning = `新会话实际使用的 agent 预设为「${created.agentPreset}」，与选择的「${preset}」不同`
     }
-    // 选定模型与推理等级（在首条消息发送之前生效；失败则中止，不把消息发给错误模型）。
-    if (options?.provider !== undefined && options?.model !== undefined) {
-      if (typeof controller.selectModel !== 'function') throw new Error('sessionController.selectModel 不可用，无法设置模型')
-      try {
-        await controller.selectModel({
-          sessionId: newId,
-          provider: options.provider,
-          model: options.model,
-          ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
-        })
-      } catch (error) {
-        throw new Error(`设置新会话模型/推理等级失败：${messageOf(error)}`)
-      }
-    }
-    // 团队协作开关（新会话默认关闭；在首条消息前按选择显式设置 true/false）。
-    if (typeof options?.teamEnabled === 'boolean') {
-      const teamService = teamServiceOf()
-      const createdAgent = liveAgentOf(newId)
-      if (teamService && typeof teamService.setEnabled === 'function' && createdAgent !== undefined) {
+    try {
+      // 选定模型与推理等级（在首条消息发送之前生效；失败则中止，不把消息发给错误模型）。
+      if (options?.provider !== undefined && options?.model !== undefined) {
         try {
-          await teamService.setEnabled(createdAgent, options.teamEnabled)
+          await controller.selectModel({
+            sessionId: newId,
+            provider: options.provider,
+            model: options.model,
+            ...(options.reasoningEffort === undefined ? {} : { reasoningEffort: options.reasoningEffort }),
+          })
         } catch (error) {
-          throw new Error(`设置新会话团队协作失败：${messageOf(error)}`)
+          throw new Error(`设置新会话模型/推理等级失败：${messageOf(error)}`)
         }
-      } else if (options.teamEnabled === true) {
-        throw new Error('团队协作服务不可用，无法开启团队协作')
       }
-    }
-    if (typeof controller.rename === 'function') {
-      try {
-        await controller.rename({ sessionId: newId, title })
-      } catch (error) {
-        warning = `${warning !== '' ? `${warning}；` : ''}新会话标题写入失败（${messageOf(error)}），会话已创建`
+      // 团队协作开关（新会话默认关闭；在首条消息前按选择显式设置 true/false）。
+      if (typeof options?.teamEnabled === 'boolean') {
+        const teamService = teamServiceOf()
+        const createdAgent = liveAgentOf(newId)
+        if (teamService && typeof teamService.setEnabled === 'function' && createdAgent !== undefined) {
+          try {
+            await teamService.setEnabled(createdAgent, options.teamEnabled)
+          } catch (error) {
+            throw new Error(`设置新会话团队协作失败：${messageOf(error)}`)
+          }
+        } else if (options.teamEnabled === true) {
+          throw new Error('团队协作服务不可用，无法开启团队协作')
+        }
       }
+      if (typeof controller.rename === 'function') {
+        try {
+          await controller.rename({ sessionId: newId, title })
+        } catch (error) {
+          warning = `${warning !== '' ? `${warning}；` : ''}新会话标题写入失败（${messageOf(error)}），会话已创建`
+        }
+      }
+      const signal = new AbortController().signal
+      if (safeImages.length === 0) {
+        await controller.prompt({
+          requestId: randomUUID(),
+          sessionId: newId,
+          mode: 'queue',
+          content: [{ type: 'text', text: firstMessage }],
+        }, signal)
+      } else {
+        let attachmentsService
+        try { attachmentsService = ctx.get('attachments') } catch { attachmentsService = undefined }
+        let nativeAllowed = Boolean(attachmentsService)
+        if (nativeAllowed) {
+          let defaultSelection
+          try { defaultSelection = ctx.get('agentDefaultModel')?.currentSelection?.() } catch { defaultSelection = undefined }
+          const targetProvider = options?.provider ?? defaultSelection?.provider
+          const targetModel = options?.model ?? defaultSelection?.model
+          const llm = ctx.get('llm')
+          if (llm && typeof llm.resolveModelInfo === 'function') {
+            try {
+              const info = await llm.resolveModelInfo(targetProvider, targetModel)
+              if (info && Array.isArray(info.inputModalities) && !info.inputModalities.includes('image')) nativeAllowed = false
+            } catch {
+              nativeAllowed = false
+            }
+          }
+        }
+
+        const sendViaDisk = async () => {
+          const baseDir = typeof dataDirOf === 'function' ? dataDirOf() : path.join(os.tmpdir(), 'kt-rewind')
+          const dir = path.join(baseDir, 'handoff-images', newId)
+          await fs.promises.mkdir(dir, { recursive: true })
+          const paths = []
+          for (let index = 0; index < safeImages.length; index += 1) {
+            const image = safeImages[index]
+            const safeName = image.name.replace(/[\\/:*?"<>|]/gu, '_')
+            const filePath = path.resolve(path.join(dir, `${String(index + 1).padStart(2, '0')}-${safeName}`))
+            await fs.promises.writeFile(filePath, Buffer.from(image.data, 'base64'))
+            paths.push(filePath)
+          }
+          const diskText = `${firstMessage}\n\n附带图片（已保存为本地文件，可用 read_image 等工具查看）：\n${paths.map(p => `- ${p}`).join('\n')}`
+          await controller.prompt({
+            requestId: randomUUID(),
+            sessionId: newId,
+            mode: 'queue',
+            content: [{ type: 'text', text: diskText }],
+          }, signal)
+          warning = `${warning !== '' ? `${warning}；` : ''}目标模型不支持直接读取图片，已将 ${safeImages.length} 张图片保存到本地并在首条消息附路径`
+        }
+
+        if (nativeAllowed) {
+          try {
+            await controller.prompt({
+              requestId: randomUUID(),
+              sessionId: newId,
+              mode: 'queue',
+              content: [
+                { type: 'text', text: firstMessage },
+                ...safeImages.map(img => ({ type: 'image', data: img.data, mediaType: img.mediaType, name: img.name })),
+              ],
+            }, signal)
+          } catch (error) {
+            if (!/MODEL_DOES_NOT_SUPPORT_IMAGES|attachment-invalid|does not support image/iu.test(messageOf(error))) throw error
+            // 同一新会话内降级为本地路径，不清理重建会话
+            await sendViaDisk()
+          }
+        } else {
+          await sendViaDisk()
+        }
+      }
+    } catch (error) {
+      await cleanupOrphan()
+      throw error
     }
-    const signal = new AbortController().signal
-    await controller.prompt({
-      requestId: randomUUID(),
-      sessionId: newId,
-      mode: 'queue',
-      content: [{ type: 'text', text: firstMessage }],
-    }, signal)
     return { sessionId: newId, title, warning }
   }
 
@@ -421,6 +580,24 @@ export function createHandoffHost(deps) {
       let currentPreset = currentPresetOf({ session: live, header: source.header, events: source.events })
       if (currentPreset === undefined) currentPreset = presets.find(preset => preset.isDefault === true)?.id
       const teamService = teamServiceOf()
+      const id = String(sessionId)
+      const bgEvents = live !== undefined ? eventsOf(live) : source.events
+      const bgSeqs = currentSurfaceSeqs(bgEvents)
+      const bgKey = keyForSurfaceSeqs(bgSeqs)
+      // 非阻塞后台预热底稿：失败静默，绝不影响选项返回
+      try {
+        if (transcriptFromEvents(bgEvents, { surfaceSeqs: bgSeqs }).trim() !== '') {
+          const bgSource = { title: source.title, events: bgEvents }
+          draftManager.ensure({
+            sessionId: id,
+            key: bgKey,
+            generate: (signal) => buildBase({ source: bgSource, sessionId: id, signal, timeoutMs: PREBUILD_TIMEOUT_MS }),
+            background: true,
+          })
+        }
+      } catch { /* 静默 */ }
+      const draftState = draftManager.status(id, bgKey)
+      const draftCreatedAt = draftState === 'ready' ? draftManager.peek(id, bgKey)?.createdAt : undefined
       return {
         ok: true,
         json: JSON.stringify({
@@ -434,11 +611,70 @@ export function createHandoffHost(deps) {
             teamEnabled: currentTeamOf({ agent, events: source.events }) === true,
           },
           teamAvailable: !!(teamService && typeof teamService.setEnabled === 'function'),
+          draft: { status: draftState, ...(draftCreatedAt !== undefined ? { createdAt: draftCreatedAt } : {}) },
         }),
       }
     } catch (error) {
       return { ok: false, error: messageOf(error) }
     }
+  }
+
+  /** 同步查询当前会话交接底稿状态（供弹窗轮询，不触发 async 重读或模型调用）。 */
+  function handoffDraftStatus(sessionId) {
+    try {
+      const id = String(sessionId ?? '')
+      if (id === '') return { status: 'idle' }
+      const live = liveSessionOf(id)
+      if (!live) return draftManager.sessionStatus(id)
+      const key = keyForSurfaceSeqs(currentSurfaceSeqs(eventsOf(live)))
+      const state = draftManager.status(id, key)
+      const createdAt = state === 'ready' ? draftManager.peek(id, key)?.createdAt : undefined
+      return { status: state, ...(createdAt !== undefined ? { createdAt } : {}) }
+    } catch {
+      return { status: 'idle' }
+    }
+  }
+
+  function invalidateDraft(sessionId) {
+    draftManager.invalidate(String(sessionId ?? ''))
+  }
+
+  /** turn/end 后的防抖后台预写（每 session 6s，触发时按 live surface 精确匹配 key）。 */
+  function scheduleTurnEndPrebuild(session) {
+    try {
+      if (hostDisposed || !session || session.id === undefined || session.id === null) return
+      if (session.header?.origin === 'subagent' || session.header?.origin === 'side') return
+      const id = String(session.id)
+      const prev = prebuildTimers.get(id)
+      if (prev) clearTimeout(prev)
+      const timer = setTimeout(() => {
+        prebuildTimers.delete(id)
+        try {
+          const live = liveSessionOf(id) ?? session
+          if (live?.header?.origin === 'subagent' || live?.header?.origin === 'side') return
+          const events = eventsOf(live)
+          const seqs = currentSurfaceSeqs(events)
+          if (transcriptFromEvents(events, { surfaceSeqs: seqs }).trim() === '') return
+          const bgSource = { title: '', events }
+          draftManager.ensure({
+            sessionId: id,
+            key: keyForSurfaceSeqs(seqs),
+            generate: (signal) => buildBase({ source: bgSource, sessionId: id, signal, timeoutMs: PREBUILD_TIMEOUT_MS }),
+            background: true,
+          })
+        } catch { /* 后台预写失败静默 */ }
+      }, 6_000)
+      timer.unref?.()
+      prebuildTimers.set(id, timer)
+    } catch { /* noop */ }
+  }
+
+  function dispose() {
+    if (hostDisposed) return
+    hostDisposed = true
+    for (const timer of prebuildTimers.values()) clearTimeout(timer)
+    prebuildTimers.clear()
+    draftManager.dispose()
   }
 
   /** 向来源会话追加仅日志的自动打开提示（失败只警告，不影响已创建的会话）。 */
@@ -461,6 +697,8 @@ export function createHandoffHost(deps) {
     const handoff = typeof input?.handoff === 'string' ? input.handoff : ''
     const task = typeof input?.task === 'string' ? input.task : ''
     if (handoff.trim() === '' && task.trim() === '') return { ok: false, error: 'handoff 与 task 至少一个非空' }
+    const imageCheck = normalizeHandoffImages(input?.images)
+    if (!imageCheck.ok) return { ok: false, error: imageCheck.error }
     const composed = composeHandoffFirstMessage({ handoff, task, sourceSessionId: typeof input?.sourceSessionId === 'string' ? input.sourceSessionId : '', maxBytes: live.handoffMaxBytes })
     if (composed.text === '') return { ok: false, error: '交接内容为空' }
     let sourceTitle = typeof input?.sourceTitle === 'string' ? input.sourceTitle : ''
@@ -496,6 +734,7 @@ export function createHandoffHost(deps) {
         title,
         firstMessage: composed.text,
         options: targetOptions,
+        images: imageCheck.images,
       })
       const warningParts = []
       if (composed.truncated) warningParts.push(`交接正文超过上限（${live.handoffMaxBytes} 字节），已截断`)
@@ -525,6 +764,9 @@ export function createHandoffHost(deps) {
       if (live.handoffEnabled === false) return { ok: false, error: '交接功能已在设置中禁用（handoffEnabled=false）' }
       const sessionId = String(input?.sessionId ?? '')
       const focus = typeof input?.focus === 'string' ? truncateChars(input.focus.trim(), MAX_FOCUS_CHARS) : ''
+      const imageCheck = normalizeHandoffImages(input?.images !== undefined ? input.images : input?.options?.images)
+      if (!imageCheck.ok) return { ok: false, error: imageCheck.error }
+      const images = imageCheck.images
       // 来源约束：子代理 / 侧边会话不允许交接
       const registry = ctx.get('workspaceRegistry')
       if (registry !== undefined && typeof registry.list === 'function') {
@@ -557,25 +799,38 @@ export function createHandoffHost(deps) {
       const sourceTitle = source.title
       let handoffText
       let warning = ''
-      try {
-        const summary = await summarize({ title: sourceTitle, transcript, focus, preservationAppendix })
-        handoffText = redactSecrets(summary)
-      } catch (error) {
-        warning = `自动摘要失败，已降级为最近对话节选（${messageOf(error)}）`
+      const draftKey = keyForSurfaceSeqs(surfaceSeqs)
+      const baseResult = await draftManager.ensureAndWait({
+        sessionId,
+        key: draftKey,
+        generate: (signal) => buildBase({ source, sessionId, signal, timeoutMs: 50_000 }),
+        waitMs: 55_000,
+      })
+      if (baseResult.ok) {
+        handoffText = redactSecrets(baseResult.markdown)
+      } else {
+        const reason = baseResult.timeout ? '预写摘要超时' : (baseResult.error || '摘要生成失败')
+        warning = `自动摘要失败，已降级为最近对话节选（${reason}）`
         handoffText = redactSecrets(buildFallbackHandoff({ title: sourceTitle, transcript, focus, maxChars: 6_000, preservationAppendix }))
       }
       // 引擎兜底：模型漏写的确定性保留项（规则/用户点名项）补在最前面，防止被字节截断从尾部裁掉。
       const missingPreservation = buildPreservationAppendix(preservation, { existingText: handoffText })
       if (missingPreservation !== '') handoffText = `${missingPreservation}\n\n${handoffText}`
       const sourceLive = liveSessionOf(sessionId)
+      const focusMentioned = focus !== '' && handoffText.split(/\r?\n/u).some(line => {
+        const trimmed = line.trim()
+        return trimmed === focus || trimmed === `下一段对话的重点：${focus}` || trimmed === `下一段对话的重点: ${focus}`
+      })
       const result = await handoffWithContent({
         handoff: handoffText,
-        task: focus,
+        // 摘要已按行写入 focus 时不再把它重复当作任务；避免短词在正文中偶然出现就吞掉任务。
+        task: focus !== '' && !focusMentioned ? focus : '',
         sourceTitle,
         sourceHeader: source.header,
         sourceSessionId: sessionId,
         requestedTitle: composeHandoffTitle(sourceTitle, Date.now()),
         options: targetOptions,
+        images,
         notifySourceSession: input?.notifySource === true ? sourceLive : undefined,
       })
       if (!result.ok) return result
@@ -623,5 +878,18 @@ export function createHandoffHost(deps) {
     }
   }
 
-  return { resolveSource, summarize, createHandoffSession, handoffWithContent, handoffFromSource, handoffOptions, toolHandoff, notifySource }
+  return {
+    resolveSource,
+    summarize,
+    createHandoffSession,
+    handoffWithContent,
+    handoffFromSource,
+    handoffOptions,
+    handoffDraftStatus,
+    invalidateDraft,
+    scheduleTurnEndPrebuild,
+    dispose,
+    toolHandoff,
+    notifySource,
+  }
 }

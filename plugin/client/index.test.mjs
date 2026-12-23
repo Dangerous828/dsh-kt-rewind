@@ -381,3 +381,376 @@ test('pickInitialEffort always picks a valid chip from options', () => {
   assert.equal(core.pickInitialEffort(list, 'missing', 'also-missing'), 'high')
   assert.equal(core.pickInitialEffort([], '', ''), '')
 })
+
+test('formatTokenCount formats small and large token estimates', () => {
+  assert.equal(core.formatTokenCount(51900), '51.9K')
+  assert.equal(core.formatTokenCount(950), '950')
+  assert.equal(core.formatTokenCount(0), '0')
+  assert.equal(core.formatTokenCount(1000), '1K')
+  assert.equal(core.formatTokenCount(1500), '1.5K')
+  assert.equal(core.formatTokenCount(1250000), '1.3M')
+  assert.equal(core.formatTokenCount(undefined), '0')
+  assert.equal(core.formatTokenCount(-10), '0')
+})
+
+test('contextGuardBannerItems filters by switches, mode, thresholds and dismissed map', () => {
+  const figmaAsk = { serverName: 'figma', displayName: 'Figma', mode: 'ask', toolCount: 4, estimatedTokens: 4000, acknowledged: false }
+  const heavyAsk = { serverName: 'magpie', displayName: 'Magpie', mode: 'ask', toolCount: 18, estimatedTokens: 20000, acknowledged: false }
+  const lightAsk = { serverName: 'tiny', displayName: 'Tiny', mode: 'ask', toolCount: 3, estimatedTokens: 3000, acknowledged: false }
+  const autoUnacked = { serverName: 'context7', displayName: 'Context7', mode: 'auto', toolCount: 4, estimatedTokens: 3600, acknowledged: false }
+  const autoHeavy = { serverName: 'playwright', displayName: 'Playwright', mode: 'auto', toolCount: 12, estimatedTokens: 12000, acknowledged: false }
+  const autoAcked = { serverName: 'github', displayName: 'GitHub', mode: 'auto', toolCount: 30, estimatedTokens: 30000, acknowledged: true }
+  const keepHeavy = { serverName: 'jira', displayName: 'Jira', mode: 'keep', toolCount: 40, estimatedTokens: 40000, acknowledged: true }
+  const data = {
+    enabled: true,
+    askOnSession: true,
+    minTools: 10,
+    servers: [figmaAsk, heavyAsk, lightAsk, autoUnacked, autoHeavy, autoAcked, keepHeavy],
+  }
+  assert.deepEqual(core.contextGuardBannerItems(data, {}), [heavyAsk, autoHeavy], 'figma 不再特判，ask/auto 都受 minTools 约束')
+  assert.deepEqual(core.contextGuardBannerItems(data, undefined), [heavyAsk, autoHeavy])
+  assert.deepEqual(core.contextGuardBannerItems(data, { figma: true }), [heavyAsk, autoHeavy])
+  assert.deepEqual(core.contextGuardBannerItems(data, new Set(['magpie'])), [autoHeavy])
+  assert.deepEqual(core.contextGuardBannerItems({ ...data, minTools: 4 }, {}), [figmaAsk, heavyAsk, autoUnacked, autoHeavy], '阈值降到 4 时 figma 与轻量 auto 才进入')
+  assert.deepEqual(core.contextGuardBannerItems({ ...data, minTools: 0 }, {}), [figmaAsk, heavyAsk, lightAsk, autoUnacked, autoHeavy], 'minTools=0 生效，不回落为 10')
+  assert.deepEqual(core.contextGuardBannerItems({ ...data, enabled: false }), [])
+  assert.deepEqual(core.contextGuardBannerItems({ ...data, askOnSession: false }), [])
+  assert.deepEqual(core.contextGuardBannerItems(null), [])
+  assert.deepEqual(core.contextGuardBannerItems({ enabled: true, askOnSession: true }), [])
+  const unmanagedAsk = { serverName: 'runtime-injected', displayName: 'Runtime', mode: 'ask', toolCount: 50, estimatedTokens: 50000, canManage: false }
+  assert.deepEqual(core.contextGuardBannerItems({ enabled: true, askOnSession: true, minTools: 10, servers: [unmanagedAsk, heavyAsk] }, {}), [heavyAsk])
+  assert.deepEqual(core.contextGuardBannerItems({ enabled: true, askOnSession: true, minTools: 10, servers: [{ ...heavyAsk, canManage: true }] }, {}), [{ ...heavyAsk, canManage: true }])
+})
+
+test('contextGuardMinTools keeps 0 as a valid threshold and falls back to 10 only for invalid values', () => {
+  assert.equal(core.contextGuardMinTools({ minTools: 0 }), 0)
+  assert.equal(core.contextGuardMinTools({ minTools: '0' }), 0)
+  assert.equal(core.contextGuardMinTools({ minTools: 4 }), 4)
+  assert.equal(core.contextGuardMinTools({ minTools: 10 }), 10)
+  assert.equal(core.contextGuardMinTools({ minTools: -1 }), 10)
+  assert.equal(core.contextGuardMinTools({ minTools: 'abc' }), 10)
+  assert.equal(core.contextGuardMinTools({ minTools: null }), 10)
+  assert.equal(core.contextGuardMinTools(null), 10)
+})
+
+test('contextGuardStatusItems filters acknowledged auto mount states without askOnSession gate', () => {
+  const autoIdle = { serverName: 'idle', displayName: 'Idle', mode: 'auto', acknowledged: true, mountedStatus: 'unmounted', activeForSession: false }
+  const autoLoading = { serverName: 'loading', displayName: 'Loading', mode: 'auto', acknowledged: true, mountedStatus: 'loading', activeForSession: false }
+  const autoConnected = { serverName: 'conn', displayName: 'Conn', mode: 'auto', acknowledged: true, mountedStatus: 'connected', activeForSession: true, toolCount: 12 }
+  const autoError = { serverName: 'err', displayName: 'Err', mode: 'auto', acknowledged: true, mountedStatus: 'error', mountError: 'boom' }
+  const autoUnacked = { serverName: 'unacked', displayName: 'Unacked', mode: 'auto', acknowledged: false, mountedStatus: 'loading' }
+  const keepConnected = { serverName: 'keep', displayName: 'Keep', mode: 'keep', acknowledged: true, mountedStatus: 'connected', activeForSession: true }
+  const data = {
+    enabled: true,
+    askOnSession: false,
+    servers: [autoIdle, autoLoading, autoConnected, autoError, autoUnacked, keepConnected],
+  }
+  assert.deepEqual(core.contextGuardBannerItems(data, {}), [])
+  assert.deepEqual(core.contextGuardStatusItems(data, {}), [autoLoading, autoConnected, autoError])
+  assert.deepEqual(core.contextGuardStatusItems({ ...data, askOnSession: true }, {}), [autoLoading, autoConnected, autoError])
+  assert.deepEqual(core.contextGuardStatusItems({ ...data, enabled: false }, {}), [])
+  assert.deepEqual(core.contextGuardStatusItems(data, { 'err:error': true }), [autoLoading, autoConnected])
+  assert.deepEqual(core.contextGuardStatusItems(data, new Set(['err:error'])), [autoLoading, autoConnected])
+  assert.deepEqual(core.contextGuardStatusItems(data, { 'conn:connected': true }), [autoLoading, autoError])
+  assert.deepEqual(core.contextGuardStatusItems(data, new Set(['loading:loading'])), [autoConnected, autoError])
+  assert.deepEqual(core.contextGuardStatusItems(null, {}), [])
+  assert.deepEqual(core.contextGuardStatusItems({ enabled: true }, {}), [])
+
+  const onlyIdle = { enabled: true, askOnSession: true, servers: [autoIdle] }
+  assert.deepEqual(core.contextGuardBannerItems(onlyIdle, {}), [])
+  assert.deepEqual(core.contextGuardStatusItems(onlyIdle, {}), [])
+})
+
+test('contextGuardStatusActions / dismiss / prune: connected status bar can be closed without unloading', () => {
+  assert.deepEqual(core.contextGuardStatusActions('connected'), ['unload', 'dismiss'])
+  assert.deepEqual(core.contextGuardStatusActions('loading'), ['dismiss'])
+  assert.deepEqual(core.contextGuardStatusActions('error'), ['retry', 'dismiss'])
+  assert.deepEqual(core.contextGuardStatusActions('unmounted'), [])
+
+  const conn = { serverName: 'magpie', displayName: 'Magpie', mode: 'auto', acknowledged: true, mountedStatus: 'connected', activeForSession: true, toolCount: 3 }
+  const data = { enabled: true, askOnSession: false, servers: [conn] }
+  const dismissed = core.contextGuardDismissStatus({}, 'magpie', 'connected')
+  assert.equal(dismissed['magpie:connected'], true)
+  assert.deepEqual(core.contextGuardStatusItems(data, dismissed), [], '关闭后 connected 状态条隐藏，5 秒刷新拿到同一状态仍保持隐藏')
+  assert.deepEqual(core.contextGuardStatusItems(data, {}), [conn])
+
+  assert.equal(core.contextGuardPruneDismissed(dismissed, [conn]), dismissed, '状态未变时保留关闭记录')
+  assert.deepEqual(core.contextGuardPruneDismissed(dismissed, [{ ...conn, mountedStatus: 'unmounted' }]), {}, '断开后清理')
+  assert.deepEqual(core.contextGuardPruneDismissed(dismissed, [{ ...conn, activeForSession: false }]), {}, '本会话失效后清理')
+  assert.deepEqual(core.contextGuardPruneDismissed(dismissed, [{ ...conn, mountedStatus: 'error' }]), {}, '出错后清理，恢复连接会重新提示')
+
+  const mixed = { 'magpie:error': true, 'magpie:connected': true, unrelated: true }
+  assert.deepEqual(core.contextGuardPruneDismissed(mixed, [conn]), { 'magpie:connected': true, unrelated: true })
+  assert.equal(core.contextGuardPruneDismissed(null, [conn]), null)
+  assert.equal(core.contextGuardPruneDismissed(mixed, null), mixed)
+})
+
+test('contextGuardPendingCount and parseContextGuardTriggers helpers', () => {
+  assert.equal(core.contextGuardPendingCount(null), 0)
+  assert.equal(core.contextGuardPendingCount({
+    servers: [
+      { serverName: 'a', mode: 'ask', acknowledged: false },
+      { serverName: 'b', mode: 'auto', acknowledged: false },
+      { serverName: 'c', mode: 'keep', acknowledged: true },
+    ],
+  }), 2)
+  assert.deepEqual(core.parseContextGuardTriggers(' Figma, figma.com，FIGMA\n'), ['figma', 'figma.com'])
+  assert.deepEqual(core.parseContextGuardTriggers(''), [])
+  assert.deepEqual(core.parseContextGuardTriggers(null), [])
+})
+
+test('mergeTitles merges by id, keeps old entries, skips empty values and never mutates inputs', () => {
+  const current = { a: '标题 A', b: '标题 B' }
+  const incoming = { b: '标题 B2', c: '标题 C', d: '' }
+  const merged = core.mergeTitles(current, incoming)
+  assert.deepEqual(merged, { a: '标题 A', b: '标题 B2', c: '标题 C' })
+  assert.deepEqual(current, { a: '标题 A', b: '标题 B' }, 'current 不被修改')
+  assert.deepEqual(incoming, { b: '标题 B2', c: '标题 C', d: '' }, 'incoming 不被修改')
+  assert.notEqual(merged, current)
+  assert.deepEqual(core.mergeTitles(null, undefined), {})
+  assert.deepEqual(core.mergeTitles(undefined, { a: 'x' }), { a: 'x' })
+  assert.deepEqual(core.mergeTitles({ a: 'x' }, null), { a: 'x' })
+  assert.deepEqual(core.mergeTitles({ a: 'x' }, { a: '' }), { a: 'x' })
+  assert.deepEqual(core.mergeTitles(['bad'], 'bad'), {})
+})
+
+test('chunkTitleRequests splits by size (default 100), preserves order and never mutates input', () => {
+  const items = Array.from({ length: 410 }, (_, i) => ({ id: `s${i}` }))
+  const chunks = core.chunkTitleRequests(items)
+  assert.equal(chunks.length, 5)
+  assert.deepEqual(chunks.map((c) => c.length), [100, 100, 100, 100, 10])
+  assert.deepEqual(chunks.flat(), items)
+  assert.deepEqual(chunks[0][0], { id: 's0' })
+  assert.equal(items.length, 410, 'input 不被修改')
+  assert.deepEqual(core.chunkTitleRequests([1, 2, 3, 4, 5], 2), [[1, 2], [3, 4], [5]])
+  assert.deepEqual(core.chunkTitleRequests([], 100), [])
+  assert.deepEqual(core.chunkTitleRequests(null), [])
+  assert.deepEqual(core.chunkTitleRequests('bad'), [])
+  assert.deepEqual(core.chunkTitleRequests([1, 2], 0), [[1, 2]], '非法 size 回退默认 100')
+})
+
+test('buildPreserveAgentPrompt includes target path, write instructions and user input tail', () => {
+  const p = '/Users/someone/.dsh/kt-rewind/compaction-preserve.md'
+  const text = core.buildPreserveAgentPrompt(p)
+  assert.ok(text.includes(p), '包含传入的 preservePath')
+  assert.ok(text.includes('KT Rewind') && text.includes('必须保留的内容'))
+  assert.ok(text.includes('文件写入工具') && text.includes('preserveDocSet'), '说明可直接写入的方式')
+  assert.ok(text.includes('逐字追加') && text.includes('交接指南'))
+  assert.ok(text.includes('先读取') && text.includes('每行一条') && text.includes('回读确认'))
+  assert.ok(text.endsWith('\n\n我想加入的规则：\n'), '以用户输入区结尾，光标落在末尾')
+  const fallback = core.buildPreserveAgentPrompt('')
+  assert.ok(fallback.includes('compaction-preserve.md'))
+})
+
+function createMemoryStorage(options = {}) {
+  const map = new Map()
+  return {
+    get length() { return map.size },
+    key(i) { return Array.from(map.keys())[i] ?? null },
+    getItem(k) { return map.has(k) ? map.get(k) : null },
+    setItem(k, v) {
+      if (options.failSet) throw new Error('QuotaExceededError')
+      map.set(k, String(v))
+    },
+    removeItem(k) { map.delete(k) },
+    dump() { return Object.fromEntries(map) },
+  }
+}
+
+test('createRequestGate / contextGuardResponseCurrent: only latest request for the current session is accepted', () => {
+  const gate = core.createRequestGate()
+  const first = gate.next()
+  assert.equal(gate.isCurrent(first), true)
+  const second = gate.next()
+  assert.equal(gate.isCurrent(first), false, '新请求开始后旧请求作废')
+  assert.equal(gate.isCurrent(second), true)
+  gate.invalidate()
+  assert.equal(gate.isCurrent(second), false, '切会话 invalidate 后旧响应作废')
+
+  const fresh = core.createRequestGate()
+  const token = fresh.next()
+  assert.equal(core.contextGuardResponseCurrent(token, fresh, 's1', 's1'), true)
+  assert.equal(core.contextGuardResponseCurrent(token, fresh, 's1', 's2'), false, '会话不一致丢弃')
+  assert.equal(core.contextGuardResponseCurrent(999, fresh, 's1', 's1'), false, '旧序号丢弃')
+  assert.equal(core.contextGuardResponseCurrent(token, null, 's1', 's1'), false)
+  const newer = fresh.next()
+  assert.equal(core.contextGuardResponseCurrent(token, fresh, 's1', 's1'), false)
+  assert.equal(core.contextGuardResponseCurrent(newer, fresh, 's1', 's1'), true)
+})
+
+test('contextGuard closed storage: round-trip all statuses, session isolation, corrupt JSON and quota failures', () => {
+  const storage = createMemoryStorage()
+  assert.equal(core.contextGuardClosedStorageKey('s1'), 'kt-rewind:cg-dismissed:s1')
+  assert.deepEqual(core.readContextGuardClosed('s1', storage), {}, '无记录返回空对象')
+
+  const written = core.writeContextGuardClosed('s1', { 'magpie:connected': true, 'figma:error': true, 'other:loading': true, 'noColon': true, 'off:connected': false }, storage)
+  assert.equal(written, true)
+  assert.deepEqual(core.readContextGuardClosed('s1', storage), {
+    'magpie:connected': true,
+    'figma:error': true,
+    'other:loading': true,
+  }, 'connected/error/loading 全部持久化，非法 key 与 false 被忽略')
+  assert.deepEqual(core.readContextGuardClosed('s2', storage), {}, '两个 sessionId 隔离')
+  core.writeContextGuardClosed('s2', { 'jira:connected': true }, storage)
+  assert.deepEqual(core.readContextGuardClosed('s1', storage)['magpie:connected'], true)
+  assert.deepEqual(core.readContextGuardClosed('s2', storage), { 'jira:connected': true })
+
+  assert.equal(core.writeContextGuardClosed('s1', {}, storage), true)
+  assert.equal(storage.getItem('kt-rewind:cg-dismissed:s1'), null, '空 map 移除 key')
+
+  storage.setItem('kt-rewind:cg-dismissed:broken', '{bad json')
+  assert.deepEqual(core.readContextGuardClosed('broken', storage), {}, '损坏 JSON 回退空对象')
+  storage.setItem('kt-rewind:cg-dismissed:array', '[1,2]')
+  assert.deepEqual(core.readContextGuardClosed('array', storage), {}, '非对象回退空对象')
+
+  storage.setItem('kt-rewind:cg-connected:legacy', JSON.stringify({ figma: true }))
+  assert.deepEqual(core.readContextGuardClosed('legacy', storage), { 'figma:connected': true }, '旧 key 兼容读取')
+  core.writeContextGuardClosed('legacy', { 'figma:connected': true }, storage)
+  assert.equal(storage.getItem('kt-rewind:cg-connected:legacy'), null, '写入后清理旧 key')
+
+  const failing = createMemoryStorage({ failSet: true })
+  assert.equal(core.writeContextGuardClosed('s1', { 'a:connected': true }, failing), false, 'setItem 抛 quota 异常返回 false 不抛出')
+  assert.equal(core.writeContextGuardClosed('s1', { 'a:connected': true }, null) === false || core.writeContextGuardClosed('s1', { 'a:connected': true }, { getItem() { return null }, setItem() { throw new Error('quota') } }), true)
+})
+
+test('pruneContextGuardClosedStorage removes orphan keys and keeps active sessions', () => {
+  const storage = createMemoryStorage()
+  core.writeContextGuardClosed('keep', { 'a:connected': true }, storage)
+  core.writeContextGuardClosed('orphan', { 'b:error': true }, storage)
+  storage.setItem('kt-rewind:cg-connected:legacy-orphan', JSON.stringify({ c: true }))
+  storage.setItem('unrelated-key', 'x')
+  const removed = core.pruneContextGuardClosedStorage(new Set(['keep']), storage)
+  assert.deepEqual(removed.sort(), ['kt-rewind:cg-connected:legacy-orphan', 'kt-rewind:cg-dismissed:orphan'])
+  assert.deepEqual(core.readContextGuardClosed('keep', storage), { 'a:connected': true })
+  assert.equal(storage.getItem('kt-rewind:cg-dismissed:orphan'), null)
+  assert.equal(storage.getItem('unrelated-key'), 'x', '不碰其他 key')
+  assert.equal(core.removeContextGuardClosed('keep', storage), true)
+  assert.deepEqual(core.readContextGuardClosed('keep', storage), {})
+  assert.deepEqual(core.pruneContextGuardClosedStorage(['keep'], null), [])
+})
+
+test('contextGuardRestartNotice shows once until dismissed when loader cannot hot-enable', () => {
+  assert.equal(core.contextGuardRestartNotice({ enabled: true, restartRequired: true, servers: [] }, {}), '已恢复全局挂载，重启 DSH 后生效')
+  assert.equal(core.contextGuardRestartNotice({ enabled: true, servers: [{ serverName: 'figma', restartRequired: true }] }, {}), '已恢复全局挂载，重启 DSH 后生效')
+  assert.equal(core.contextGuardRestartNotice({ enabled: true, restartRequired: true }, { __restartRequired__: true }), '')
+  assert.equal(core.contextGuardRestartNotice({ enabled: false, restartRequired: true }, {}), '')
+  assert.equal(core.contextGuardRestartNotice({ enabled: true, servers: [] }, {}), '')
+})
+
+test('summarizeBatchOutcome reports failures with counts and only reports success when something succeeded', () => {
+  assert.equal(core.summarizeBatchOutcome('restore', 0, 0, []), null)
+  assert.equal(core.summarizeBatchOutcome('purge', 2, 2, []).ok, true)
+  assert.equal(core.summarizeBatchOutcome('restore', 2, 2, []).message, '已从回收站恢复 2 个对话')
+  assert.equal(core.summarizeBatchOutcome('unarchive', 1, 1, []).message, '已撤销归档，找回 1 个对话')
+  assert.equal(core.summarizeBatchOutcome('purge', 3, 3, []).message, '已永久清理 3 个回收站条目')
+  assert.equal(core.summarizeBatchOutcome('purgeExpired', 2, 2, []).message, '已永久清理 2 个到期条目')
+
+  const allFail = core.summarizeBatchOutcome('purge', 3, 0, ['boom', 'nope', 'bad'])
+  assert.equal(allFail.ok, false)
+  assert.equal(allFail.failCount, 3)
+  assert.equal(allFail.message, '清理失败 3 个：boom')
+  const partial = core.summarizeBatchOutcome('restore', 3, 1, ['denied'])
+  assert.equal(partial.ok, false)
+  assert.equal(partial.failCount, 2)
+  assert.ok(partial.message.includes('恢复失败 2 个') && partial.message.includes('成功 1 个') && partial.message.includes('denied'))
+  const zeroNoErrors = core.summarizeBatchOutcome('unarchive', 2, 0, [])
+  assert.equal(zeroNoErrors.ok, false)
+  assert.equal(zeroNoErrors.failCount, 2)
+  assert.equal(zeroNoErrors.message, '找回失败 2 个')
+})
+
+test('normalizeHandoffImageType 归一化 jpg/大小写/空格并拒绝 svg、bmp 与空值', () => {
+  assert.equal(core.normalizeHandoffImageType('image/jpg'), 'image/jpeg')
+  assert.equal(core.normalizeHandoffImageType('  IMAGE/JPEG  '), 'image/jpeg')
+  assert.equal(core.normalizeHandoffImageType('IMAGE/PNG'), 'image/png')
+  assert.equal(core.normalizeHandoffImageType('image/webp'), 'image/webp')
+  assert.equal(core.normalizeHandoffImageType('image/gif'), 'image/gif')
+  assert.equal(core.normalizeHandoffImageType('image/svg+xml'), null)
+  assert.equal(core.normalizeHandoffImageType('image/bmp'), null)
+  assert.equal(core.normalizeHandoffImageType(''), null)
+  assert.equal(core.normalizeHandoffImageType(null), null)
+  assert.equal(core.normalizeHandoffImageType(undefined), null)
+  assert.equal(core.HANDOFF_MAX_IMAGES, 6)
+})
+
+test('validateHandoffImageList 校验正常列表、清洗字段并拒绝非数组以外的非法输入', () => {
+  assert.deepEqual(core.validateHandoffImageList(null), { ok: true, images: [] })
+  assert.deepEqual(core.validateHandoffImageList('bad'), { ok: true, images: [] })
+
+  const ok = core.validateHandoffImageList([
+    { name: '  a.png\u0007  ', mediaType: 'image/jpg', data: ' Q U J D\n' },
+    { name: '', mediaType: 'image/png', data: 'QUJD' },
+    { name: 'x'.repeat(100), mediaType: 'image/webp', data: 'QUJD' },
+  ])
+  assert.equal(ok.ok, true)
+  assert.equal(ok.images[0].mediaType, 'image/jpeg')
+  assert.equal(ok.images[0].data, 'QUJD')
+  assert.equal(ok.images[0].name, 'a.png')
+  assert.equal(ok.images[1].name, 'image-2')
+  assert.equal(ok.images[2].name.length, 80)
+
+  const tooMany = core.validateHandoffImageList(Array.from({ length: 7 }, () => ({ name: 'a.png', mediaType: 'image/png', data: 'QUJD' })))
+  assert.deepEqual(tooMany, { ok: false, error: '最多只能添加 6 张图片' })
+
+  for (const badData of ['', 'abc', 'QUJD====', '!!!!', 'QUJD-+/']) {
+    const bad = core.validateHandoffImageList([{ name: '坏图.png', mediaType: 'image/png', data: badData }])
+    assert.equal(bad.ok, false)
+    assert.ok(bad.error.includes('坏图.png'))
+  }
+  const badType = core.validateHandoffImageList([{ name: 'v.svg', mediaType: 'image/svg+xml', data: 'QUJD' }])
+  assert.equal(badType.ok, false)
+  assert.ok(badType.error.includes('v.svg'))
+})
+
+test('validateHandoffImageList 限制单张 12MB 与总计 30MB', () => {
+  // base64 长度 * 0.75 为字节数；单张 12MB 对应 16777216 字符
+  const overSingle = core.validateHandoffImageList([
+    { name: 'big.png', mediaType: 'image/png', data: 'A'.repeat(16777216 + 4) },
+  ])
+  assert.equal(overSingle.ok, false)
+  assert.ok(overSingle.error.includes('12MB') && overSingle.error.includes('big.png'))
+
+  const elevenMbB64 = 'A'.repeat(Math.floor((11 * 1024 * 1024) / 0.75 / 4) * 4)
+  const underSingle = core.validateHandoffImageList([
+    { name: '1.png', mediaType: 'image/png', data: elevenMbB64 },
+    { name: '2.png', mediaType: 'image/png', data: elevenMbB64 },
+  ])
+  assert.equal(underSingle.ok, true, '两张 11MB 合计 22MB 合法')
+
+  const overTotal = core.validateHandoffImageList([
+    { name: '1.png', mediaType: 'image/png', data: elevenMbB64 },
+    { name: '2.png', mediaType: 'image/png', data: elevenMbB64 },
+    { name: '3.png', mediaType: 'image/png', data: elevenMbB64 },
+  ])
+  assert.equal(overTotal.ok, false)
+  assert.ok(overTotal.error.includes('30MB'))
+})
+
+test('mergeHandoffImages 按指纹去重并在超限时保留已有图片', () => {
+  const make = (id, data) => ({ id, name: id + '.png', mediaType: 'image/png', data })
+  const cur = [make('a', 'QUJD'), make('b', 'RUZH')]
+  const merged = core.mergeHandoffImages(cur, [
+    make('dupA', 'QUJD'),
+    make('c', 'TVpX'),
+    make('dupC2', 'TVpX'),
+    { id: 'empty', data: '' },
+  ])
+  assert.equal(merged.error, undefined)
+  assert.deepEqual(merged.images.map((x) => x.id), ['a', 'b', 'c'])
+  assert.equal(cur.length, 2, '不修改原数组')
+
+  assert.deepEqual(core.mergeHandoffImages(null, null), { images: [] })
+
+  const existing = Array.from({ length: 5 }, (_, i) => make('old' + i, 'AAAA' + i))
+  const adds = Array.from({ length: 4 }, (_, i) => make('new' + i, 'BBBB' + i))
+  const capped = core.mergeHandoffImages(existing, adds)
+  assert.equal(capped.images.length, 6)
+  assert.equal(capped.error, '最多只能添加 6 张图片')
+  assert.deepEqual(capped.images.slice(0, 5).map((x) => x.id), existing.map((x) => x.id), '已添加的 5 张全部保留')
+  assert.equal(capped.images[5].id, 'new0')
+
+  const customCap = core.mergeHandoffImages([make('x', '1111')], [make('y', '2222')], 1)
+  assert.equal(customCap.images.length, 1)
+  assert.equal(customCap.images[0].id, 'x')
+  assert.equal(customCap.error, '最多只能添加 1 张图片')
+})
