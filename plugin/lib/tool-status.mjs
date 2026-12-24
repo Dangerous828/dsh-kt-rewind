@@ -18,6 +18,8 @@ function normalizeServerName(value) {
 export function createToolStatusController({ ctx, getContextGuard, now = () => Date.now() } = {}) {
   /** sessionId -> Map<serverName, { disposer: (() => void) | null, names: string[], wasSessionMounted: boolean, revokedAt: number }> */
   const denied = new Map()
+  /** sessionId -> { names: Set<string>, disposer: (() => void) | null, known: Map<string, string> } */
+  const disabledTools = new Map()
   let disposed = false
 
   const contextGuard = () => (typeof getContextGuard === 'function' ? getContextGuard() : null)
@@ -157,6 +159,25 @@ export function createToolStatusController({ ctx, getContextGuard, now = () => D
       return rank(a) - rank(b) || a.serverName.localeCompare(b.serverName)
     })
 
+    // 非 MCP 工具现状（含本会话已被本面板禁用的工具）
+    const dt = disabledTools.get(sid)
+    const disabledNames = dt ? dt.names : new Set()
+    const toolMap = new Map()
+    for (const t of tools) {
+      const name = typeof t?.name === 'string' ? t.name : ''
+      if (!name || name.startsWith('mcp__')) continue
+      let desc = ''
+      if (typeof t.description === 'string') desc = t.description
+      else if (Array.isArray(t.description)) desc = t.description.map(b => (b && b.text) || '').join(' ')
+      desc = desc.replace(/\s+/g, ' ').trim().slice(0, 200)
+      if (dt) dt.known.set(name, desc)
+      toolMap.set(name, { name, description: desc, enabled: !disabledNames.has(name) })
+    }
+    for (const name of disabledNames) {
+      if (!toolMap.has(name)) toolMap.set(name, { name, description: (dt && dt.known.get(name)) || '', enabled: false })
+    }
+    const nonMcpTools = [...toolMap.values()].sort((a, b) => a.name.localeCompare(b.name))
+
     const mcpActiveCount = rows.filter(r => r.activeForSession).length
     const mcpErrorCount = rows.filter(r => r.mountedStatus === 'error').length
     return {
@@ -166,6 +187,9 @@ export function createToolStatusController({ ctx, getContextGuard, now = () => D
       mcpTotalCount: rows.length,
       mcpErrorCount,
       servers: rows,
+      nonMcpToolCount: nonMcpTools.length,
+      nonMcpDisabledCount: nonMcpTools.filter(t => !t.enabled).length,
+      tools: nonMcpTools,
     }
   }
 
@@ -247,6 +271,39 @@ export function createToolStatusController({ ctx, getContextGuard, now = () => D
     return enabled ? restore(sessionId, sname) : revoke(sessionId, sname)
   }
 
+  async function setToolEnabled(sessionId, toolName, enabled) {
+    if (disposed) return { ok: false, error: '控制器已销毁' }
+    const sid = String(sessionId || '')
+    const name = typeof toolName === 'string' ? toolName.trim() : ''
+    if (!name || name.length > 200) return { ok: false, error: '无效的工具名称' }
+    if (name.startsWith('mcp__')) return { ok: false, error: 'MCP 工具请在 MCP 标签页按服务器控制' }
+    const agent = findAgent(sid)
+    if (!agent || !agent.ctx || !agent.ctx.tools || typeof agent.ctx.tools.restrict !== 'function') {
+      return { ok: false, error: '当前会话未找到可用的工具上下文' }
+    }
+    let rec = disabledTools.get(sid)
+    if (!rec) { rec = { names: new Set(), disposer: null, known: new Map() }; disabledTools.set(sid, rec) }
+    const prevNames = new Set(rec.names)
+    if (enabled) rec.names.delete(name)
+    else rec.names.add(name)
+
+    try { rec.disposer?.() } catch { /* noop */ }
+    rec.disposer = null
+    if (rec.names.size > 0) {
+      try {
+        rec.disposer = agent.ctx.tools.restrict({ deny: [...rec.names] })
+      } catch (error) {
+        rec.names = prevNames
+        if (prevNames.size > 0) {
+          try { rec.disposer = agent.ctx.tools.restrict({ deny: [...prevNames] }) } catch { rec.disposer = null }
+        }
+        return { ok: false, error: error && error.message ? String(error.message) : '禁用工具失败' }
+      }
+    }
+    if (rec.names.size === 0) disabledTools.delete(sid)
+    return { ok: true, data: getOverview(sid) }
+  }
+
   function dispose() {
     if (disposed) return
     disposed = true
@@ -256,7 +313,11 @@ export function createToolStatusController({ ctx, getContextGuard, now = () => D
       }
     }
     denied.clear()
+    for (const rec of disabledTools.values()) {
+      try { rec.disposer?.() } catch { /* noop */ }
+    }
+    disabledTools.clear()
   }
 
-  return { getOverview, setServerEnabled, dispose }
+  return { getOverview, setServerEnabled, setToolEnabled, dispose }
 }

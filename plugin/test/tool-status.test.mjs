@@ -4,7 +4,7 @@ import { createToolStatusController } from '../lib/tool-status.mjs'
 
 function makeFakeHarness() {
   const baseTools = [
-    { name: 'bash' },
+    { name: 'bash', description: 'Run shell command' },
     { name: 'mcp__figma__get_code' },
     { name: 'mcp__figma__screenshot' },
     { name: 'mcp__extra_srv__run' },
@@ -112,5 +112,39 @@ describe('tool-status controller', () => {
     h.ctrl.dispose()
     assert.equal(h.hiddenNames.size, 0, 'dispose 释放所有 restrict 遮罩')
     assert.equal((await h.ctrl.setServerEnabled('s-1', 'extra_srv', false)).ok, false)
+  })
+})
+
+describe('tool-status non-MCP tools tab', () => {
+  it('getOverview 返回非 MCP tools 列表且不含 mcp__ 项', () => {
+    const h = makeFakeHarness()
+    const ov = h.ctrl.getOverview('s-1')
+    assert.equal(Array.isArray(ov.tools), true)
+    assert.equal(ov.tools.some(t => t.name === 'bash'), true)
+    assert.equal(ov.tools.some(t => t.name.startsWith('mcp__')), false)
+    assert.equal(ov.tools[0].enabled, true)
+  })
+
+  it('禁用与启用单个非 MCP 工具：仅当前会话生效且可恢复，dispose 释放遮罩', async () => {
+    const h = makeFakeHarness()
+    const off = await h.ctrl.setToolEnabled('s-1', 'bash', false)
+    assert.equal(off.ok, true)
+    assert.equal(off.data.tools.find(t => t.name === 'bash').enabled, false)
+    assert.equal(h.baseTools.filter(t => !h.hiddenNames.has(t.name)).some(t => t.name === 'bash'), false)
+
+    const on = await h.ctrl.setToolEnabled('s-1', 'bash', true)
+    assert.equal(on.ok, true)
+    assert.equal(on.data.tools.find(t => t.name === 'bash').enabled, true)
+    assert.equal(h.baseTools.some(t => t.name === 'bash'), true)
+
+    await h.ctrl.setToolEnabled('s-1', 'bash', false)
+    h.ctrl.dispose()
+    assert.equal(h.hiddenNames.size, 0)
+  })
+
+  it('拒绝通过非 MCP 接口禁用 mcp__ 工具', async () => {
+    const h = makeFakeHarness()
+    const r = await h.ctrl.setToolEnabled('s-1', 'mcp__figma__get_code', false)
+    assert.equal(r.ok, false)
   })
 })

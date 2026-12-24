@@ -1,7 +1,7 @@
 {
   "name": "dsh-kt-rewind",
   "description": "KT Rewind: pure-plugin in-place conversation rewind + conversation handoff + old-conversation tidy for DeepSeek Harness — auto checkpoints per user message, official surface replace to remove model-visible history, compressed archive with undo, LLM/right-click handoff to a fresh session, official archive + plugin trash + audit for old sessions, and a compatibility selfcheck. Never touches workspace files, git, config, or forks.",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Dangerous828/dsh-kt-rewind.git",

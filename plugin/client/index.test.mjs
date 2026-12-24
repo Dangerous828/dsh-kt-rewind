@@ -777,3 +777,11 @@ test('computeOverlayStackBottom 默认放在锚点上方 8px，存在更高兄�
   // 兄弟横幅 bottom=540, top=500 -> 新 bottom 应在 (800 - (500-8)) = 308
   assert.equal(core.computeOverlayStackBottom(600, [{ top: 500, bottom: 540, height: 40, width: 600 }], 800), 308)
 })
+
+test('filterToolList 按名称与描述做不区分大小写过滤', () => {
+  const list = [{ name: 'bash', description: 'Run shell commands' }, { name: 'read', description: 'Read text files' }, { name: 'web_search', description: 'Search web' }]
+  assert.equal(core.filterToolList(list, '').length, 3)
+  assert.equal(core.filterToolList(list, '  SHELL ').length, 1)
+  assert.equal(core.filterToolList(list, 'read')[0].name, 'read')
+  assert.equal(core.filterToolList(list, 'nonexistent').length, 0)
+})

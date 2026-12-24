@@ -1240,6 +1240,13 @@
     return { text: r.mode === 'auto' ? '未挂载' : '未启用', tone: 'muted' }
   }
 
+  function filterToolList(list, query) {
+    const arr = Array.isArray(list) ? list : []
+    const q = String(query || '').trim().toLowerCase()
+    if (!q) return arr
+    return arr.filter(t => t && (String(t.name || '').toLowerCase().includes(q) || String(t.description || '').toLowerCase().includes(q)))
+  }
+
   function computeOverlayStackBottom(anchorTop, siblingRects, viewportHeight) {
     const base = Math.max(8, viewportHeight - (anchorTop - 8))
     let bottom = base
@@ -1311,6 +1318,7 @@
     chunkTitleRequests: chunkTitleRequests,
     describeAuditEntry: describeAuditEntry,
     formatTokenCount: formatTokenCount,
+    filterToolList: filterToolList,
     computeOverlayStackBottom: computeOverlayStackBottom,
     toolStatusPillInfo: toolStatusPillInfo,
     toolServerStatusText: toolServerStatusText,
@@ -2884,6 +2892,8 @@
         const [busyKey, setBusyKey] = useState(null)
         const [err, setErr] = useState(null)
         const [pos, setPos] = useState(null)
+        const [tab, setTab] = useState('mcp')
+        const [toolQuery, setToolQuery] = useState('')
         const btnRef = useRef(null)
         const panelRef = useRef(null)
         const inflightRef = useRef(false)
@@ -2934,6 +2944,18 @@
             document.removeEventListener('keydown', onKeyDown)
           }
         }, [open])
+
+        function runToolAction(toolName, enabled) {
+          if (busyKey) return
+          const key = 'tool:' + toolName
+          setBusyKey(key)
+          setErr(null)
+          toolStatusCallOp({ op: 'toolStatusSetTool', tool: toolName, enabled: enabled }, sessionId).then(function (out) {
+            setBusyKey(null)
+            if (out.ok && out.data) { setData(out.data); setErr(null) }
+            else setErr(out.error || '操作失败，请稍后重试')
+          })
+        }
 
         function toggleOpen() {
           if (open) { setOpen(false); return }
@@ -3011,9 +3033,10 @@
         rows.forEach(function (row) {
           const st = toolServerStatusText(row)
           const modeLabel = row.mode === 'auto' ? '按需' : row.mode === 'keep' ? '全局' : row.mode === 'ask' ? '确认' : row.mode === 'external' ? '外部' : ''
-          const meta = (row.activeForSession
+          const countText = row.activeForSession
             ? '可用 ' + (row.toolCount || 0) + ' / 共 ' + (row.knownToolCount || row.toolCount || 0) + ' 个工具'
-            : '共 ' + (row.knownToolCount || 0) + ' 个工具') + (modeLabel ? ' · ' + modeLabel : '')
+            : (row.knownToolCount > 0 ? '共 ' + row.knownToolCount + ' 个工具' : '工具清单未加载')
+          const meta = countText + (modeLabel ? ' · ' + modeLabel : '')
           const actions = []
           if (row.activeForSession || row.mountedStatus === 'mounting') {
             actions.push(createElement(KtBtn, {
@@ -3086,8 +3109,68 @@
                 createElement('span', null, err),
                 createElement('button', { type: 'button', onClick: function () { setErr(null) }, style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: '11px' } }, '知道了'))
             : null,
-          createElement('div', { style: { overflowY: 'auto', marginTop: '6px' } },
-            rows.length === 0 ? createElement('div', { style: { color: 'var(--dsw-alias-label-tertiary, #8a8f98)', padding: '14px 0', textAlign: 'center' } }, data ? '当前配置中没有 MCP 服务器' : '加载中…') : listNodes))
+          createElement('div', {
+            role: 'tablist', 'aria-label': '工具现状分类',
+            style: { display: 'flex', gap: '4px', marginTop: '10px', padding: '2px', borderRadius: '8px', background: 'var(--kt-r-bg-well, rgba(127,127,127,0.1))' },
+          },
+            [['mcp', 'MCP' + (data ? ' (' + (data.mcpTotalCount || 0) + ')' : '')], ['tools', '工具' + (data ? ' (' + (data.nonMcpToolCount || 0) + ')' : '')]].map(function (pair) {
+              const activeTab = tab === pair[0]
+              return createElement('button', {
+                key: pair[0], type: 'button', role: 'tab', 'aria-selected': activeTab,
+                onClick: function () { setTab(pair[0]) },
+                style: {
+                  flex: '1 1 0', border: 'none', cursor: 'pointer', padding: '4px 8px', borderRadius: '6px', fontSize: '12px', fontWeight: activeTab ? 600 : 400,
+                  background: activeTab ? 'var(--kt-r-bg-card, #232326)' : 'transparent',
+                  color: activeTab ? 'var(--kt-r-text)' : 'var(--dsw-alias-label-tertiary, #8a8f98)',
+                  boxShadow: activeTab ? '0 1px 3px rgba(0,0,0,0.2)' : 'none',
+                },
+              }, pair[1])
+            })),
+          tab === 'mcp'
+            ? createElement('div', { style: { overflowY: 'auto', marginTop: '6px' } },
+                rows.length === 0 ? createElement('div', { style: { color: 'var(--dsw-alias-label-tertiary, #8a8f98)', padding: '14px 0', textAlign: 'center' } }, data ? '当前配置中没有 MCP 服务器' : '加载中…') : listNodes)
+            : createElement('div', { style: { display: 'flex', flexDirection: 'column', marginTop: '8px', minHeight: 0 } },
+                createElement('input', {
+                  type: 'text', value: toolQuery, placeholder: '搜索工具名或描述', 'aria-label': '搜索工具',
+                  onChange: function (ev) { setToolQuery(ev.target.value) },
+                  style: {
+                    boxSizing: 'border-box', width: '100%', padding: '5px 8px', fontSize: '12px', borderRadius: '7px',
+                    border: '1px solid var(--kt-r-border-strong, rgba(127,127,127,0.3))', background: 'var(--kt-r-bg-well, rgba(127,127,127,0.08))',
+                    color: 'var(--kt-r-text)', outline: 'none',
+                  },
+                }),
+                createElement('div', { style: { overflowY: 'auto', marginTop: '4px' } },
+                  (function () {
+                    const allTools = data && Array.isArray(data.tools) ? data.tools : []
+                    const filtered = filterToolList(allTools, toolQuery)
+                    if (filtered.length === 0) {
+                      return createElement('div', { style: { color: 'var(--dsw-alias-label-tertiary, #8a8f98)', padding: '14px 0', textAlign: 'center' } }, data ? (allTools.length === 0 ? '未获取到工具列表' : '没有匹配的工具') : '加载中…')
+                    }
+                    return filtered.map(function (item) {
+                      const itemKey = 'tool:' + item.name
+                      return createElement('div', {
+                        key: item.name,
+                        'data-kt-tool-item': item.name,
+                        style: {
+                          display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px',
+                          padding: '7px 0', borderBottom: '1px solid var(--kt-r-border, rgba(127,127,127,0.14))',
+                        },
+                      },
+                        createElement('div', { style: { minWidth: 0, flex: '1 1 auto' } },
+                          createElement('div', { style: { fontWeight: 500, fontSize: '12px', color: item.enabled ? 'var(--kt-r-text)' : 'var(--dsw-alias-label-tertiary, #8a8f98)' } }, item.name),
+                          item.description ? createElement('div', {
+                            style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary, #8a8f98)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '255px' },
+                            title: item.description,
+                          }, item.description) : null),
+                        createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flex: 'none' } },
+                          createElement('span', { style: { fontSize: '11px', color: item.enabled ? toneColor('ok') : toneColor('muted') } }, item.enabled ? '可用' : '已禁用'),
+                          createElement(KtBtn, {
+                            size: 'sm', variant: item.enabled ? 'outline' : 'ghost', disabled: busyKey !== null,
+                            title: item.enabled ? '仅在本会话禁用该工具（可随时恢复）' : '恢复本会话使用此工具',
+                            onClick: function () { runToolAction(item.name, !item.enabled) },
+                          }, busyKey === itemKey ? '…' : (item.enabled ? '禁用' : '启用'))))
+                    })
+                  })())))
 
         return createElement('span', { style: { display: 'contents' } },
           pillButton,

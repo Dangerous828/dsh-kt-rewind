@@ -1623,6 +1623,10 @@ export async function apply(ctx, config = {}) {
             const out = await toolStatus.setServerEnabled(typeof op.sessionId === 'string' ? op.sessionId : '', typeof op.server === 'string' ? op.server : '', op.enabled === true)
             return out.ok ? { ok: true, json: JSON.stringify(out.data) } : { ok: false, error: out.error || '工具状态操作失败' }
           }
+          if (op.op === 'toolStatusSetTool') {
+            const out = await toolStatus.setToolEnabled(typeof op.sessionId === 'string' ? op.sessionId : '', typeof op.tool === 'string' ? op.tool : '', op.enabled === true)
+            return out.ok ? { ok: true, json: JSON.stringify(out.data) } : { ok: false, error: out.error || '工具开关操作失败' }
+          }
           if (op.op === 'compactSettingsSet') return await setCompactionSettings(op)
           if (op.op === 'preserveDocSet') return await setPreserveDocument(op)
           if (op.op === 'handoffDraftStatus') {
