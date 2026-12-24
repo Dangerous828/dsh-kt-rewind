@@ -785,3 +785,13 @@ test('filterToolList 按名称与描述做不区分大小写过滤', () => {
   assert.equal(core.filterToolList(list, 'read')[0].name, 'read')
   assert.equal(core.filterToolList(list, 'nonexistent').length, 0)
 })
+
+test('contextGuardConnectedAutoHideKey 只收集未关闭的 connected 服务器并去重排序（轮询不重置计时）', () => {
+  const s1 = { serverName: 'magpie', mountedStatus: 'connected' }
+  const s2 = { serverName: 'concat', mountedStatus: 'connected' }
+  const s3 = { serverName: 'figma', mountedStatus: 'loading' }
+  assert.equal(core.contextGuardConnectedAutoHideKey([s1, s3, s2], {}), 'concat,magpie')
+  assert.equal(core.contextGuardConnectedAutoHideKey([s2, s1, s1], {}), 'concat,magpie')
+  assert.equal(core.contextGuardConnectedAutoHideKey([s1, s2], core.contextGuardDismissStatus({}, 'magpie', 'connected')), 'concat')
+  assert.equal(core.contextGuardConnectedAutoHideKey([], {}), '')
+})

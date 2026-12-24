@@ -21,10 +21,10 @@ DeepSeek Harness（DSH）的纯插件对话上下文工具，一个包、一套�
 
 ## 安装（生产）
 
-npm 包：`dsh-kt-rewind@0.3.1`（[npmjs](https://www.npmjs.com/package/dsh-kt-rewind) · [GitHub](https://github.com/Dangerous828/dsh-kt-rewind)）。
+npm 包：`dsh-kt-rewind@0.3.2`（[npmjs](https://www.npmjs.com/package/dsh-kt-rewind) · [GitHub](https://github.com/Dangerous828/dsh-kt-rewind)）。
 
 ```sh
-dsh plugin --profile desktop add dsh-kt-rewind@0.3.1   # 桌面端 profile；Web 用 --profile web
+dsh plugin --profile desktop add dsh-kt-rewind@0.3.2   # 桌面端 profile；Web 用 --profile web
 # 重启对应 DSH App / profile 后生效
 ```
 

@@ -967,6 +967,22 @@
     return needed ? '已恢复全局挂载，重启 DSH 后生效' : ''
   }
 
+  /** 参与「已挂载成功」5 秒自动隐藏的 serverName 指纹串（排序去重，轮询刷新不重置计时）。 */
+  function contextGuardConnectedAutoHideKey(statusItems, dismissedMap) {
+    if (!Array.isArray(statusItems)) return ''
+    var seen = Object.create(null)
+    var names = []
+    for (var i = 0; i < statusItems.length; i++) {
+      var s = statusItems[i]
+      if (!s || s.mountedStatus !== 'connected' || typeof s.serverName !== 'string') continue
+      if (seen[s.serverName] || contextGuardDismissed(dismissedMap, s.serverName + ':connected')) continue
+      seen[s.serverName] = true
+      names.push(s.serverName)
+    }
+    names.sort()
+    return names.join(',')
+  }
+
   /** 关闭某条状态提示（纯函数），key 为 `${serverName}:${status}`。 */
   function contextGuardDismissStatus(dismissedMap, serverName, status) {
     var next = Object.assign({}, dismissedMap || {})
@@ -1324,6 +1340,7 @@
     toolServerStatusText: toolServerStatusText,
     contextGuardBannerItems: contextGuardBannerItems,
     contextGuardStatusItems: contextGuardStatusItems,
+    contextGuardConnectedAutoHideKey: contextGuardConnectedAutoHideKey,
     contextGuardStatusActions: contextGuardStatusActions,
     contextGuardRestartNotice: contextGuardRestartNotice,
     contextGuardDismissStatus: contextGuardDismissStatus,
@@ -2687,6 +2704,20 @@
         var items = contextGuardBannerItems(data, dismissed)
         var statusItems = contextGuardStatusItems(data, dismissed)
         var restartNotice = contextGuardRestartNotice(data, dismissed)
+        var connectedAutoHideKey = contextGuardConnectedAutoHideKey(statusItems, dismissed)
+        useEffect(function () {
+          if (!connectedAutoHideKey) return undefined
+          var timer = setTimeout(function () {
+            var names = connectedAutoHideKey.split(',')
+            setDismissed(function (prev) {
+              var next = Object.assign({}, prev)
+              names.forEach(function (name) { next[name + ':connected'] = true })
+              writeContextGuardClosed(sessionId, next)
+              return next
+            })
+          }, 5000)
+          return function () { clearTimeout(timer) }
+        }, [connectedAutoHideKey, sessionId])
         if (items.length === 0 && statusItems.length === 0 && !restartNotice && !err) return null
 
         function bannerRowStyle(isError) {
