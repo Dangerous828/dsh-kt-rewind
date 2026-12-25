@@ -240,7 +240,7 @@ describe('ktRewind 宿主 Remote 服务', () => {
     assert.equal(messages.some(text => text.includes('tool-1 整轮')), false)
     assert.ok(messages.some(text => text.includes('u2 保留')))
     assert.ok(messages.some(text => text.includes('a2 保留')))
-    assert.ok(messages.some(text => text.includes('此前的对话已在此处回退')), '标记存在')
+    assert.ok(messages.some(text => text.includes('此处的一轮对话')), '删除整轮标记存在')
 
     // 现在 t2 是最后一条用户消息：撤回重发成功并返回原文
     const withdraw = await remote.withdrawMessage(SESSION_ID, t2.userEvent.seq)
@@ -253,7 +253,7 @@ describe('ktRewind 宿主 Remote 服务', () => {
     // 目标为 assistant / 已遮蔽：deleteTurn 拒绝
     const notUser = await remote.deleteTurn(SESSION_ID, t1.assistantEvent.seq)
     assert.equal(notUser.ok, false)
-    assert.match(notUser.error, /已被回退或遮蔽|只支持从用户消息开始|已被/u)
+    assert.match(notUser.error, /已被回退或遮蔽|只支持从用户消息开始|找不到所属的真实用户提问/u)
     await app.dispose()
   })
 

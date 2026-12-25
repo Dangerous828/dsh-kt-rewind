@@ -11,6 +11,8 @@
 // - 工具调用没有配套结果的 assistant 消息降级为一条 user/message 文本摘要，
 //   避免留下未解析的工具生命周期。
 // - 宿主注入的 user/message（source.kind !== 'user'）不重放（每轮会重新注入）。
+// - system/message 与 developer/message 不重放：系统提示与人设由当前会话实际挂载的 preset 下发，
+//   把归档里的旧人设 system 块重放回 surface 会覆盖或混进当前新预设。
 // - 新 turn 号 = 日志里已有 turn/start 的最大 turn + 1。
 
 import { randomUUID } from 'node:crypto'
@@ -176,11 +178,8 @@ export function planUndoReplay(existingEvents, archivedEvents) {
       skipped += 1
       continue
     }
-    if (event.type === 'system/message') {
-      if (data.message === null || typeof data.message !== 'object') { skipped += 1; continue }
-      ensureStep()
-      out.push({ type: 'system/message', data: { ...data, turn, step }, opts: { surfaceOp: 'append' } })
-      restored += 1
+    if (event.type === 'system/message' || event.type === 'developer/message') {
+      skipped += 1
       continue
     }
     skipped += 1

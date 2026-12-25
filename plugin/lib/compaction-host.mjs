@@ -1,3 +1,4 @@
+import { stripAgentPresetSections } from './preservation.mjs'
 // lib/compaction-host.mjs — 共享进度摘要内核宿主实现（模型路由、分批滚动摘要、turn-prefix、超时/取消），及旧接口兼容包装。
 
 import fs from 'node:fs/promises'
@@ -368,7 +369,7 @@ async function executeSummaryKernel({
     passes += 1
     const cleaned = stripMarkdownFence(res.text)
     if (cleaned === '') return { ok: false, error: emptySummaryErrorText('empty-after-clean') }
-    return { ok: true, markdown: cleaned }
+    return { ok: true, markdown: stripAgentPresetSections(cleaned) }
   }
 
   const baseOk = () => ({ passes, provider: selection.provider, model: selection.model, usage, maxTokens: selection.maxTokens })
@@ -429,10 +430,11 @@ async function executeSummaryKernel({
     if (isSummaryEvent(event)) {
       summaryNodeSeqs.add(seq)
       const body = extractSummaryBody(plainTextOfEvent(event))
-      if (body !== '') extractedPrevious = body
+      const cleanBody = stripAgentPresetSections(body)
+      if (cleanBody !== '') extractedPrevious = cleanBody
     }
   }
-  const explicitPrev = typeof previousSummary === 'string' && previousSummary.trim() !== '' ? previousSummary.trim() : ''
+  const explicitPrev = typeof previousSummary === 'string' ? stripAgentPresetSections(previousSummary) : ''
   const basePrevious = explicitPrev !== '' ? explicitPrev : extractedPrevious
 
   const freshHistorySeqs = historySeqs.filter(seq => !summaryNodeSeqs.has(seq) && bySeq.get(seq)?.data?.source?.kind !== MARKER_SOURCE_KIND)

@@ -215,13 +215,21 @@ describe('/kt-rewind <short> 原地回退', () => {
     assert.deepEqual(blob.events.map(event => event.type), ['user/message', 'assistant/message', 'tool/result', 'user/message', 'assistant/message'])
     assert.equal(blob.events.some(event => event.seq === beforeSurface[0]), false, '节点 0 不在归档区间')
 
-    // 投影：key kt-rewind，形状 {version:1, hidden:[{startSeq,endSeq,markerSeq}]}。
+    // 投影：key kt-rewind，形状 {version:1, hidden:[{startSeq,endSeq,markerSeq,seqs}]}；
+    // 回退同时追加 hide-range 记录，投影按 markerSeq 合并成一条（seqs 含该回合的非 surface 生命周期事件）。
     await settle()
     const snapshot = app.root.sessionProjections.snapshot(app.session)
-    assert.deepEqual(snapshot.values['kt-rewind'], {
-      version: 1,
-      hidden: [{ startSeq: rows[1].seq, endSeq: beforeSurface[beforeSurface.length - 1], markerSeq: marker.seq }],
-    })
+    assert.equal(snapshot.values['kt-rewind'].version, 1)
+    const hiddenRanges = snapshot.values['kt-rewind'].hidden
+    assert.equal(hiddenRanges.length, 1, '标记区间与 hide-range 记录合并为一条')
+    assert.deepEqual(
+      { startSeq: hiddenRanges[0].startSeq, endSeq: hiddenRanges[0].endSeq, markerSeq: hiddenRanges[0].markerSeq },
+      { startSeq: rows[1].seq, endSeq: beforeSurface[beforeSurface.length - 1], markerSeq: marker.seq },
+    )
+    assert.ok(Array.isArray(hiddenRanges[0].seqs), 'hide-range 记录带 seqs')
+    for (const turnEndSeq of beforeEvents.filter(event => event.type === 'turn/end' && event.seq >= rows[1].seq).map(event => event.seq)) {
+      assert.ok(hiddenRanges[0].seqs.includes(turnEndSeq), `seqs 包含回合收尾 seq ${turnEndSeq}`)
+    }
 
     // 回退后可继续追加新消息；短号继续递增不复用；已回退检查点在列表标注。
     const t4 = runTurn(app.session, { turn: 4, userText: 'after-rewind', assistantText: 'a4' })

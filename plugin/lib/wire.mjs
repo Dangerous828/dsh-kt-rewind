@@ -49,11 +49,14 @@ export const rewindResultSchema = z.object({
   error: z.string().optional(),
 })
 
-/** 交接结果：{ok, sessionId?, title?, warning?, error?}。 */
+/** 交接结果：{ok, sessionId?, title?, deferredPrompt?, draftText?, warning?, error?}。 */
 export const handoffResultSchema = z.object({
   ok: z.boolean(),
   sessionId: z.string().optional(),
   title: z.string().optional(),
+  // 交接「不自动发送」分支：宿主返回这两字段，客户端据此回填输入框并保留首条消息草稿。
+  deferredPrompt: z.boolean().optional(),
+  draftText: z.string().optional(),
   warning: z.string().optional(),
   error: z.string().optional(),
 })

@@ -81,14 +81,47 @@ describe('redactSecrets / clampUtf8Bytes', () => {
 
   it('clampUtf8Bytes 不超过字节上限、保持多字节字符完整并带截断标记', () => {
     const src = '你好世界'.repeat(50)
-    const clamped = clampUtf8Bytes(src, 60)
+    const clamped = clampUtf8Bytes(src, 300)
     assert.equal(clamped.truncated, true)
-    assert.equal(new TextEncoder().encode(clamped.text).length <= 60, true)
+    assert.equal(new TextEncoder().encode(clamped.text).length <= 300, true)
     assert.match(clamped.text, /已截断/u)
     assert.equal(clamped.text.includes('\uFFFD'), false)
     const short = clampUtf8Bytes('短文本', 60)
     assert.deepEqual(short, { text: '短文本', truncated: false })
     assert.equal(truncateChars('abcdef', 4), 'abc…')
+  })
+
+  it('截断提示可追溯：写明上限字节数与来源会话 ID', () => {
+    const clamped = clampUtf8Bytes('你好世界'.repeat(4000), 4096, { sourceSessionId: 'session-trace-42' })
+    assert.equal(clamped.truncated, true)
+    assert.equal(new TextEncoder().encode(clamped.text).length <= 4096, true)
+    assert.match(clamped.text, /交接正文超过 4096 字节上限，已截断/u)
+    assert.match(clamped.text, /原文见来源会话 session-trace-42）/u)
+    assert.match(clamped.text, /来源会话 session-trace-42）$/u, '提示落在文本末尾')
+    assert.equal(clamped.text.includes('\uFFFD'), false)
+  })
+
+  it('没有来源会话 ID 时提示退化为不含 ID 的版本', () => {
+    const clamped = clampUtf8Bytes('字'.repeat(2000), 512)
+    assert.equal(clamped.truncated, true)
+    assert.equal(new TextEncoder().encode(clamped.text).length <= 512, true)
+    assert.match(clamped.text, /交接正文超过 512 字节上限，已截断）/u)
+    assert.equal(clamped.text.includes('来源会话'), false)
+  })
+
+  it('未超限时不加任何截断提示', () => {
+    assert.deepEqual(
+      clampUtf8Bytes('正常长度', 4096, { sourceSessionId: 'session-trace-42' }),
+      { text: '正常长度', truncated: false },
+    )
+  })
+
+  it('上限小于提示文案字节时不加提示（保持原有边界行为）', () => {
+    const clamped = clampUtf8Bytes('字'.repeat(100), 10, { sourceSessionId: 'session-trace-42' })
+    assert.equal(clamped.truncated, true)
+    assert.equal(new TextEncoder().encode(clamped.text).length <= 10, true)
+    assert.equal(clamped.text.includes('截断'), false)
+    assert.equal(clamped.text.includes('来源会话'), false)
   })
 })
 
@@ -125,6 +158,7 @@ describe('prompt / fallback / first message / title', () => {
     const longWithSource = composeHandoffFirstMessage({ handoff: '字'.repeat(8000), sourceSessionId: 'session-keep-id', maxBytes: HANDOFF_DEFAULT_MAX_BYTES })
     assert.equal(longWithSource.truncated, true)
     assert.match(longWithSource.text, /^## 交接\n\n来源会话 ID：session-keep-id\n\n/u, '截断时来源会话 ID 仍保留在开头')
+    assert.match(longWithSource.text, /交接正文超过 16384 字节上限，已截断；原文见来源会话 session-keep-id）$/u, '截断提示写明上限与来源会话 ID')
     assert.equal(composeHandoffFirstMessage({ handoff: '  ', task: '' }).text, '')
     const secret = composeHandoffFirstMessage({ handoff: '密码 password=supersecret 结束', maxBytes: 4096 })
     assert.equal(secret.text.includes('supersecret'), false)

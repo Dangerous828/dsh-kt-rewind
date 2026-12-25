@@ -13,8 +13,7 @@ import {
   planCompact,
   searchEvidence,
   splitTranscriptIntoChunks,
-  transcriptForCompaction,
-} from '../lib/compaction.mjs'
+  transcriptForCompaction, buildManualCompactionLifecycleData } from '../lib/compaction.mjs'
 import { isCompactMarkerEvent, isRewindMarkerEvent } from '../lib/truncation-plan.mjs'
 import { applyKtRewindProjection, initKtRewindProjection } from '../lib/projection.mjs'
 
@@ -381,4 +380,18 @@ describe('splitTranscriptIntoChunks（超长记录无损分段）', () => {
     assert.equal(chunks.join(''), text)
     assert.ok(chunks.at(-1).endsWith('TAIL_END_MARKER'))
   })
+})
+
+
+test('buildManualCompactionLifecycleData 生成官方 start/summary/end 数据（idle turn:null、区间字段完整）', () => {
+  const plan = { startSeq: 5, endSeq: 12, shadowedSeqs: [5, 6, 7] }
+  assert.deepEqual(buildManualCompactionLifecycleData({ phase: 'start', compactionId: 'c1' }), { compactionId: 'c1', turn: null })
+  const sum = buildManualCompactionLifecycleData({ phase: 'summary', compactionId: 'c1', plan, summaryText: '摘要正文', provider: 'p', model: 'm', tokenCount: 100 })
+  assert.equal(sum.compactionId, 'c1')
+  assert.deepEqual(sum.shadowedRange, { start: 5, end: 12 })
+  assert.deepEqual(sum.shadowedSeqs, [5, 6, 7])
+  assert.equal(sum.summary[0].text, '摘要正文')
+  assert.equal(sum.provider, 'p')
+  assert.deepEqual(buildManualCompactionLifecycleData({ phase: 'end', compactionId: 'c1' }), { compactionId: 'c1', turn: null })
+  assert.equal(buildManualCompactionLifecycleData({ phase: 'end', compactionId: 'c1', error: 'x' }).error, 'x')
 })

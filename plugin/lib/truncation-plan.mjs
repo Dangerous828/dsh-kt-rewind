@@ -303,25 +303,47 @@ export function planDelete(events, surfaceNodes, targetSeq) {
   }
 }
 
+/** 解析删除整轮应起始的真实用户消息 seq：传用户消息取自身，传助手消息回溯所属轮的真实用户提问。 */
+export function resolveTurnUserSeq(events, surfaceNodes, targetSeq) {
+  const bySeq = indexEvents(events)
+  const index = surfaceNodes.indexOf(targetSeq)
+  if (index === -1) return null
+  const target = bySeq.get(targetSeq)
+  const isRealUser = (e) => e?.type === 'user/message' && e?.data?.source?.kind === 'user'
+  if (isRealUser(target)) return targetSeq
+  if (target?.type !== 'assistant/message') return null
+  for (let i = index - 1; i >= 1; i -= 1) {
+    const seq = surfaceNodes[i]
+    if (isRealUser(bySeq.get(seq))) return seq
+  }
+  return null
+}
+
 /**
- * 规划「删除整轮」：从目标真实用户消息（user/message 且 source.kind==='user'）
- * 起，到下一个真实用户消息之前的全部 surface 节点；没有下一个则到 surface 末尾。
- * 后续轮次保留。
+ * 规划「删除整轮」：从目标用户消息（或目标助手消息所属轮的真实用户消息）起，
+ * 到下一个真实用户消息之前的全部 surface 节点；没有下一个则到 surface 末尾。
+ * 该轮的 AI 回复、工具调用与结果、注入上下文一并移除；后续轮次保留。
  * @param {readonly {type: string, seq: number, data?: {source?: {kind?: string}}}[]} events - 会话事件日志。
  * @param {readonly number[]} surfaceNodes - 当前 surface 节点 seq 列表。
- * @param {number} targetSeq - 目标用户消息节点 seq。
+ * @param {number} targetSeq - 目标用户消息或助手消息节点 seq。
  * @returns {{ok: true, mode: 'delete-turn', startSeq: number, endSeq: number, startIndex: number, endIndex: number, shadowedSeqs: number[], affected: number} | {ok: false, error: {code: string, message: string}}} 规划结果。
  */
 export function planDeleteTurn(events, surfaceNodes, targetSeq) {
-  const located = locate(events, surfaceNodes, targetSeq)
-  if (!located.ok) return located
-  const protectedError = guardNodeZero(located.index)
-  if (protectedError !== null) return protectedError
-  if (located.event.type !== 'user/message') {
-    return fail('UNSUPPORTED_TARGET', `删除整轮只支持从用户消息开始（seq ${targetSeq} 的类型是 ${located.event.type}）`)
+  const rawLocated = locate(events, surfaceNodes, targetSeq)
+  if (!rawLocated.ok) return rawLocated
+  const nodeZeroError = guardNodeZero(rawLocated.index)
+  if (nodeZeroError !== null) return nodeZeroError
+  if (rawLocated.event.type === 'user/message') {
+    const notReal = guardRealUserMessage(rawLocated.event, targetSeq, '删除整轮')
+    if (notReal !== null) return notReal
   }
-  const notReal = guardRealUserMessage(located.event, targetSeq, '删除整轮')
-  if (notReal !== null) return notReal
+  const userSeq = resolveTurnUserSeq(events, surfaceNodes, targetSeq)
+  const userIndex = userSeq === null ? -1 : surfaceNodes.indexOf(userSeq)
+  if (userIndex < 0) {
+    return fail('UNSUPPORTED_TARGET', `删除整轮只支持用户消息或本轮助手回复（seq ${targetSeq} 找不到所属的真实用户提问）`)
+  }
+  const located = locate(events, surfaceNodes, userSeq)
+  if (!located.ok) return located
   const bySeq = indexEvents(events)
   let endIndex = surfaceNodes.length - 1
   for (let index = located.index + 1; index < surfaceNodes.length; index += 1) {
@@ -343,6 +365,93 @@ export function planDeleteTurn(events, surfaceNodes, targetSeq) {
     shadowedSeqs: [...shadowedSeqs],
     affected: shadowedSeqs.length,
   }
+}
+
+/**
+ * 计算删除操作在聊天界面应精确隐藏的日志事件 seq 集合（包含该轮非 surface 生命周期事件如 turn/start、turn/end、assistant/attempt），
+ * 保证界面上的过程卡、报错卡与模型上下文同步消失，且不波及相邻轮次。
+ * @param {readonly {type: string, seq: number}[]} events - 会话事件日志。
+ * @param {{startSeq: number, endSeq: number, shadowedSeqs: number[]}} plan - 删除规划结果。
+ * @param {'delete' | 'delete-turn'} kind - 删除类型。
+ * @returns {number[]} 应隐藏的 seq 列表（去重升序）。
+ */
+export function computeUiHiddenSeqsForPlan(events, plan, kind, surfaceNodes = []) {
+  const list = Array.isArray(events) ? events.filter(e => e && Number.isInteger(e.seq)) : []
+  const surfaceSet = new Set(Array.isArray(surfaceNodes) ? surfaceNodes : [])
+  const seqSet = new Set(plan.shadowedSeqs || [])
+  if (kind === 'delete-turn') {
+    const startSeq = plan.startSeq
+    // 找到目标提问所在日志回合的 turn/start；若目标提问前已有前一轮的 turn/start（或注入在同回合里），只从本轮 turn/start 起算
+    let turnStartSeq = startSeq
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const e = list[i]
+      if (e.seq > startSeq) continue
+      if (e.type === 'turn/start') { turnStartSeq = e.seq; break }
+      if (e.type === 'turn/end') break
+    }
+    let nextTurnStartSeq = Infinity
+    for (const e of list) {
+      if (e.seq > turnStartSeq && e.type === 'turn/start') { nextTurnStartSeq = e.seq; break }
+    }
+    for (const e of list) {
+      if (e.seq < turnStartSeq || e.seq >= nextTurnStartSeq) continue
+      if (surfaceSet.has(e.seq) && !seqSet.has(e.seq)) continue
+      seqSet.add(e.seq)
+    }
+  } else {
+    // delete 单条：若目标 assistant 带工具调用，把对应非 surface 的 tool/call 事件 seq 也纳入隐藏（让界面工具卡一并消失）
+    const shadowedTools = list.filter(e => e.type === 'tool/result' && seqSet.has(e.seq)).map(e => e.data?.callId || e.data?.message?.toolCallId).filter(Boolean)
+    const ids = new Set(shadowedTools)
+    for (const e of list) {
+      if (e.type === 'tool/call' && ids.has(e.data?.callId)) seqSet.add(e.seq)
+    }
+  }
+  return [...seqSet].sort((a, b) => a - b)
+}
+
+/**
+ * 计算任意 replace 区间（回退 / 回退到此消息 / 重试 / 撤回）在聊天界面应精确隐藏的日志事件 seq 集合。
+ *
+ * 与 computeUiHiddenSeqsForPlan 的差别：不依赖删除类型，按区间自身定位所属日志回合——
+ * 从区间起点向前找最近的一个 turn/start（遇到 turn/end 说明上一轮已收尾，不再往前），
+ * 从区间终点向后找本回合的 turn/end（先遇到 turn/start 说明后面已开新回合，不越界），
+ * 把这段回合内的非 surface 生命周期事件（turn/start、step/start|end、assistant/attempt、
+ * llm/retry、turn/end 等）并入隐藏集合。这样失败轮次的「本轮运行失败」报错卡（锚在 turn/end）
+ * 会随回退一起消失，而相邻回合的事件不会被误吞。
+ * @param {readonly {type: string, seq: number}[]} events - 会话事件日志。
+ * @param {{startSeq: number, endSeq: number, shadowedSeqs?: number[]}} plan - 截断规划结果。
+ * @param {readonly number[]} [surfaceNodes] - 当前 surface 节点 seq（仍可见的节点不隐藏）。
+ * @returns {number[]} 应隐藏的 seq 列表（去重升序）。
+ */
+export function computeUiHiddenSeqsForRange(events, plan, surfaceNodes = []) {
+  const list = Array.isArray(events) ? events.filter(e => e && Number.isInteger(e.seq)) : []
+  const surfaceSet = new Set(Array.isArray(surfaceNodes) ? surfaceNodes : [])
+  const seqSet = new Set(Array.isArray(plan?.shadowedSeqs) ? plan.shadowedSeqs : [])
+  if (!Number.isInteger(plan?.startSeq) || !Number.isInteger(plan?.endSeq)) {
+    return [...seqSet].sort((a, b) => a - b)
+  }
+  const ordered = [...list].sort((a, b) => a.seq - b.seq)
+  // 区间起点所在回合：向前找最近 turn/start，先遇到 turn/end 说明起点之前的一轮已结束。
+  let turnStartSeq = plan.startSeq
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    const e = ordered[i]
+    if (e.seq > plan.startSeq) continue
+    if (e.type === 'turn/start') { turnStartSeq = e.seq; break }
+    if (e.type === 'turn/end') break
+  }
+  // 区间终点所在回合的收尾：向后找本回合 turn/end；先遇到 turn/start 则不跨进下一轮。
+  let turnEndSeq = plan.endSeq
+  for (const e of ordered) {
+    if (e.seq <= plan.endSeq) continue
+    if (e.type === 'turn/start') break
+    if (e.type === 'turn/end') { turnEndSeq = e.seq; break }
+  }
+  for (const e of ordered) {
+    if (e.seq < turnStartSeq || e.seq > turnEndSeq) continue
+    if (surfaceSet.has(e.seq) && !seqSet.has(e.seq)) continue
+    seqSet.add(e.seq)
+  }
+  return [...seqSet].sort((a, b) => a - b)
 }
 
 /**

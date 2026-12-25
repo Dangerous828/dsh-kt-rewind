@@ -27,6 +27,7 @@ export const COMPACT_SOURCE_KIND = 'plugin:kt-rewind-compact'
 export const RECALL_TOOL_NAME = 'kt_recall'
 /** 交接自动打开用的仅日志插件记录类型（ignorable，不进模型可见 surface）。 */
 export const HANDOFF_RECORD_TYPE = 'plugin:kt-rewind/handoff'
+export const HIDE_RANGE_RECORD_TYPE = 'plugin:kt-rewind/hide-range'
 /** 交接工具名。 */
 export const HANDOFF_TOOL_NAME = 'kt_handoff'
 
@@ -85,6 +86,8 @@ export const DEFAULTS = Object.freeze({
   HANDOFF_DIALOG_PREBUILD: false,
   TOOL_PRUNE_KEEP_TOKENS: 15000,
   TOOL_PRUNE_MIN_PRUNE_TOKENS: 8000,
+  SQUAD_MODE_ENABLED: true,
+  DIRECTOR_RECOVERY_ENABLED: true,
 })
 
 /** 合法性与边界。 */

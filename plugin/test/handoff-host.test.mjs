@@ -702,3 +702,72 @@ describe('handoff 孤儿会话清理、preset 回退与 focus 去重', () => {
     assert.equal(text.includes('## 下一步任务'), false)
   })
 })
+
+describe('交接预设不串扰与 deferFirstPrompt', () => {
+  it('未加载 options 的回退路径已移除：弹窗即使 options 缺失也走 handoffSessionWithOptions 并携带所选 agentPreset（宿主侧显式预设优先生效）', async (t) => {
+    const h = await makeHarness(t)
+    const remote = h.app.root.get('ktRewind')
+    const r = await remote.handoffSessionWithOptions('session-cold', '补测试', JSON.stringify({ agentPreset: 'writer', explicitPreset: true }))
+    assert.equal(r.ok, true, r.error)
+    const createCall = h.sessionController.calls.find(c => c.kind === 'create')
+    assert.equal(createCall.request.agentPreset, 'writer')
+    const prompt = promptRequest(h.sessionController, 0)
+    assert.ok(prompt.content[0].text.includes('## 下一步任务\n\n补测试') || prompt.content[0].text.includes('补测试'))
+  })
+
+  it('目标组合与目标预设不一致时在 prompt 前通过 presets.select 纠正；一致时不重复 select', async (t) => {
+    const selectCalls = []
+    const fakePresets = {
+      composedPreset: () => 'squad',
+      presetForSession: () => 'engineer',
+      async select(agent, presetId) { selectCalls.push(presetId); fakePresets.composedPreset = () => presetId; return presetId },
+      list: async () => [{ id: 'engineer' }, { id: 'squad' }, { id: 'writer' }],
+      defaultId: 'engineer',
+    }
+    const h = await makeHarness(t, { extraServices: { agentPresets: fakePresets, agents: { get: (id) => ({ id, ctx: {} }) } } })
+    const remote = h.app.root.get('ktRewind')
+    const r = await remote.handoffSessionWithOptions('session-cold', '验证预设纠正', JSON.stringify({ agentPreset: 'writer' }))
+    assert.equal(r.ok, true, r.error)
+    assert.deepEqual(selectCalls, ['writer'], '发现 composedPreset 为 squad 与目标 writer 不一致时调用 select 纠正')
+    assert.ok(h.sessionController.calls.some(c => c.kind === 'prompt'), '纠正后继续正常发送首条消息')
+  })
+
+  it('deferFirstPrompt=true：不发送首条消息、不代调 selectModel，返回 draftText 供客户端回填输入框', async (t) => {
+    const h = await makeHarness(t)
+    const remote = h.app.root.get('ktRewind')
+    const r = await remote.handoffSessionWithOptions('session-cold', '先不发送的重点', JSON.stringify({ agentPreset: 'writer', deferFirstPrompt: true }))
+    assert.equal(r.ok, true, r.error)
+    assert.equal(r.deferredPrompt, true)
+    assert.equal(typeof r.draftText, 'string')
+    assert.ok(r.draftText.includes('## 交接'))
+    assert.ok(r.draftText.includes('先不发送的重点'))
+    assert.equal(h.sessionController.calls.filter(c => c.kind === 'prompt').length, 0, '不调用 sessionController.prompt 自动开始回合')
+    assert.equal(h.sessionController.calls.filter(c => c.kind === 'selectModel').length, 0, 'defer 模式下不代设模型')
+    assert.equal(h.sessionController.calls.filter(c => c.kind === 'create').length, 1)
+  })
+})
+
+
+describe('交接人设隔离', () => {
+it('交接不搬运旧摘要里的 Agent Preset 人设节到 B，但保留用户点名 Must-Keep 项', async (t) => {
+  const h = await makeHarness(t)
+  // 在来源会话 surface 上放一份含 Agent Preset 节的旧摘要/交接文档
+  runTurn(h.app.session, { turn: 1, includeSystem: true, userText: '原对话目标', assistantText: '原对话回复' })
+  h.app.session.append('user/message', {
+    id: 'old-compact-doc',
+    role: 'user',
+    content: [{ type: 'text', text: '<compacted-summary>\n## Agent Preset & Working Rules (verbatim)\n\n你是「A 原预设」角色，永远以 A 的人设作答\n\n## User-Pinned Must-Keep Items\n\n- MUST KEEP — 必须保留：上线前先跑回归\n</compacted-summary>' }],
+    source: { kind: 'compact-checkpoint' },
+  }, { surfaceOp: 'append' })
+  await new Promise(r => setTimeout(r, 10))
+  const remote = h.app.root.get('ktRewind')
+  const r = await remote.handoffSession('session-under-test', '接手新任务')
+  assert.equal(r.ok, true, r.error)
+  const firstMsg = promptRequest(h.sessionController, 0).content[0].text
+  assert.ok(!firstMsg.includes('Agent Preset'), 'B 的首条消息绝不能含 Agent Preset 人设节')
+  assert.ok(!firstMsg.includes('A 原预设'), 'B 的首条消息绝不能含 A 的 persona 原话')
+  assert.ok(firstMsg.includes('上线前先跑回归'), '用户点名保留项仍保留')
+  const summaryInputs = JSON.stringify(h.llm.calls.filter(c => c.kind === 'stream').map(c => c.options?.messages || c.options?.user || ''))
+  assert.ok(!summaryInputs.includes('A 原预设'), '交接摘要模型输入的参考摘要里也不含 A 的 persona 人设节')
+})
+})

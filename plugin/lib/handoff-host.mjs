@@ -28,7 +28,7 @@ import {
   truncateChars,
   currentSurfaceSeqs,
 } from './handoff.mjs'
-import { buildPreservationAppendix, collectPreservationFromEvents } from './preservation.mjs'
+import { buildPreservationAppendix, collectPreservationFromEvents, stripHandoffPersonaSections } from './preservation.mjs'
 
 const SUMMARY_TIMEOUT_MS = 60_000
 const PREBUILD_TIMEOUT_MS = 120_000
@@ -223,6 +223,7 @@ export function createHandoffHost(deps) {
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       teamEnabled,
       explicitPreset: typeof requested.explicitPreset === 'boolean' ? requested.explicitPreset : requestedPreset !== undefined,
+      deferFirstPrompt: requested.deferFirstPrompt === true,
     }
   }
 
@@ -350,7 +351,7 @@ export function createHandoffHost(deps) {
       try {
         const precompact = typeof getPrecompact === 'function' ? getPrecompact() : undefined
         const markdown = precompact?.peek?.(String(sessionId))?.markdown
-        if (typeof markdown === 'string' && markdown !== '') precompactSummary = truncateChars(markdown, 8_000)
+        if (typeof markdown === 'string' && markdown !== '') precompactSummary = truncateChars(stripHandoffPersonaSections(markdown), 8_000)
       } catch { /* precompact 参考读取失败不影响底稿 */ }
       const { system, user } = buildHandoffBasePrompt({
         title: source?.title ?? '',
@@ -456,8 +457,8 @@ export function createHandoffHost(deps) {
       warning = `新会话实际使用的 agent 预设为「${created.agentPreset}」，与选择的「${preset}」不同`
     }
     try {
-      // 选定模型与推理等级（在首条消息发送之前生效；失败则中止，不把消息发给错误模型）。
-      if (options?.provider !== undefined && options?.model !== undefined) {
+      // 选定模型与推理等级（在首条消息发送之前生效；deferFirstPrompt 时不代设，避免覆盖用户在输入框阶段的选择）。
+      if (options?.deferFirstPrompt !== true && options?.provider !== undefined && options?.model !== undefined) {
         try {
           await controller.selectModel({
             sessionId: newId,
@@ -483,12 +484,50 @@ export function createHandoffHost(deps) {
           throw new Error('团队协作服务不可用，无法开启团队协作')
         }
       }
+      // 预设一致性兜底：发首条消息前核对实际挂载组合，不一致且仍在空白窗口时 select 纠正
+      if (preset !== undefined && presetFallback === false) {
+        const presetsService = presetServiceOf()
+        const targetAgent = liveAgentOf(newId)
+        if (presetsService && targetAgent) {
+          try {
+            const composed = typeof presetsService.composedPreset === 'function'
+              ? presetsService.composedPreset(targetAgent.ctx)
+              : undefined
+            const projected = typeof presetsService.presetForSession === 'function'
+              ? presetsService.presetForSession(targetAgent.session)
+              : undefined
+            if ((composed !== undefined && composed !== preset) || (projected !== null && projected !== undefined && projected !== preset)) {
+              if (typeof presetsService.select === 'function') await presetsService.select(targetAgent, preset)
+            }
+          } catch (error) {
+            warning = `${warning !== '' ? `${warning}；` : ''}预设「${preset}」挂载核对失败（${messageOf(error)}）`
+          }
+        }
+      }
       if (typeof controller.rename === 'function') {
         try {
           await controller.rename({ sessionId: newId, title })
         } catch (error) {
           warning = `${warning !== '' ? `${warning}；` : ''}新会话标题写入失败（${messageOf(error)}），会话已创建`
         }
+      }
+      if (options?.deferFirstPrompt === true) {
+        let deferredText = firstMessage
+        if (safeImages.length > 0) {
+          const baseDir = typeof dataDirOf === 'function' ? dataDirOf() : path.join(os.tmpdir(), 'kt-rewind')
+          const dir = path.join(baseDir, 'handoff-images', newId)
+          await fs.promises.mkdir(dir, { recursive: true })
+          const paths = []
+          for (let index = 0; index < safeImages.length; index += 1) {
+            const image = safeImages[index]
+            const safeName = image.name.replace(/[\\/:*?"<>|]/gu, '_')
+            const filePath = path.resolve(path.join(dir, `${String(index + 1).padStart(2, '0')}-${safeName}`))
+            await fs.promises.writeFile(filePath, Buffer.from(image.data, 'base64'))
+            paths.push(filePath)
+          }
+          deferredText = `${firstMessage}\n\n附带图片（已保存为本地文件，可用 read_image 等工具查看）：\n${paths.map(p => `- ${p}`).join('\n')}`
+        }
+        return { sessionId: newId, title, warning, deferredPrompt: true, draftText: deferredText }
       }
       const signal = new AbortController().signal
       if (safeImages.length === 0) {
@@ -691,7 +730,7 @@ export function createHandoffHost(deps) {
 
   /**
    * 以显式交接正文（LLM 工具 / 已有 handoff）创建新会话。
-   * @returns {Promise<{ok: true, sessionId: string, title: string, warning?: string} | {ok: false, error: string}>}
+   * @returns {Promise<{ok: true, sessionId: string, title: string, deferredPrompt?: boolean, draftText?: string, warning?: string} | {ok: false, error: string}>}
    */
   async function handoffWithContent(input) {
     const live = getLive()
@@ -748,6 +787,7 @@ export function createHandoffHost(deps) {
         ok: true,
         sessionId: created.sessionId,
         title: created.title,
+        ...(created.deferredPrompt === true ? { deferredPrompt: true, draftText: created.draftText } : {}),
         ...(warningParts.length > 0 ? { warning: warningParts.join('；') } : {}),
       }
     } catch (error) {
@@ -758,7 +798,7 @@ export function createHandoffHost(deps) {
   /**
    * 来源会话 → 摘要（或降级节选）→ 新会话。remote 右击、/kt-handoff 命令共用。
    * @param {{ sessionId: string, focus?: string, notifySource?: boolean }} input - 输入。
-   * @returns {Promise<{ok: true, sessionId: string, title: string, warning?: string} | {ok: false, error: string}>}
+   * @returns {Promise<{ok: true, sessionId: string, title: string, deferredPrompt?: boolean, draftText?: string, warning?: string} | {ok: false, error: string}>}
    */
   async function handoffFromSource(input) {
     try {
@@ -796,7 +836,9 @@ export function createHandoffHost(deps) {
       const surfaceSeqs = currentSurfaceSeqs(source.events)
       const transcript = transcriptFromEvents(source.events, { maxChars: HANDOFF_MAX_INPUT_CHARS, surfaceSeqs })
       if (transcript.trim() === '') return { ok: false, error: '来源会话没有可交接的对话内容' }
-      const preservation = collectPreservationFromEvents(source.events, surfaceSeqs)
+      const rawPreservation = collectPreservationFromEvents(source.events, surfaceSeqs)
+      // 只搬运用户点名保留项（Must-Keep），绝不搬运旧摘要里的 Agent Preset / persona 人设节，避免 A 的人设混进新预设的 B。
+      const preservation = { ...rawPreservation, agentRules: [] }
       const preservationAppendix = buildPreservationAppendix(preservation)
       const sourceTitle = source.title
       let handoffText
@@ -809,11 +851,11 @@ export function createHandoffHost(deps) {
         waitMs: 55_000,
       })
       if (baseResult.ok) {
-        handoffText = redactSecrets(baseResult.markdown)
+        handoffText = redactSecrets(stripHandoffPersonaSections(baseResult.markdown))
       } else {
         const reason = baseResult.timeout ? '预写摘要超时' : (baseResult.error || '摘要生成失败')
         warning = `自动摘要失败，已降级为最近对话节选（${reason}）`
-        handoffText = redactSecrets(buildFallbackHandoff({ title: sourceTitle, transcript, focus, maxChars: 6_000, preservationAppendix }))
+        handoffText = redactSecrets(stripHandoffPersonaSections(buildFallbackHandoff({ title: sourceTitle, transcript, focus, maxChars: 6_000, preservationAppendix })))
       }
       // 引擎兜底：模型漏写的确定性保留项（规则/用户点名项）补在最前面，防止被字节截断从尾部裁掉。
       const missingPreservation = buildPreservationAppendix(preservation, { existingText: handoffText })
@@ -841,6 +883,7 @@ export function createHandoffHost(deps) {
         ok: true,
         sessionId: result.sessionId,
         title: result.title,
+        ...(result.deferredPrompt === true ? { deferredPrompt: true, draftText: result.draftText } : {}),
         ...(warnings.length > 0 ? { warning: warnings.join('；') } : {}),
       }
     } catch (error) {

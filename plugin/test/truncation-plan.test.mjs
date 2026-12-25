@@ -11,8 +11,7 @@ import {
   planRewindAfterMessage,
   planRetryTurn,
   planTruncation,
-  seqsForStorage,
-} from '../lib/truncation-plan.mjs'
+  seqsForStorage, computeUiHiddenSeqsForPlan, resolveTurnUserSeq } from '../lib/truncation-plan.mjs'
 
 /** @param {Array<{type: string, data?: unknown}>} entries */
 function makeLog(entries) {
@@ -231,11 +230,14 @@ describe('planDeleteTurn（删除整轮）', () => {
     assert.equal(isLastRealUserMessage(events, surface, 4), true)
   })
 
-  it('非用户消息、宿主注入、节点 0、已遮蔽目标均结构化拒绝', () => {
+  it('助手回复归位所属轮提问，其它非提问/非回复类型、宿主注入、节点 0、已遮蔽目标均结构化拒绝', () => {
     const { events, surface } = turnLog()
     const assistantTarget = planDeleteTurn(events, surface, 2)
-    assert.equal(assistantTarget.ok, false)
-    assert.equal(assistantTarget.error.code, 'UNSUPPORTED_TARGET')
+    assert.equal(assistantTarget.ok, true)
+    assert.deepEqual(assistantTarget.shadowedSeqs, [1, 2, 3, 4], '从助手回复点删除整轮应包含所属轮用户提问与全部助手回复')
+    const toolResultOnly = planDeleteTurn(events, surface, 3)
+    assert.equal(toolResultOnly.ok, false)
+    assert.equal(toolResultOnly.error.code, 'UNSUPPORTED_TARGET')
     const injected = makeLog([
       { type: 'system/message', data: {} },
       { type: 'user/message', data: { source: { kind: 'runtime-context' }, content: [{ type: 'text', text: '注入' }] } },
@@ -379,5 +381,46 @@ describe('planRetryTurn', () => {
     assert.equal(nonReal.error.code, 'TARGET_NOT_REAL_USER_MESSAGE')
     const assistant = planRetryTurn(events, [0, 1, 2], 2)
     assert.equal(assistant.ok, false)
+  })
+})
+
+
+describe('删除整轮含 AI 内容、报错生命周期与助手目标解析', () => {
+  const events = [
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'step/start', data: { turn: 1, step: 1 } },
+    { seq: 3, type: 'user/message', data: { source: { kind: 'user' } } },
+    { seq: 4, type: 'assistant/message', data: { turn: 1, step: 1, message: { content: [] } } },
+    { seq: 5, type: 'step/end', data: { turn: 1, step: 1 } },
+    { seq: 6, type: 'turn/end', data: { turn: 1 } },
+    { seq: 7, type: 'turn/start', data: { turn: 2 } },
+    { seq: 8, type: 'step/start', data: { turn: 2, step: 1 } },
+    { seq: 9, type: 'user/message', data: { source: { kind: 'user' } } },
+    { seq: 10, type: 'user/message', data: { source: { kind: 'time-context' } } },
+    { seq: 11, type: 'assistant/attempt', data: { turn: 2, step: 1 } },
+    { seq: 12, type: 'step/end', data: { turn: 2, step: 1 } },
+    { seq: 13, type: 'turn/end', data: { turn: 2, reason: { kind: 'error' } } },
+    { seq: 14, type: 'turn/start', data: { turn: 3 } },
+    { seq: 15, type: 'step/start', data: { turn: 3, step: 1 } },
+    { seq: 16, type: 'user/message', data: { source: { kind: 'user' } } },
+    { seq: 17, type: 'assistant/message', data: { turn: 3, step: 1, message: { content: [] } } },
+  ]
+  const surface = [3, 4, 9, 10, 16, 17]
+
+  it('删除失败空轮：UI 精确隐藏集合包含 turn/start、assistant/attempt、turn/end 报错生命周期，且不包含前后轮 seq', () => {
+    const plan = planDeleteTurn(events, surface, 9)
+    assert.equal(plan.ok, true)
+    assert.deepEqual(plan.shadowedSeqs, [9, 10])
+    const uiSeqs = computeUiHiddenSeqsForPlan(events, plan, 'delete-turn', surface)
+    assert.ok(!uiSeqs.includes(999))
+    for (const expected of [7, 9, 10, 11, 13]) assert.ok(uiSeqs.includes(expected), '应隐藏 ' + expected)
+    for (const untouched of [1, 3, 4, 14, 16, 17]) assert.ok(!uiSeqs.includes(untouched), '不应误伤相邻轮 ' + untouched)
+  })
+
+  it('在助手回复 seq 上点删除整轮：自动定位所属轮用户提问并把整轮 AI 回答一并纳入删除', () => {
+    assert.equal(resolveTurnUserSeq(events, surface, 17), 16)
+    const plan = planDeleteTurn(events, surface, 17)
+    assert.equal(plan.ok, true)
+    assert.deepEqual(plan.shadowedSeqs, [16, 17], '包含用户提问与 AI 回答')
   })
 })

@@ -86,3 +86,21 @@ describe('planUndoReplay 独立回归', () => {
     assert.equal(mismatch.events.some(event => event.type === 'tool/result'), false)
   })
 })
+
+
+describe('undo 人设隔离', () => {
+it('undo 重放跳过归档中的 system/message 与 developer/message，避免旧 preset persona 混入当前会话', () => {
+  const archived = [
+    { type: 'system/message', seq: 1, data: { message: { id: 's1', role: 'system', content: [{ type: 'text', text: 'You are preset A persona' }], source: { kind: 'system-prompt' } } } },
+    user(2, '真实用户问题'),
+    { type: 'developer/message', seq: 3, data: { message: { id: 'd3', role: 'developer', content: [{ type: 'text', text: 'dev' }], source: { kind: 'system-prompt' } } } },
+  ]
+  const plan = planUndoReplay([{ type: 'turn/start', data: { turn: 5 } }], archived)
+  assert.equal(plan.ok, true)
+  const types = plan.events.map(e => e.type)
+  assert.ok(!types.includes('system/message'))
+  assert.ok(!types.includes('developer/message'))
+  assert.ok(plan.events.some(e => e.type === 'user/message'))
+  assert.ok(plan.skipped >= 2)
+})
+})

@@ -5,6 +5,7 @@
 //   助手文本；跳过宿主注入、插件标记、忽略记录与工具流水）。
 // - 生成 /handoff 规范的摘要提示词；模型不可用时生成最近对话节选（降级）。
 // - 脱敏、按 UTF-8 字节上限截断、拼装新会话首条消息与默认标题。
+import { stripHandoffPersonaSections } from './preservation.mjs'
 
 /** 交接摘要输入上限（字符，按码点）。 */
 export const HANDOFF_MAX_INPUT_CHARS = 60_000
@@ -42,17 +43,30 @@ export function tailChars(text, maxChars) {
 }
 
 /**
+ * 截断提示后缀：写明上限字节数，给出可追溯的来源会话 ID（调用方有则写，没有就退化为不含 ID 的版本）。
+ * @param {number} maxBytes - 实际生效的字节上限。
+ * @param {unknown} sourceSessionId - 来源会话 ID（可空）。
+ * @returns {string} 提示后缀（以两个换行开头）。
+ */
+function truncationMarker(maxBytes, sourceSessionId) {
+  const id = typeof sourceSessionId === 'string' ? sourceSessionId.trim() : ''
+  if (id !== '') return `\n\n（交接正文超过 ${maxBytes} 字节上限，已截断；原文见来源会话 ${id}）`
+  return `\n\n（交接正文超过 ${maxBytes} 字节上限，已截断）`
+}
+
+/**
  * 按 UTF-8 字节上限截断文本；超出时追加提示后缀。超长时尽量保留完整码点。
  * @param {unknown} text - 文本。
  * @param {number} maxBytes - 字节上限（正整数）。
+ * @param {{ sourceSessionId?: string }} [options] - 来源会话 ID（写进截断提示，便于回到原文）。
  * @returns {{ text: string, truncated: boolean }} 截断结果。
  */
-export function clampUtf8Bytes(text, maxBytes) {
+export function clampUtf8Bytes(text, maxBytes, options = {}) {
   const source = String(text ?? '')
   const encoder = new TextEncoder()
   const limit = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.trunc(maxBytes) : HANDOFF_DEFAULT_MAX_BYTES
   if (encoder.encode(source).length <= limit) return { text: source, truncated: false }
-  const marker = '\n\n（内容超长，已截断）'
+  const marker = truncationMarker(limit, options?.sourceSessionId)
   const markerBytes = encoder.encode(marker).length
   const canMark = limit > markerBytes
   const budget = canMark ? limit - markerBytes : limit
@@ -242,7 +256,7 @@ export function buildHandoffSourceMaterial(events, {
     if (event.surfaceOp !== undefined && event.surfaceOp !== 'append') continue
     const kind = String(event.data?.source?.kind || '')
     if (kind.includes('compact')) {
-      const text = userTextOf(event)
+      const text = stripHandoffPersonaSections(userTextOf(event))
       if (text !== '') summaries.push(text)
       continue
     }
@@ -278,6 +292,7 @@ export function buildHandoffBasePrompt({ title, transcript, priorSummaries, firs
     '',
     '规则：',
     '- 只写材料里出现的事实、决定与未决点，不编造；总长保持紧凑，不超过 4500 字符。',
+    '- 只写任务事实与进度，不要编写或沿用任何 agent 预设人设/persona（新会话的人设由它自己的 agent 预设决定）。',
     '- 「目标」写用户最初的整体目标与仍有效的约束；「下一步」只写基于当前进度的客观待办（具体下一段用户任务由外层单独附加，不要编造或猜测用户的下一条指令）。',
     '- 若给了「此前压缩摘要」或「近期进度摘要参考」，融合其中仍然有效的信息而不是照抄。',
     '- 工具调用与排障过程只写结论，不抄原始输出；已落盘到文件、文档或提交的细节只写路径/引用。',
@@ -390,7 +405,11 @@ export function composeHandoffFirstMessage(input) {
   }
   if (task !== '') parts.push(`## 下一步任务\n\n${task}`)
   const composed = redactSecrets(parts.join('\n\n'))
-  return clampUtf8Bytes(composed, Number.isFinite(input?.maxBytes) ? input.maxBytes : HANDOFF_DEFAULT_MAX_BYTES)
+  return clampUtf8Bytes(
+    composed,
+    Number.isFinite(input?.maxBytes) ? input.maxBytes : HANDOFF_DEFAULT_MAX_BYTES,
+    { sourceSessionId },
+  )
 }
 
 /**

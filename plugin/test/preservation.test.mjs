@@ -10,8 +10,7 @@ import {
   extractProtectedSections,
   hasExplicitKeepMarker,
   trimToolMessagesForSummarization,
-  trimToolText,
-} from '../lib/preservation.mjs'
+  trimToolText, stripAgentPresetSections, stripHandoffPersonaSections } from '../lib/preservation.mjs'
 
 describe('preservation（确定性保留）', () => {
   it('hasExplicitKeepMarker 只识别行首显式「必须保留：/MUST KEEP:」标记（支持中英文冒号、空白与列表符号）', () => {
@@ -402,5 +401,67 @@ describe('preservation（确定性保留）', () => {
     assert.match(extracted.agentRules, /keep after nested fence marker/u)
     assert.match(extracted.agentRules, /deploy rule after code block/u)
     assert.equal(extracted.agentRules.includes('Evidence Index'), false)
+  })
+})
+
+
+describe('stripAgentPresetSections', () => {
+  it('整节剥掉 Agent Preset 标题与正文（含代码围栏里的 # 行不误判），保留用户规则与进度节', () => {
+    const src = [
+      '## Agent Preset & Working Rules (verbatim)',
+      '',
+      '你是「A 预设」人设，要遵守旧角色',
+      '```',
+      '# 代码里的井号不是标题',
+      '```',
+      '## User-Pinned Must-Keep Items (verbatim)',
+      '',
+      '- 必须保留：上线前先跑回归',
+      '',
+      '## 目标',
+      '完成新任务',
+    ].join('\n')
+    const out = stripAgentPresetSections(src)
+    assert.ok(!out.includes('Agent Preset'))
+    assert.ok(!out.includes('A 预设'))
+    assert.ok(!out.includes('代码里的井号'))
+    assert.ok(out.includes('User-Pinned Must-Keep Items'))
+    assert.ok(out.includes('上线前先跑回归'))
+    assert.ok(out.includes('## 目标') && out.includes('完成新任务'))
+  })
+})
+
+
+describe('stripHandoffPersonaSections（交接全量去旧人设）', () => {
+  it('剥掉 Agent Preset / Standing Instructions / Persona / 人设 节和系统替换提示句，保留 Must-Keep 与任务约束', () => {
+    const src = [
+      '## Standing Instructions & Persona',
+      '永远扮演严格的代码审查官',
+      '',
+      '## Persona',
+      'You are a pragmatic senior engineering agent',
+      '',
+      '## 人设',
+      '冷酷无情',
+      '',
+      'The following replaces the earlier instructions from deployment:persona-prefix.',
+      'The earlier instructions from director:card no longer apply.',
+      '',
+      '## User-Pinned Must-Keep Items (verbatim)',
+      '- 必须保留：上线前跑回归',
+      '',
+      '## 约束与偏好',
+      '用简体中文回复',
+    ].join('\n')
+    const out = stripHandoffPersonaSections(src)
+    assert.ok(!out.includes('Standing Instructions'))
+    assert.ok(!out.includes('严格的代码审查官'))
+    assert.ok(!out.includes('Persona'))
+    assert.ok(!out.includes('pragmatic senior'))
+    assert.ok(!out.includes('冷酷无情'))
+    assert.ok(!out.includes('no longer apply'))
+    assert.ok(!out.includes('replaces the earlier instructions'))
+    assert.ok(out.includes('上线前跑回归'))
+    assert.ok(out.includes('用简体中文回复'))
   })
 })

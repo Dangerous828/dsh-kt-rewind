@@ -7,7 +7,7 @@
 // markerSeq 为标记事件自身 seq。
 
 import { z } from 'zod'
-import { HANDOFF_RECORD_TYPE, PROJECTION_KEY } from './constants.mjs'
+import { HANDOFF_RECORD_TYPE, HIDE_RANGE_RECORD_TYPE, PROJECTION_KEY } from './constants.mjs'
 import { isCompactMarkerEvent, isRewindMarkerEvent } from './truncation-plan.mjs'
 
 /** 单条隐藏区间。 */
@@ -15,6 +15,7 @@ export const hiddenRangeSchema = z.object({
   startSeq: z.number().int().nonnegative(),
   endSeq: z.number().int().nonnegative(),
   markerSeq: z.number().int().nonnegative(),
+  seqs: z.array(z.number().int().nonnegative()).optional(),
 })
 
 /** 交接自动打开提示（由 plugin:kt-rewind/handoff 仅日志记录折叠而来）。 */
@@ -36,6 +37,30 @@ export const ktRewindProjectionSchema = z.object({
 /** @typedef {{version: 1, hidden: Array<{startSeq: number, endSeq: number, markerSeq: number}>, handoff?: {to: string, title: string, seq: number, time: number, open: boolean}}} KtRewindProjectionState */
 
 /**
+ * 把一条 hidden 区间并入列表：同一 markerSeq 的标记区间与 hide-range 记录合并，
+ * 而不是后者顶掉前者（seqs 取并集，区间取并，旧日志里没有 seqs 的一侧不新增该字段）。
+ * @param {Array<{startSeq: number, endSeq: number, markerSeq: number, seqs?: number[]}>} ranges - 现有区间。
+ * @param {{startSeq: number, endSeq: number, markerSeq: number, seqs?: number[]}} incoming - 新区间。
+ * @returns {Array<{startSeq: number, endSeq: number, markerSeq: number, seqs?: number[]}>} 合并后的区间列表。
+ */
+function mergeHiddenRange(ranges, incoming) {
+  const index = ranges.findIndex(range => range.markerSeq === incoming.markerSeq)
+  if (index === -1) return [...ranges, incoming]
+  const previous = ranges[index]
+  /** @type {{startSeq: number, endSeq: number, markerSeq: number, seqs?: number[]}} */
+  const merged = {
+    startSeq: Math.min(previous.startSeq, incoming.startSeq),
+    endSeq: Math.max(previous.endSeq, incoming.endSeq),
+    markerSeq: incoming.markerSeq,
+  }
+  if (Array.isArray(previous.seqs) || Array.isArray(incoming.seqs)) {
+    const union = new Set([...(previous.seqs ?? []), ...(incoming.seqs ?? [])])
+    merged.seqs = [...union].sort((a, b) => a - b)
+  }
+  return ranges.map((range, position) => (position === index ? merged : range))
+}
+
+/**
  * 初始状态（空日志）。
  * @returns {KtRewindProjectionState} 初始状态。
  */
@@ -50,6 +75,15 @@ export function initKtRewindProjection() {
  * @returns {KtRewindProjectionState} 下一状态（无关事件为同一引用）。
  */
 export function applyKtRewindProjection(state, event) {
+  if (event?.ignorable === true && event.type === HIDE_RANGE_RECORD_TYPE) {
+    const data = event.data
+    if (data === null || typeof data !== 'object'
+      || !Number.isInteger(data.startSeq) || !Number.isInteger(data.endSeq)
+      || !Array.isArray(data.seqs)) return state
+    const seqs = [...new Set(data.seqs.filter(s => Number.isInteger(s) && s >= 0))].sort((a, b) => a - b)
+    const markerSeq = Number.isInteger(data.markerSeq) ? data.markerSeq : event.seq
+    return { ...state, version: 1, hidden: mergeHiddenRange(state.hidden, { startSeq: data.startSeq, endSeq: data.endSeq, markerSeq, seqs }) }
+  }
   if (event?.ignorable === true && event.type === HANDOFF_RECORD_TYPE) {
     const data = event.data
     if (data === null || typeof data !== 'object'
@@ -72,7 +106,7 @@ export function applyKtRewindProjection(state, event) {
   return {
     ...state,
     version: 1,
-    hidden: [...state.hidden, { startSeq: op.startSeq, endSeq: op.endSeq, markerSeq: event.seq }],
+    hidden: mergeHiddenRange(state.hidden, { startSeq: op.startSeq, endSeq: op.endSeq, markerSeq: event.seq }),
   }
 }
 

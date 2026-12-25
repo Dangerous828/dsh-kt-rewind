@@ -168,13 +168,21 @@ describe('真实组装集成：kt-rewind M1 宿主核心', () => {
     assert.equal(blob.events.length, 5)
     assert.equal(blob.events.some(event => event.seq === beforeSurface[0]), false)
 
-    // 真实投影注册表：key kt-rewind 形状 {version:1, hidden:[...]}。
+    // 真实投影注册表：key kt-rewind 形状 {version:1, hidden:[{startSeq,endSeq,markerSeq,seqs}]}；
+    // 回退的 hide-range 记录与标记区间按 markerSeq 合并成一条，seqs 带该回合的非 surface 生命周期事件。
     await settle()
     const snapshot = app.root.sessionProjections.snapshot(app.session)
-    assert.deepEqual(snapshot.values['kt-rewind'], {
-      version: 1,
-      hidden: [{ startSeq: t2.userEvent.seq, endSeq: beforeSurface[beforeSurface.length - 1], markerSeq: marker.seq }],
-    })
+    assert.equal(snapshot.values['kt-rewind'].version, 1)
+    const hiddenRanges = snapshot.values['kt-rewind'].hidden
+    assert.equal(hiddenRanges.length, 1, '标记区间与 hide-range 记录合并为一条')
+    assert.deepEqual(
+      { startSeq: hiddenRanges[0].startSeq, endSeq: hiddenRanges[0].endSeq, markerSeq: hiddenRanges[0].markerSeq },
+      { startSeq: t2.userEvent.seq, endSeq: beforeSurface[beforeSurface.length - 1], markerSeq: marker.seq },
+    )
+    assert.ok(Array.isArray(hiddenRanges[0].seqs), 'hide-range 记录带 seqs')
+    for (const turnEndSeq of beforeEvents.filter(event => event.type === 'turn/end' && event.seq >= t2.userEvent.seq).map(event => event.seq)) {
+      assert.ok(hiddenRanges[0].seqs.includes(turnEndSeq), `seqs 包含回合收尾 seq ${turnEndSeq}`)
+    }
 
     // 回退后可继续追加新消息。
     runTurn(app.session, { turn: 4, userText: '回退后新消息', assistantText: '新回复' })

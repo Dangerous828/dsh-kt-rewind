@@ -795,3 +795,30 @@ test('contextGuardConnectedAutoHideKey 只收集未关闭的 connected 服务器
   assert.equal(core.contextGuardConnectedAutoHideKey([s1, s2], core.contextGuardDismissStatus({}, 'magpie', 'connected')), 'concat')
   assert.equal(core.contextGuardConnectedAutoHideKey([], {}), '')
 })
+
+test('回退标记同样把区间抬到 markerSeq - 1，兜底历史会话残留卡片', () => {
+  // 与 buildMarkerState 产出的节点 data 同形：{ seq, startSeq, endSeq, text }。
+  const nodes = [{ key: 'a', anchorSeq: 10 }, { key: 'b', anchorSeq: 20 }, { key: 'm', anchorSeq: 25, data: { seq: 25, startSeq: 15, endSeq: 20, text: '此前的对话已在此处回退' } }]
+  const ranges = [{ startSeq: 15, endSeq: 20, markerSeq: 25 }]
+  assert.deepEqual(core.computeEffectiveUiRanges(nodes, ranges), [{ startSeq: 15, endSeq: 24, markerSeq: 25 }])
+})
+
+test('computeEffectiveUiRanges 按回合号隐藏删除整轮的无 anchorSeq 过程卡，排除 marker 自身与同轮保留消息', () => {
+  const loc = (n) => ({ kind: 'step', turn: { turn: n, step: 1 } })
+  const nodes = [
+    { key: 't21-ai', anchorSeq: 1502, location: loc(21) },
+    { key: 't22-kept', anchorSeq: 1505, location: loc(22) },
+    { key: 't22-user', anchorSeq: 1512, location: loc(22) },
+    // 没有 anchorSeq 的失败过程卡：只能靠回合号兜底。
+    { key: 't22-fail-no-anchor', location: loc(22) },
+    { key: 't22-err', anchorSeq: 1519, location: loc(22) },
+    { key: 'marker', anchorSeq: 1521, location: loc(22), data: { seq: 1521, startSeq: 1512, endSeq: 1514, text: '此处的一轮对话（含提问、助手回复与工具过程）已被删除，不再进入当前上下文。' } },
+    { key: 't23-user', anchorSeq: 1527, location: loc(23) },
+  ]
+  const uiRanges = core.computeEffectiveUiRanges(nodes, [{ startSeq: 1512, endSeq: 1514, markerSeq: 1521 }])
+  assert.equal(uiRanges[0].turn, 22)
+  assert.equal(uiRanges[0].endSeq, 1520, '删除整轮同样抬到 markerSeq - 1')
+  const keys = core.computeHiddenNodeKeys(nodes, uiRanges)
+  for (const k of ['t22-user', 't22-fail-no-anchor', 't22-err']) assert.ok(keys.includes(k), k)
+  for (const k of ['t21-ai', 't22-kept', 'marker', 't23-user']) assert.ok(!keys.includes(k), '不应隐藏 ' + k)
+})

@@ -64,11 +64,13 @@
       var endSeq = item.endSeq
       if (!isFiniteNumber(startSeq) || !isFiniteNumber(endSeq)) continue
       if (endSeq < startSeq) continue
-      out.push({
+      var entry = {
         startSeq: startSeq,
         endSeq: endSeq,
         markerSeq: isFiniteNumber(item.markerSeq) ? item.markerSeq : undefined,
-      })
+      }
+      if (Array.isArray(item.seqs)) entry.seqs = item.seqs.filter(isFiniteNumber)
+      out.push(entry)
     }
     out.sort(function (a, b) {
       return a.startSeq - b.startSeq || a.endSeq - b.endSeq
@@ -81,6 +83,7 @@
     if (!Array.isArray(ranges) || !isFiniteNumber(seq)) return false
     for (var i = 0; i < ranges.length; i++) {
       var range = ranges[i]
+      if (Array.isArray(range.seqs) && range.seqs.indexOf(seq) !== -1) return true
       if (seq >= range.startSeq && seq <= range.endSeq) return true
     }
     return false
@@ -103,6 +106,15 @@
    * 从 useChat 快照节点（ChatConversationViewNode[]）挑出应隐藏的节点 key。
    * anchorSeq 落在任一 hidden 区间内即隐藏；分隔条节点只在被后来的回退覆盖（其 seq 落在新区间）时隐藏。
    */
+  function turnOfViewNode(node) {
+    if (!node || !node.location || typeof node.location !== 'object') return undefined
+    var loc = node.location
+    if (loc.kind === 'step' && loc.turn && typeof loc.turn === 'object' && isFiniteNumber(loc.turn.turn)) return loc.turn.turn
+    if (loc.kind === 'turn' && loc.turn && typeof loc.turn === 'object' && isFiniteNumber(loc.turn.turn)) return loc.turn.turn
+    if (isFiniteNumber(loc.turn)) return loc.turn
+    return undefined
+  }
+
   function computeHiddenNodeKeys(nodes, ranges) {
     if (!Array.isArray(nodes) || !Array.isArray(ranges) || ranges.length === 0) return []
     var keys = []
@@ -110,13 +122,152 @@
     for (var i = 0; i < nodes.length; i++) {
       var node = nodes[i]
       if (!node || typeof node.key !== 'string') continue
-      if (!isFiniteNumber(node.anchorSeq)) continue
-      if (!isSeqHidden(ranges, node.anchorSeq)) continue
+      // 部分过程卡（失败提示、回合尾部）没有 anchorSeq，只能靠回合号兜底，
+      // 不能因为缺 anchorSeq 就直接跳过，否则回退后它们会残留在界面上。
+      var hasAnchor = isFiniteNumber(node.anchorSeq)
+      var hit = hasAnchor && isSeqHidden(ranges, node.anchorSeq)
+      if (!hit) {
+        var nodeTurn = turnOfViewNode(node)
+        if (nodeTurn !== undefined) {
+          for (var r = 0; r < ranges.length; r++) {
+            var range = ranges[r]
+            if (!isFiniteNumber(range.turn)) continue
+            if (range.turn !== nodeTurn) continue
+            // 我们自己的分隔条 marker 不因回合匹配而被隐藏
+            if (hasAnchor && node.anchorSeq === range.markerSeq) continue
+            // 「回退到此」保留选中的消息，只移除其后的内容；同轮里 seq 早于移除起点的节点必须留下
+            // （本区间抬高的 endSeq 已把它们排除在外，回合兜底不能反过来吞掉它们）。
+            if (hasAnchor && node.anchorSeq < range.startSeq) continue
+            hit = true
+            break
+          }
+        }
+      }
+      if (!hit) continue
       if (seen[node.key] === true) continue
       seen[node.key] = true
       keys.push(node.key)
     }
     return keys
+  }
+
+  /**
+   * 挑出「整轮节点都已被隐藏」的轮号。
+   *
+   * DSH 把一个 step run 的工具过程包在 ChatGroupSeat 里（宿主
+   * dsh-client-ui-chat/src/client/chat/ChatGroupSeat.tsx:195-196）：容器根只有
+   * data-chat-group-key / data-chat-anchor-key / data-chat-turn，没有 data-chat-node-key，
+   * 组头文案（ProcessGroupHeader）来自宿主分组状态。所以成员行全 display:none 后，
+   * 「执行了命令，已读取图片」这类旧汇总仍留在流里；整轮被移除时必须按轮号连容器一起隐藏。
+   *
+   * 判定口径：该轮解析得出的每个节点都已不可见。部分隐藏（如「回退到此」保留同轮
+   * 选中消息）的轮次不能收进来，否则按轮号隐藏会连累保留的消息。
+   * 我们自己的回退/重试分隔条（MARKER_KIND）被设计成保持可见，不参与判定。
+   *
+   * 「已不可见」有两种来源：节点 key 在 hiddenKeys 里；或者节点用合成 anchorSeq
+   * （宿主 CHAT_SYNTHETIC_SEQ_OFFSETS 的负偏移，如 turn-process 控制行的
+   * controlAnchorSeq - 0.1）落在隐藏区间起点之前不足 1 个 seq 的位置——这类行跟着所属
+   * 事件走，事件被隐藏时行也不会出现。
+   *
+   * @param {ReadonlyArray<object>} nodes - useChat 快照节点。
+   * @param {ReadonlyArray<string>} hiddenKeys - computeHiddenNodeKeys 的结果。
+   * @param {ReadonlyArray<object>} [ranges] - 生效后的隐藏区间（computeEffectiveUiRanges 的结果）。
+   * @returns {Set<number>} 整轮隐藏的轮号集合（无命中返回空集合）。
+   */
+  function computeFullyHiddenTurns(nodes, hiddenKeys, ranges) {
+    var turns = new Set()
+    if (!Array.isArray(nodes) || nodes.length === 0) return turns
+    var hidden = Object.create(null)
+    if (Array.isArray(hiddenKeys)) {
+      for (var k = 0; k < hiddenKeys.length; k++) hidden[hiddenKeys[k]] = true
+    }
+    var starts = []
+    if (Array.isArray(ranges)) {
+      for (var r = 0; r < ranges.length; r++) {
+        if (ranges[r] && isFiniteNumber(ranges[r].startSeq)) starts.push(ranges[r].startSeq)
+      }
+    }
+    function nodeHidden(node) {
+      if (hidden[node.key] === true) return true
+      if (starts.length === 0 || !isFiniteNumber(node.anchorSeq)) return false
+      for (var s = 0; s < starts.length; s++) {
+        if (node.anchorSeq < starts[s] && starts[s] - node.anchorSeq < 1) return true
+      }
+      return false
+    }
+    // every[turn]：该轮每个节点都已被隐藏（出现任一未隐藏节点即置 false）
+    var every = Object.create(null)
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i]
+      if (!node || typeof node.key !== 'string') continue
+      if (node.kind === MARKER_KIND) continue
+      var nodeTurn = turnOfViewNode(node)
+      if (!isFiniteNumber(nodeTurn)) continue
+      if (nodeHidden(node)) {
+        if (every[nodeTurn] === undefined) every[nodeTurn] = true
+      } else {
+        every[nodeTurn] = false
+      }
+    }
+    for (var turn in every) {
+      if (every[turn] === true) turns.add(Number(turn))
+    }
+    return turns
+  }
+
+  function markerNodeText(node) {
+    if (!node || typeof node !== 'object') return ''
+    var d = node.data && typeof node.data === 'object' ? node.data : null
+    // 生产形状：buildMarkerState 把文案放进 data.text，buildViewNode 原样挂到节点上（不 reshape），
+    // 分隔条渲染器读的也是它。其余形状只作兼容旧快照/测试夹具的兜底。
+    if (d && typeof d.text === 'string' && d.text !== '') return d.text
+    var blocks = (d && Array.isArray(d.content) && d.content)
+      || (d && d.message && Array.isArray(d.message.content) && d.message.content)
+      || (Array.isArray(node.content) ? node.content : null)
+    if (Array.isArray(blocks)) return blocks.map(function (b) { return (b && b.text) || '' }).join(' ')
+    if (typeof node.text === 'string') return node.text
+    return ''
+  }
+
+  /**
+   * 为「删除整轮」标记补充所属回合号与完整日志区间（覆盖 turn/start 到 turn/end 之间所有卡片），
+   * 纯客户端渲染层计算，HMR 立即生效，不依赖 sessionProjections apply 换代缓存。
+   */
+  function computeEffectiveUiRanges(nodes, ranges) {
+    if (!Array.isArray(ranges)) return []
+    var list = Array.isArray(nodes) ? nodes.filter(function (n) { return n && isFiniteNumber(n.anchorSeq) }) : []
+    return ranges.map(function (range) {
+      var base = { startSeq: range.startSeq, endSeq: range.endSeq, markerSeq: range.markerSeq }
+      if (Array.isArray(range.seqs)) base.seqs = range.seqs
+      if (!isFiniteNumber(range.markerSeq)) return base
+      var markerNode = null
+      var anchorNode = null
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].anchorSeq === range.markerSeq) markerNode = list[i]
+        if (list[i].anchorSeq === range.startSeq) anchorNode = list[i]
+      }
+      if (!markerNode) return base
+      var txt = markerNodeText(markerNode)
+      // 删除整轮 / 删除单条 / 回退 / 重试 四种标记都发生在「标记之前的内容不再属于上下文」的位置上：
+      // 抬到 markerSeq - 1 是历史会话（日志里没有 hide-range 记录）的兜底，
+      // 否则只靠 projection 的精确区间会漏掉挂在 turn/attempt seq 上的报错卡与过程卡。
+      var extendsBackstop = txt.indexOf('此处的一轮对话') === 0
+        || txt.indexOf('此前的对话已在此处回退') === 0
+        || txt.indexOf('本轮已重试') === 0
+      if (!extendsBackstop) return base
+      base.endSeq = Math.max(base.endSeq, range.markerSeq - 1)
+      var turnNum = turnOfViewNode(anchorNode)
+      if (turnNum === undefined) {
+        for (var j = 0; j < list.length; j++) {
+          if (list[j].anchorSeq >= range.startSeq && list[j].anchorSeq <= range.endSeq) {
+            var t = turnOfViewNode(list[j])
+            if (t !== undefined) { turnNum = t; break }
+          }
+        }
+      }
+      if (turnNum !== undefined) base.turn = turnNum
+      return base
+    })
   }
 
   /** projection.handoff → 规范化提示（无效返回 null）。 */
@@ -200,13 +351,29 @@
       .split('\u0000').join('\uFFFD')
   }
 
-  /** 生成隐藏旧行的样式表文本；空列表返回空串。 */
-  function buildHideCss(keys) {
-    if (!Array.isArray(keys) || keys.length === 0) return ''
+  /**
+   * 生成隐藏旧行的样式表文本；空列表返回空串。
+   * 第二个参数是 computeFullyHiddenTurns 的结果（可选，保持向后兼容）：
+   * 每个整轮隐藏的轮号追加一条 ChatGroupSeat 容器规则，把工具过程分组头一起收起。
+   */
+  function buildHideCss(keys, fullyHiddenTurns) {
     var parts = []
-    for (var i = 0; i < keys.length; i++) {
-      if (typeof keys[i] !== 'string' || keys[i] === '') continue
-      parts.push('[data-chat-node-key="' + escapeCssAttributeValue(keys[i]) + '"]{display:none !important;}')
+    if (Array.isArray(keys)) {
+      for (var i = 0; i < keys.length; i++) {
+        if (typeof keys[i] !== 'string' || keys[i] === '') continue
+        parts.push('[data-chat-node-key="' + escapeCssAttributeValue(keys[i]) + '"]{display:none !important;}')
+      }
+    }
+    var turns = []
+    if (fullyHiddenTurns instanceof Set) {
+      fullyHiddenTurns.forEach(function (turn) { turns.push(turn) })
+    } else if (Array.isArray(fullyHiddenTurns)) {
+      turns = fullyHiddenTurns
+    }
+    turns = turns.filter(function (turn) { return isFiniteNumber(turn) })
+    turns.sort(function (left, right) { return left - right })
+    for (var t = 0; t < turns.length; t++) {
+      parts.push('[data-chat-group-key][data-chat-turn="' + escapeCssAttributeValue(turns[t]) + '"]{display:none !important;}')
     }
     return parts.join('\n')
   }
@@ -1247,6 +1414,29 @@
     return { label: '工具现状', dotKind: 'idle', title: '当前对话未挂载 MCP，点击查看工具现状' }
   }
 
+  /**
+   * 胶囊是否该出现在输入框下方的 dock 行。
+   * 正常态（MCP 全可用、没有待处理的挂载动作）不占位：这一行归 DSH 的上下文环形表，
+   * 胶囊常驻会把 ContextMeter 挤掉、还会改变 composer 高度。只有异常和需要用户收尾的
+   * 状态（挂载失败 / 挂载中 / 本会话收回 MCP 或禁用工具）才显示，保留恢复入口。
+   */
+  function toolStatusPillVisible(data) {
+    if (!data || typeof data !== 'object') return false
+    if (typeof data.mcpErrorCount === 'number' && data.mcpErrorCount > 0) return true
+    const servers = Array.isArray(data.servers) ? data.servers : []
+    for (const row of servers) {
+      if (!row || typeof row !== 'object') continue
+      if (row.mountError) return true
+      if (row.mountedStatus === 'mounting' || row.mountedStatus === 'loading' || row.mountedStatus === 'error') return true
+      if (row.sessionDenied === true) return true
+    }
+    const tools = Array.isArray(data.tools) ? data.tools : []
+    for (const tool of tools) {
+      if (tool && tool.enabled === false) return true
+    }
+    return false
+  }
+
   function toolServerStatusText(row) {
     const r = row || {}
     if (r.mountedStatus === 'mounting' || r.mountedStatus === 'loading') return { text: '挂载中', tone: 'warn' }
@@ -1286,6 +1476,7 @@
     isSeqHidden: isSeqHidden,
     lastVisibleUserSeqOf: lastVisibleUserSeqOf,
     computeHiddenNodeKeys: computeHiddenNodeKeys,
+    computeFullyHiddenTurns: computeFullyHiddenTurns,
     extractHandoffPrompt: extractHandoffPrompt,
     shouldAutoOpenHandoff: shouldAutoOpenHandoff,
     isHandoffBlockedOrigin: isHandoffBlockedOrigin,
@@ -1335,8 +1526,10 @@
     describeAuditEntry: describeAuditEntry,
     formatTokenCount: formatTokenCount,
     filterToolList: filterToolList,
+    computeEffectiveUiRanges: computeEffectiveUiRanges,
     computeOverlayStackBottom: computeOverlayStackBottom,
     toolStatusPillInfo: toolStatusPillInfo,
+    toolStatusPillVisible: toolStatusPillVisible,
     toolServerStatusText: toolServerStatusText,
     contextGuardBannerItems: contextGuardBannerItems,
     contextGuardStatusItems: contextGuardStatusItems,
@@ -1921,13 +2114,28 @@
         }
       }
 
+      function refillDraftWithRetry(rootCtx, sessionId, text) {
+        var attempts = 0
+        function tryOnce() {
+          attempts += 1
+          var res = refillDraft(rootCtx, sessionId, text)
+          if (res.ok || attempts >= 15) {
+            if (!res.ok) showToast('warn', '交接正文未能自动填入输入框，请从会话记录查看')
+            return
+          }
+          setTimeout(tryOnce, 300)
+        }
+        tryOnce()
+      }
+
       // --- 分隔条渲染器（conversation.chat.node keyed 'kt-rewind-marker'）。---
       function RewindMarkerNodeView(props) {
         var data = (props.node && props.node.data) || {}
         var range = isFiniteNumber(data.startSeq) && isFiniteNumber(data.endSeq)
           ? '原消息 #' + data.startSeq + '–#' + data.endSeq
           : undefined
-        var label = typeof data.text === 'string' && data.text.indexOf('本轮已重试') === 0 ? '已重试本轮回答' : (typeof data.text === 'string' && data.text.indexOf('已撤销压缩') === 0 ? '已撤销压缩' : '已回退到此处')
+        var t0 = typeof data.text === 'string' ? data.text : ''
+        var label = t0.indexOf('本轮已重试') === 0 ? '已重试本轮回答' : t0.indexOf('已撤销压缩') === 0 ? '已撤销压缩' : t0.indexOf('此处的一轮对话') === 0 ? '已删除整轮对话' : t0.indexOf('此处的一条消息') === 0 ? '已删除一条消息' : '已回退到此处'
         return createElement('div', {
           role: 'separator',
           'aria-label': label,
@@ -1990,8 +2198,13 @@
         })
         var projection = useProjection(PROJECTION_KEY)
         var ranges = useMemo(function () { return extractHiddenRanges(projection) }, [projection])
-        var hiddenKeys = useMemo(function () { return computeHiddenNodeKeys(nodes, ranges) }, [nodes, ranges])
-        var css = useMemo(function () { return buildHideCss(hiddenKeys) }, [hiddenKeys])
+        var uiRanges = useMemo(function () { return computeEffectiveUiRanges(nodes, ranges) }, [nodes, ranges])
+        var hiddenKeys = useMemo(function () { return computeHiddenNodeKeys(nodes, uiRanges) }, [nodes, uiRanges])
+        var hiddenTurns = useMemo(
+          function () { return computeFullyHiddenTurns(nodes, hiddenKeys, uiRanges) },
+          [nodes, hiddenKeys, uiRanges],
+        )
+        var css = useMemo(function () { return buildHideCss(hiddenKeys, hiddenTurns) }, [hiddenKeys, hiddenTurns])
         var styleRef = useRef(null)
         var support = useDomSupport()
         var handoff = extractHandoffPrompt(projection)
@@ -2228,7 +2441,7 @@
         },
         'delete-turn': {
           title: '删除整轮',
-          desc: '将把这条用户消息以及本轮的助手回复、工具调用与结果从模型可见上下文中移除，后续轮次保留。',
+          desc: '删除本条消息所属整轮（对应用户提问 + 本轮全部 AI 回复、工具过程与报错卡片），后续轮次保留；内容先归档可撤销。',
           confirm: '确认删除整轮',
           danger: true,
         },
@@ -2394,7 +2607,7 @@
         }
 
         var actions = variant === 'assistant'
-          ? [['delete', '删除单条'], ['rewind', '回退到此']]
+          ? [['delete-turn', '删除整轮'], ['delete', '删除单条'], ['rewind', '回退到此']]
           : isLastUserMessage
             ? [['retry-turn', '重试本轮回答'], ['withdraw', '撤回重发'], ['delete-turn', '删除整轮'], ['delete', '删除单条'], ['rewind', '回退到此']]
             : [['retry-turn', '重试本轮回答'], ['delete-turn', '删除整轮'], ['delete', '删除单条'], ['rewind', '回退到此']]
@@ -3016,196 +3229,207 @@
           })
         }
 
-        const info = toolStatusPillInfo(data)
-        const dotColor = info.dotKind === 'error' ? 'var(--kt-r-danger, #d64545)' : info.dotKind === 'active' ? 'var(--kt-r-accent, #4c7ef3)' : 'var(--dsw-alias-label-quaternary, #9aa0a6)'
-        const pillButton = createElement('button', {
-          ref: btnRef,
-          type: 'button',
-          className: 'kt-tool-status-pill',
-          'data-kt-tool-status': '',
-          'aria-haspopup': 'dialog',
-          'aria-expanded': open,
-          'aria-label': info.title,
-          title: info.title,
-          onClick: toggleOpen,
-          style: {
-            boxSizing: 'border-box',
-            borderRadius: 'var(--dsw-radius-sm, 6px)',
-            color: 'var(--dsw-alias-label-tertiary, #8a8f98)',
-            font: 'inherit',
-            fontVariantNumeric: 'tabular-nums',
-            lineHeight: 'inherit',
-            whiteSpace: 'nowrap',
-            background: open ? 'var(--dsw-alias-bg-hover, rgba(127,127,127,0.12))' : 'transparent',
-            border: 'none',
-            alignItems: 'center',
-            gap: '5px',
-            padding: '1px 8px',
-            display: 'inline-flex',
-            cursor: 'pointer',
-          },
-        },
-          createElement('span', { style: { display: 'inline-flex', alignItems: 'center' } }, ktIcon('sliders', 13)),
-          createElement('span', null, info.label),
-          createElement('span', { 'aria-hidden': 'true', style: { width: '6px', height: '6px', borderRadius: '50%', background: dotColor, display: 'inline-block', flex: 'none' } }),
-        )
-
-        if (!open || !pos) return pillButton
-
-        const toneColor = function (tone) {
-          if (tone === 'ok') return 'var(--kt-r-accent, #3aa76d)'
-          if (tone === 'warn') return 'var(--kt-r-warn, #c98a1a)'
-          if (tone === 'danger') return 'var(--kt-r-danger, #d64545)'
-          return 'var(--dsw-alias-label-tertiary, #8a8f98)'
-        }
-
-        const rows = data && Array.isArray(data.servers) ? data.servers : []
-        const listNodes = []
-        rows.forEach(function (row) {
-          const st = toolServerStatusText(row)
-          const modeLabel = row.mode === 'auto' ? '按需' : row.mode === 'keep' ? '全局' : row.mode === 'ask' ? '确认' : row.mode === 'external' ? '外部' : ''
-          const countText = row.activeForSession
-            ? '可用 ' + (row.toolCount || 0) + ' / 共 ' + (row.knownToolCount || row.toolCount || 0) + ' 个工具'
-            : (row.knownToolCount > 0 ? '共 ' + row.knownToolCount + ' 个工具' : '工具清单未加载')
-          const meta = countText + (modeLabel ? ' · ' + modeLabel : '')
-          const actions = []
-          if (row.activeForSession || row.mountedStatus === 'mounting') {
-            actions.push(createElement(KtBtn, {
-              key: 'off', size: 'sm', variant: 'outline', disabled: busyKey !== null,
-              title: '从当前对话收回该 MCP 的工具（可随时恢复）',
-              onClick: function () { runAction(row.serverName, false) },
-            }, busyKey === row.serverName + ':false' ? '处理中…' : '收回'))
-          } else {
-            actions.push(createElement(KtBtn, {
-              key: 'on', size: 'sm', variant: 'ghost', disabled: busyKey !== null,
-              title: '为当前对话开启该 MCP',
-              onClick: function () { runAction(row.serverName, true) },
-            }, busyKey === row.serverName + ':true' ? '处理中…' : '开启'))
-          }
-          listNodes.push(createElement('div', {
-            key: row.serverName,
-            'data-kt-tool-server': row.serverName,
+        // 正常态不占 dock 行（这一行归 ContextMeter），面板打开期间保持渲染。
+        if (!open && !toolStatusPillVisible(data)) return null
+        try {
+          const info = toolStatusPillInfo(data)
+          const dotColor = info.dotKind === 'error' ? 'var(--kt-r-danger, #d64545)' : info.dotKind === 'active' ? 'var(--kt-r-accent, #4c7ef3)' : 'var(--dsw-alias-label-quaternary, #9aa0a6)'
+          const pillButton = createElement('button', {
+            ref: btnRef,
+            type: 'button',
+            className: 'kt-tool-status-pill',
+            'data-kt-tool-status': '',
+            'aria-haspopup': 'dialog',
+            'aria-expanded': open,
+            'aria-label': info.title,
+            title: info.title,
+            onClick: toggleOpen,
             style: {
-              display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px',
-              padding: '8px 0', borderBottom: '1px solid var(--kt-r-border, rgba(127,127,127,0.16))',
+              // 固定单行 22px：与 DSH InputBar.module.css 给 dock 预留的读数行同高，
+              // 出现异常时也不改变 composer 高度。
+              boxSizing: 'border-box',
+              height: '22px',
+              lineHeight: '22px',
+              borderRadius: 'var(--dsw-radius-sm, 6px)',
+              color: 'var(--dsw-alias-label-tertiary, #8a8f98)',
+              font: 'inherit',
+              fontVariantNumeric: 'tabular-nums',
+              whiteSpace: 'nowrap',
+              background: open ? 'var(--dsw-alias-bg-hover, rgba(127,127,127,0.12))' : 'transparent',
+              border: 'none',
+              alignItems: 'center',
+              gap: '5px',
+              padding: '0 8px',
+              display: 'inline-flex',
+              cursor: 'pointer',
             },
           },
-            createElement('div', { style: { minWidth: 0, flex: '1 1 auto' } },
-              createElement('div', { style: { fontWeight: 500, color: 'var(--kt-r-text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-                row.displayName || row.serverName,
-                row.displayName && row.displayName !== row.serverName
-                  ? createElement('span', { style: { fontWeight: 400, color: 'var(--dsw-alias-label-tertiary, #8a8f98)', marginLeft: '6px', fontSize: '11px' } }, row.serverName)
+            createElement('span', { style: { display: 'inline-flex', alignItems: 'center' } }, ktIcon('sliders', 13)),
+            createElement('span', null, info.label),
+            createElement('span', { 'aria-hidden': 'true', style: { width: '6px', height: '6px', borderRadius: '50%', background: dotColor, display: 'inline-block', flex: 'none' } }),
+          )
+
+          if (!open || !pos) return pillButton
+
+          const toneColor = function (tone) {
+            if (tone === 'ok') return 'var(--kt-r-accent, #3aa76d)'
+            if (tone === 'warn') return 'var(--kt-r-warn, #c98a1a)'
+            if (tone === 'danger') return 'var(--kt-r-danger, #d64545)'
+            return 'var(--dsw-alias-label-tertiary, #8a8f98)'
+          }
+
+          const rows = data && Array.isArray(data.servers) ? data.servers : []
+          const listNodes = []
+          rows.forEach(function (row) {
+            const st = toolServerStatusText(row)
+            const modeLabel = row.mode === 'auto' ? '按需' : row.mode === 'keep' ? '全局' : row.mode === 'ask' ? '确认' : row.mode === 'external' ? '外部' : ''
+            const countText = row.activeForSession
+              ? '可用 ' + (row.toolCount || 0) + ' / 共 ' + (row.knownToolCount || row.toolCount || 0) + ' 个工具'
+              : (row.knownToolCount > 0 ? '共 ' + row.knownToolCount + ' 个工具' : '工具清单未加载')
+            const meta = countText + (modeLabel ? ' · ' + modeLabel : '')
+            const actions = []
+            if (row.activeForSession || row.mountedStatus === 'mounting') {
+              actions.push(createElement(KtBtn, {
+                key: 'off', size: 'sm', variant: 'outline', disabled: busyKey !== null,
+                title: '从当前对话收回该 MCP 的工具（可随时恢复）',
+                onClick: function () { runAction(row.serverName, false) },
+              }, busyKey === row.serverName + ':false' ? '处理中…' : '收回'))
+            } else {
+              actions.push(createElement(KtBtn, {
+                key: 'on', size: 'sm', variant: 'ghost', disabled: busyKey !== null,
+                title: '为当前对话开启该 MCP',
+                onClick: function () { runAction(row.serverName, true) },
+              }, busyKey === row.serverName + ':true' ? '处理中…' : '开启'))
+            }
+            listNodes.push(createElement('div', {
+              key: row.serverName,
+              'data-kt-tool-server': row.serverName,
+              style: {
+                display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px',
+                padding: '8px 0', borderBottom: '1px solid var(--kt-r-border, rgba(127,127,127,0.16))',
+              },
+            },
+              createElement('div', { style: { minWidth: 0, flex: '1 1 auto' } },
+                createElement('div', { style: { fontWeight: 500, color: 'var(--kt-r-text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                  row.displayName || row.serverName,
+                  row.displayName && row.displayName !== row.serverName
+                    ? createElement('span', { style: { fontWeight: 400, color: 'var(--dsw-alias-label-tertiary, #8a8f98)', marginLeft: '6px', fontSize: '11px' } }, row.serverName)
+                    : null),
+                createElement('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary, #8a8f98)', marginTop: '2px' } }, meta),
+                row.mountError
+                  ? createElement('div', { style: { fontSize: '11px', color: 'var(--kt-r-danger, #d64545)', marginTop: '2px', wordBreak: 'break-all' } }, String(row.mountError).slice(0, 160))
                   : null),
-              createElement('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary, #8a8f98)', marginTop: '2px' } }, meta),
-              row.mountError
-                ? createElement('div', { style: { fontSize: '11px', color: 'var(--kt-r-danger, #d64545)', marginTop: '2px', wordBreak: 'break-all' } }, String(row.mountError).slice(0, 160))
-                : null),
-            createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flex: 'none' } },
-              createElement('span', { style: { fontSize: '11px', color: toneColor(st.tone) } }, st.text),
-              actions)))
-        })
+              createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flex: 'none' } },
+                createElement('span', { style: { fontSize: '11px', color: toneColor(st.tone) } }, st.text),
+                actions)))
+          })
 
-        const panel = createElement('div', {
-          ref: panelRef,
-          role: 'dialog',
-          'aria-label': '对话工具现状',
-          'data-kt-tool-status-panel': '',
-          style: {
-            position: 'fixed', left: pos.left + 'px', bottom: pos.bottom + 'px', width: '400px', maxWidth: 'calc(100vw - 24px)',
-            maxHeight: 'min(520px, calc(100vh - 120px))', display: 'flex', flexDirection: 'column', zIndex: 1200,
-            background: 'var(--kt-r-bg-card, #232326)', border: '1px solid var(--kt-r-border-strong, rgba(127,127,127,0.3))',
-            borderRadius: '12px', boxShadow: 'var(--kt-r-pop-shadow, 0 10px 30px rgba(0,0,0,0.25))',
-            padding: '12px', color: 'var(--kt-r-text)', fontSize: '12px', lineHeight: '18px',
+          const panel = createElement('div', {
+            ref: panelRef,
+            role: 'dialog',
+            'aria-label': '对话工具现状',
+            'data-kt-tool-status-panel': '',
+            style: {
+              position: 'fixed', left: pos.left + 'px', bottom: pos.bottom + 'px', width: '400px', maxWidth: 'calc(100vw - 24px)',
+              maxHeight: 'min(520px, calc(100vh - 120px))', display: 'flex', flexDirection: 'column', zIndex: 1200,
+              background: 'var(--kt-r-bg-card, #232326)', border: '1px solid var(--kt-r-border-strong, rgba(127,127,127,0.3))',
+              borderRadius: '12px', boxShadow: 'var(--kt-r-pop-shadow, 0 10px 30px rgba(0,0,0,0.25))',
+              padding: '12px', color: 'var(--kt-r-text)', fontSize: '12px', lineHeight: '18px',
+            },
           },
-        },
-          createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
-            createElement('span', { style: { fontWeight: 600 } }, '对话工具现状'),
-            createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '4px' } },
-              createElement('button', {
-                type: 'button', 'aria-label': '刷新工具状态', title: '刷新', onClick: function () {
-                  toolStatusCallOp({ op: 'toolStatusGet' }, sessionId).then(function (out) { if (out.ok && out.data) setData(out.data) })
-                },
-                style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', padding: '3px 5px', borderRadius: '5px', display: 'inline-flex' },
-              }, ktIcon('refresh', 13)),
-              createElement('button', {
-                type: 'button', 'aria-label': '关闭工具现状面板', onClick: function () { setOpen(false) },
-                style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', padding: '3px 5px', borderRadius: '5px', fontSize: '14px', lineHeight: '14px' },
-              }, '×'))),
-          createElement('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary, #8a8f98)', marginTop: '2px' } },
-            data
-              ? ('可见工具 ' + data.totalTools + ' 个 · MCP 可用 ' + data.mcpActiveCount + '/' + data.mcpTotalCount + ' 个 · 收回只影响当前对话')
-              : '正在读取工具状态…'),
-          err
-            ? createElement('div', { role: 'alert', style: { marginTop: '8px', padding: '6px 8px', borderRadius: '7px', background: 'var(--kt-r-danger-bg, rgba(214,69,69,0.12))', color: 'var(--kt-r-danger, #d64545)', fontSize: '11px', display: 'flex', justifyContent: 'space-between', gap: '8px' } },
-                createElement('span', null, err),
-                createElement('button', { type: 'button', onClick: function () { setErr(null) }, style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: '11px' } }, '知道了'))
-            : null,
-          createElement('div', {
-            role: 'tablist', 'aria-label': '工具现状分类',
-            style: { display: 'flex', gap: '4px', marginTop: '10px', padding: '2px', borderRadius: '8px', background: 'var(--kt-r-bg-well, rgba(127,127,127,0.1))' },
-          },
-            [['mcp', 'MCP' + (data ? ' (' + (data.mcpTotalCount || 0) + ')' : '')], ['tools', '工具' + (data ? ' (' + (data.nonMcpToolCount || 0) + ')' : '')]].map(function (pair) {
-              const activeTab = tab === pair[0]
-              return createElement('button', {
-                key: pair[0], type: 'button', role: 'tab', 'aria-selected': activeTab,
-                onClick: function () { setTab(pair[0]) },
-                style: {
-                  flex: '1 1 0', border: 'none', cursor: 'pointer', padding: '4px 8px', borderRadius: '6px', fontSize: '12px', fontWeight: activeTab ? 600 : 400,
-                  background: activeTab ? 'var(--kt-r-bg-card, #232326)' : 'transparent',
-                  color: activeTab ? 'var(--kt-r-text)' : 'var(--dsw-alias-label-tertiary, #8a8f98)',
-                  boxShadow: activeTab ? '0 1px 3px rgba(0,0,0,0.2)' : 'none',
-                },
-              }, pair[1])
-            })),
-          tab === 'mcp'
-            ? createElement('div', { style: { overflowY: 'auto', marginTop: '6px' } },
-                rows.length === 0 ? createElement('div', { style: { color: 'var(--dsw-alias-label-tertiary, #8a8f98)', padding: '14px 0', textAlign: 'center' } }, data ? '当前配置中没有 MCP 服务器' : '加载中…') : listNodes)
-            : createElement('div', { style: { display: 'flex', flexDirection: 'column', marginTop: '8px', minHeight: 0 } },
-                createElement('input', {
-                  type: 'text', value: toolQuery, placeholder: '搜索工具名或描述', 'aria-label': '搜索工具',
-                  onChange: function (ev) { setToolQuery(ev.target.value) },
-                  style: {
-                    boxSizing: 'border-box', width: '100%', padding: '5px 8px', fontSize: '12px', borderRadius: '7px',
-                    border: '1px solid var(--kt-r-border-strong, rgba(127,127,127,0.3))', background: 'var(--kt-r-bg-well, rgba(127,127,127,0.08))',
-                    color: 'var(--kt-r-text)', outline: 'none',
+            createElement('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between' } },
+              createElement('span', { style: { fontWeight: 600 } }, '对话工具现状'),
+              createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '4px' } },
+                createElement('button', {
+                  type: 'button', 'aria-label': '刷新工具状态', title: '刷新', onClick: function () {
+                    toolStatusCallOp({ op: 'toolStatusGet' }, sessionId).then(function (out) { if (out.ok && out.data) setData(out.data) })
                   },
-                }),
-                createElement('div', { style: { overflowY: 'auto', marginTop: '4px' } },
-                  (function () {
-                    const allTools = data && Array.isArray(data.tools) ? data.tools : []
-                    const filtered = filterToolList(allTools, toolQuery)
-                    if (filtered.length === 0) {
-                      return createElement('div', { style: { color: 'var(--dsw-alias-label-tertiary, #8a8f98)', padding: '14px 0', textAlign: 'center' } }, data ? (allTools.length === 0 ? '未获取到工具列表' : '没有匹配的工具') : '加载中…')
-                    }
-                    return filtered.map(function (item) {
-                      const itemKey = 'tool:' + item.name
-                      return createElement('div', {
-                        key: item.name,
-                        'data-kt-tool-item': item.name,
-                        style: {
-                          display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px',
-                          padding: '7px 0', borderBottom: '1px solid var(--kt-r-border, rgba(127,127,127,0.14))',
+                  style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', padding: '3px 5px', borderRadius: '5px', display: 'inline-flex' },
+                }, ktIcon('refresh', 13)),
+                createElement('button', {
+                  type: 'button', 'aria-label': '关闭工具现状面板', onClick: function () { setOpen(false) },
+                  style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', padding: '3px 5px', borderRadius: '5px', fontSize: '14px', lineHeight: '14px' },
+                }, '×'))),
+            createElement('div', { style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary, #8a8f98)', marginTop: '2px' } },
+              data
+                ? ('可见工具 ' + data.totalTools + ' 个 · MCP 可用 ' + data.mcpActiveCount + '/' + data.mcpTotalCount + ' 个 · 收回只影响当前对话')
+                : '正在读取工具状态…'),
+            err
+              ? createElement('div', { role: 'alert', style: { marginTop: '8px', padding: '6px 8px', borderRadius: '7px', background: 'var(--kt-r-danger-bg, rgba(214,69,69,0.12))', color: 'var(--kt-r-danger, #d64545)', fontSize: '11px', display: 'flex', justifyContent: 'space-between', gap: '8px' } },
+                  createElement('span', null, err),
+                  createElement('button', { type: 'button', onClick: function () { setErr(null) }, style: { border: 'none', background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: '11px' } }, '知道了'))
+              : null,
+            createElement('div', {
+              role: 'tablist', 'aria-label': '工具现状分类',
+              style: { display: 'flex', gap: '4px', marginTop: '10px', padding: '2px', borderRadius: '8px', background: 'var(--kt-r-bg-well, rgba(127,127,127,0.1))' },
+            },
+              [['mcp', 'MCP' + (data ? ' (' + (data.mcpTotalCount || 0) + ')' : '')], ['tools', '工具' + (data ? ' (' + (data.nonMcpToolCount || 0) + ')' : '')]].map(function (pair) {
+                const activeTab = tab === pair[0]
+                return createElement('button', {
+                  key: pair[0], type: 'button', role: 'tab', 'aria-selected': activeTab,
+                  onClick: function () { setTab(pair[0]) },
+                  style: {
+                    flex: '1 1 0', border: 'none', cursor: 'pointer', padding: '4px 8px', borderRadius: '6px', fontSize: '12px', fontWeight: activeTab ? 600 : 400,
+                    background: activeTab ? 'var(--kt-r-bg-card, #232326)' : 'transparent',
+                    color: activeTab ? 'var(--kt-r-text)' : 'var(--dsw-alias-label-tertiary, #8a8f98)',
+                    boxShadow: activeTab ? '0 1px 3px rgba(0,0,0,0.2)' : 'none',
+                  },
+                }, pair[1])
+              })),
+            tab === 'mcp'
+              ? createElement('div', { style: { overflowY: 'auto', marginTop: '6px' } },
+                  rows.length === 0 ? createElement('div', { style: { color: 'var(--dsw-alias-label-tertiary, #8a8f98)', padding: '14px 0', textAlign: 'center' } }, data ? '当前配置中没有 MCP 服务器' : '加载中…') : listNodes)
+              : createElement('div', { style: { display: 'flex', flexDirection: 'column', marginTop: '8px', minHeight: 0 } },
+                  createElement('input', {
+                    type: 'text', value: toolQuery, placeholder: '搜索工具名或描述', 'aria-label': '搜索工具',
+                    onChange: function (ev) { setToolQuery(ev.target.value) },
+                    style: {
+                      boxSizing: 'border-box', width: '100%', padding: '5px 8px', fontSize: '12px', borderRadius: '7px',
+                      border: '1px solid var(--kt-r-border-strong, rgba(127,127,127,0.3))', background: 'var(--kt-r-bg-well, rgba(127,127,127,0.08))',
+                      color: 'var(--kt-r-text)', outline: 'none',
+                    },
+                  }),
+                  createElement('div', { style: { overflowY: 'auto', marginTop: '4px' } },
+                    (function () {
+                      const allTools = data && Array.isArray(data.tools) ? data.tools : []
+                      const filtered = filterToolList(allTools, toolQuery)
+                      if (filtered.length === 0) {
+                        return createElement('div', { style: { color: 'var(--dsw-alias-label-tertiary, #8a8f98)', padding: '14px 0', textAlign: 'center' } }, data ? (allTools.length === 0 ? '未获取到工具列表' : '没有匹配的工具') : '加载中…')
+                      }
+                      return filtered.map(function (item) {
+                        const itemKey = 'tool:' + item.name
+                        return createElement('div', {
+                          key: item.name,
+                          'data-kt-tool-item': item.name,
+                          style: {
+                            display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px',
+                            padding: '7px 0', borderBottom: '1px solid var(--kt-r-border, rgba(127,127,127,0.14))',
+                          },
                         },
-                      },
-                        createElement('div', { style: { minWidth: 0, flex: '1 1 auto' } },
-                          createElement('div', { style: { fontWeight: 500, fontSize: '12px', color: item.enabled ? 'var(--kt-r-text)' : 'var(--dsw-alias-label-tertiary, #8a8f98)' } }, item.name),
-                          item.description ? createElement('div', {
-                            style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary, #8a8f98)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '255px' },
-                            title: item.description,
-                          }, item.description) : null),
-                        createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flex: 'none' } },
-                          createElement('span', { style: { fontSize: '11px', color: item.enabled ? toneColor('ok') : toneColor('muted') } }, item.enabled ? '可用' : '已禁用'),
-                          createElement(KtBtn, {
-                            size: 'sm', variant: item.enabled ? 'outline' : 'ghost', disabled: busyKey !== null,
-                            title: item.enabled ? '仅在本会话禁用该工具（可随时恢复）' : '恢复本会话使用此工具',
-                            onClick: function () { runToolAction(item.name, !item.enabled) },
-                          }, busyKey === itemKey ? '…' : (item.enabled ? '禁用' : '启用'))))
-                    })
-                  })())))
+                          createElement('div', { style: { minWidth: 0, flex: '1 1 auto' } },
+                            createElement('div', { style: { fontWeight: 500, fontSize: '12px', color: item.enabled ? 'var(--kt-r-text)' : 'var(--dsw-alias-label-tertiary, #8a8f98)' } }, item.name),
+                            item.description ? createElement('div', {
+                              style: { fontSize: '11px', color: 'var(--dsw-alias-label-tertiary, #8a8f98)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '255px' },
+                              title: item.description,
+                            }, item.description) : null),
+                          createElement('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flex: 'none' } },
+                            createElement('span', { style: { fontSize: '11px', color: item.enabled ? toneColor('ok') : toneColor('muted') } }, item.enabled ? '可用' : '已禁用'),
+                            createElement(KtBtn, {
+                              size: 'sm', variant: item.enabled ? 'outline' : 'ghost', disabled: busyKey !== null,
+                              title: item.enabled ? '仅在本会话禁用该工具（可随时恢复）' : '恢复本会话使用此工具',
+                              onClick: function () { runToolAction(item.name, !item.enabled) },
+                            }, busyKey === itemKey ? '…' : (item.enabled ? '禁用' : '启用'))))
+                      })
+                    })())))
 
-        return createElement('span', { style: { display: 'contents' } },
-          pillButton,
-          createPortal && typeof document !== 'undefined' && document.body ? createPortal(panel, document.body) : panel)
+          return createElement('span', { style: { display: 'contents' } },
+            pillButton,
+            createPortal && typeof document !== 'undefined' && document.body ? createPortal(panel, document.body) : panel)
+        } catch (error) {
+          // 渲染异常时宁可不渲染：别把 DSH 的 dock 行（含上下文环形表）一起拖垮。
+          try { console.warn('[kt-rewind] tool status pill render failed:', error) } catch { /* noop */ }
+          return null
+        }
       }
 
       // --- 自定义下拉选择器（select-only combobox + portal 浮层，不被弹窗滚动区裁切）。---
@@ -3484,6 +3708,9 @@
         var imagesPair = useState([])
         var images = imagesPair[0]
         var setImages = imagesPair[1]
+        var autoSendPair = useState(function () { try { return localStorage.getItem('kt-rewind:handoff-auto-send') !== '0' } catch { return true } })
+        var autoSendFirst = autoSendPair[0]
+        var setAutoSendFirst = autoSendPair[1]
         var draftStatusPair = useState('idle')
         var draftStatus = draftStatusPair[0]
         var setDraftStatus = draftStatusPair[1]
@@ -3784,17 +4011,17 @@
             return
           }
           var request
+          try { localStorage.setItem('kt-rewind:handoff-auto-send', autoSendFirst ? '1' : '0') } catch { /* ignore */ }
           if (!useOpts) {
-            if (imgCheck.images.length > 0) {
-              request = callTidy('handoffSessionWithOptions', [state.sessionId, focus.trim(), JSON.stringify({ images: imgCheck.images })])
-            } else {
-              request = callTidy('handoffSession', [state.sessionId, focus.trim()])
-            }
+            var fallbackPayload = { deferFirstPrompt: !autoSendFirst }
+            if (selPreset !== '') fallbackPayload.agentPreset = selPreset
+            if (imgCheck.images.length > 0) fallbackPayload.images = imgCheck.images
+            request = callTidy('handoffSessionWithOptions', [state.sessionId, focus.trim(), JSON.stringify(fallbackPayload)])
           } else {
             var groups = groupsOf(useOpts)
             var meta = findModel(groups, selProvider, selModel)
             var efforts = meta && meta.reasoning && Array.isArray(meta.reasoning.efforts) ? meta.reasoning.efforts : []
-            var payload = { teamEnabled: useOpts.teamAvailable === false ? false : !!selTeam }
+            var payload = { teamEnabled: useOpts.teamAvailable === false ? false : !!selTeam, deferFirstPrompt: !autoSendFirst }
             if (selPreset !== '') payload.agentPreset = selPreset
             if (imgCheck.images.length > 0) payload.images = imgCheck.images
             if (selProvider !== '' && selModel !== '') {
@@ -3810,9 +4037,15 @@
             var value = outcome.value || {}
             if (value.ok === false) { setPending(false); setError(value.error || '交接失败'); return }
             props.onClose()
-            if (typeof value.warning === 'string' && value.warning !== '') showToast('warn', '已创建交接对话；' + value.warning)
+            if (value.deferredPrompt === true) {
+              if (typeof value.warning === 'string' && value.warning !== '') showToast('warn', '已创建交接对话（未自动发送）；' + value.warning)
+              else showToast('ok', '已填入输入框，选好预设后发送即可')
+            } else if (typeof value.warning === 'string' && value.warning !== '') showToast('warn', '已创建交接对话；' + value.warning)
             else showToast('ok', '已创建交接对话并打开')
             if (typeof props.onOpenSession === 'function' && typeof value.sessionId === 'string') props.onOpenSession(value.sessionId)
+            if (value.deferredPrompt === true && typeof value.draftText === 'string' && value.draftText !== '') {
+              refillDraftWithRetry(ctx, value.sessionId, value.draftText)
+            }
           }, function (caught) {
             setPending(false)
             setError(formatRemoteError(caught))
@@ -4001,6 +4234,16 @@
             onChange: function (next) { setTeamEnabled(next) },
             'data-kt-rewind-handoff-team': '',
           }),
+
+          // 自动发送首条消息开关（关闭则只填入输入框，不锁定预设）
+          createElement('div', { className: 'kt-h-field' },
+            createElement(KtSwitchRow, {
+              label: '自动发送首条消息',
+              description: autoSendFirst ? '立即开始回答，首条消息发出后当前预设即锁定' : '只填入输入框不发送，可先在会话里换好 agent 预设再发送',
+              checked: autoSendFirst,
+              disabled: pending || closing,
+              onChange: function (next) { setAutoSendFirst(next) },
+            })),
 
           // 下一段重点
           createElement('div', { className: 'kt-h-field' },

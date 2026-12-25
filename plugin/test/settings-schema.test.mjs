@@ -9,6 +9,7 @@ import {
   ktRewindSettingsSchema,
   validateKtRewindSettings,
 } from '../lib/settings-schema.mjs'
+import { REWIND_INVOCATIONS, handoffResultSchema } from '../lib/wire.mjs'
 
 function plain(value) {
   if (Array.isArray(value)) return value.map(plain)
@@ -42,6 +43,8 @@ describe('Config schema（最小 settings）', () => {
     assert.equal(value.handoffAutoOpen.get(), true)
     assert.equal(value.handoffPrebuild.get(), false)
     assert.equal(value.handoffDialogPrebuild.get(), false)
+    assert.equal(value.squadModeEnabled.get(), true)
+    assert.equal(value.directorRecoveryEnabled.get(), true)
     assert.equal(value.tidyArchiveAfterDays.get(), 30)
     assert.equal(value.tidyDeleteAfterDays.get(), 30)
     assert.equal(value.tidyTrashRetentionDays.get(), 7)
@@ -88,6 +91,10 @@ describe('Config schema（最小 settings）', () => {
     assert.throws(() => resolveConfig({ goCliPath: 42 }), /goCliPath/u)
     assert.equal(resolveConfig({ enabled: false }).enabled, false)
     assert.equal(resolveConfig({ handoffEnabled: false, tidyAutoDelete: true }).handoffEnabled, false)
+    assert.equal(resolveConfig({ squadModeEnabled: false }).squadModeEnabled, false)
+    assert.throws(() => resolveConfig({ squadModeEnabled: 'yes' }), /squadModeEnabled/u)
+    assert.equal(resolveConfig({ directorRecoveryEnabled: false }).directorRecoveryEnabled, false)
+    assert.throws(() => resolveConfig({ directorRecoveryEnabled: 'yes' }), /directorRecoveryEnabled/u)
   })
 
   it('工具裁剪与压缩预算配置：默认值、volatile 解包与范围校验', () => {
@@ -131,5 +138,34 @@ describe('Config schema（最小 settings）', () => {
     assert.throws(() => validateKtRewindSettings({ enabled: true, confirmVia: 'x', maxArchives: 1, maxArchiveBytes: 1024, dataDir: '' }), /confirmVia/u)
     assert.equal(typeof ktRewindLegacySettingsSchema, 'function')
     assert.deepEqual(plain(ktRewindLegacySettingsSchema({})), plain(ktRewindSettingsSchema({})))
+  })
+})
+
+describe('wire 交接结果 schema（strict codec 不得剥掉 defer 字段）', () => {
+  it('handoffResultSchema 解析后保留 deferredPrompt / draftText', () => {
+    const parsed = handoffResultSchema.parse({
+      ok: true,
+      sessionId: 's1',
+      title: 'T',
+      deferredPrompt: true,
+      draftText: '底稿正文',
+    })
+    assert.equal(parsed.deferredPrompt, true)
+    assert.equal(parsed.draftText, '底稿正文')
+  })
+
+  it('handoffSession / handoffSessionWithOptions 描述符的 result codec 同样保留两字段', () => {
+    for (const method of ['handoffSession', 'handoffSessionWithOptions']) {
+      const item = REWIND_INVOCATIONS.find(invocation => invocation.method === method)
+      assert.notEqual(item, undefined, method)
+      const parsed = item.result.create().parse({ ok: true, sessionId: 's1', title: 'T', deferredPrompt: true, draftText: '底稿正文' })
+      assert.equal(parsed.deferredPrompt, true, method)
+      assert.equal(parsed.draftText, '底稿正文', method)
+    }
+  })
+
+  it('未声明的字段仍然被剥掉（只显式声明，不放宽为 passthrough）', () => {
+    const parsed = handoffResultSchema.parse({ ok: true, unknownField: 'x' })
+    assert.equal('unknownField' in parsed, false)
   })
 })

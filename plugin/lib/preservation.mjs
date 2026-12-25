@@ -158,6 +158,64 @@ export function extractProtectedSections(text) {
  * @param {string} text - 用户消息文本。
  * @returns {boolean} 是否含显式标记。
  */
+/**
+ * 剥掉 Markdown 中的 Agent Preset / Working Rules 人设节（连同其正文直到下一个同级或更高级标题）。
+ * 用于压缩上一轮摘要与交接参考摘要进模型前、以及最终文档落盘前，防止 A 对话的 persona 跨压缩/跨交接残留。
+ * @param {string} text - Markdown 文本。
+ * @returns {string} 去掉 Agent Preset 节后的文本。
+ */
+function stripSectionsByHeading(text, isTargetHeading) {
+  const lines = String(text ?? '').split(/\r?\n/)
+  const out = []
+  let skipping = false
+  let skipLevel = 0
+  let fence = null
+  for (const line of lines) {
+    const trimmed = line.trim()
+    const fm = trimmed.match(/^(`{3,}|~{3,})/)
+    let isFenceLine = false
+    if (fm) {
+      isFenceLine = true
+      if (fence === null) fence = fm[1]
+      else if (fm[1][0] === fence[0] && fm[1].length >= fence.length) fence = null
+    }
+    const heading = (!isFenceLine && fence === null) ? trimmed.match(/^(#{1,6})\s+/) : null
+    if (skipping) {
+      if (heading && heading[1].length <= skipLevel) skipping = false
+      else continue
+    }
+    if (!skipping && heading && isTargetHeading(trimmed)) {
+      skipping = true
+      skipLevel = heading[1].length
+      continue
+    }
+    out.push(line)
+  }
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim()
+}
+
+export function stripAgentPresetSections(text) {
+  return stripSectionsByHeading(text, (line) => AGENT_HEADING.test(line))
+}
+
+/** 交接专用人设剥除：Agent Preset、Standing Instructions、Persona、人设、系统提示词等人设/系统段一律不带入新对话。 */
+const HANDOFF_PERSONA_HEADING = /^#{1,6}\s+(?:(?:Agent Preset|Standing Instructions)(?:$|\s|&|\()|(?:Persona|人设|系统提示词?)(?:$|\s|\())/i
+
+export function stripHandoffPersonaSections(text) {
+  const withoutHeadings = stripSectionsByHeading(text, (line) => AGENT_HEADING.test(line) || HANDOFF_PERSONA_HEADING.test(line))
+  return withoutHeadings
+    .split('\n')
+    .filter((line) => {
+      const t = line.trim()
+      return !/^The (?:following|earlier) instructions from [^\n]+(?:replaces the earlier instructions|no longer apply)/i.test(t)
+        && !/^The following replaces the earlier instructions from [^\n]+$/i.test(t)
+        && !/^The earlier instructions from [^\n]+ no longer apply\.$/i.test(t)
+    })
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
 export function hasExplicitKeepMarker(text) {
   return EXPLICIT_KEEP_MARKER.test(String(text ?? ''))
 }

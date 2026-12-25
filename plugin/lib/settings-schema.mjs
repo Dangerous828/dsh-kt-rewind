@@ -89,6 +89,8 @@ function buildKtRewindSettingsSchema(mark) {
     handoffPrebuild: mark(z.boolean().default(DEFAULTS.HANDOFF_PREBUILD)),
     toolPruneKeepTokens: mark(z.number().min(1000).max(50000).step(1).default(DEFAULTS.TOOL_PRUNE_KEEP_TOKENS)),
     toolPruneMinPruneTokens: mark(z.number().min(1000).max(50000).step(1).default(DEFAULTS.TOOL_PRUNE_MIN_PRUNE_TOKENS)),
+    squadModeEnabled: mark(z.boolean().default(DEFAULTS.SQUAD_MODE_ENABLED)),
+    directorRecoveryEnabled: mark(z.boolean().default(DEFAULTS.DIRECTOR_RECOVERY_ENABLED)),
   })
 }
 
@@ -138,6 +140,8 @@ export function validateKtRewindSettings(value) {
   if (!Number.isInteger(value.toolPruneKeepRecent) || value.toolPruneKeepRecent < 1 || value.toolPruneKeepRecent > 500) throw new Error('kt-rewind settings: toolPruneKeepRecent must be an integer in [1, 500]')
   if (typeof value.precompactBackground !== 'boolean') throw new Error('kt-rewind settings: precompactBackground must be a boolean')
   if (typeof value.handoffPrebuild !== 'boolean') throw new Error('kt-rewind settings: handoffPrebuild must be a boolean')
+  if (typeof value.squadModeEnabled !== 'boolean') throw new Error('kt-rewind settings: squadModeEnabled must be a boolean')
+  if (typeof value.directorRecoveryEnabled !== 'boolean') throw new Error('kt-rewind settings: directorRecoveryEnabled must be a boolean')
   for (const [key, min, max] of [
     ['compactKeepTokens', 2000, 200000],
     ['compactRuleBudgetTokens', 2000, 64000],

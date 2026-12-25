@@ -1,3 +1,4 @@
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 // index.mjs — dsh-kt-rewind (KT Rewind) 插件入口（M1 宿主核心）。
 //
 // 纯插件、只针对对话消息的原地回退：
@@ -36,8 +37,7 @@ import {
   RECALL_TOOL_NAME,
   SETTINGS_NS,
   REWIND_MARKER_TEXT,
-  RETRY_MARKER_TEXT,
-} from './lib/constants.mjs'
+  RETRY_MARKER_TEXT, HIDE_RANGE_RECORD_TYPE } from './lib/constants.mjs'
 import { badConfig, messageOf, registryUnavailable } from './lib/errors.mjs'
 import { ktRewindDomainSpec } from './lib/domain.mjs'
 import {
@@ -47,7 +47,7 @@ import {
   planShortNumbers,
   previewOfUserMessage,
 } from './lib/checkpoints.mjs'
-import { isLastRealUserMessage, planDelete, planDeleteTurn, planRewindAfterMessage, planRewindBeforeMessage, seqsForStorage, planRetryTurn } from './lib/truncation-plan.mjs'
+import { isLastRealUserMessage, planDelete, planDeleteTurn, planRewindAfterMessage, planRewindBeforeMessage, seqsForStorage, planRetryTurn, computeUiHiddenSeqsForPlan, computeUiHiddenSeqsForRange } from './lib/truncation-plan.mjs'
 import { busyReason, confirmRewind } from './lib/gate.mjs'
 import { ktRewindProjectionDefinition } from './lib/projection.mjs'
 import {
@@ -60,7 +60,7 @@ import * as archive from './lib/archive.mjs'
 import { KtRewindRemoteService } from './lib/remote.mjs'
 import { planUndoReplay } from './lib/replay.mjs'
 import { createHandoffHost } from './lib/handoff-host.mjs'
-import { composeCompactReplacement, planCompact, searchEvidence } from './lib/compaction.mjs'
+import { composeCompactReplacement, planCompact, searchEvidence, buildManualCompactionLifecycleData } from './lib/compaction.mjs'
 import { COMPACTION_PRESERVE_FILENAME } from './lib/compaction-host.mjs'
 import { installCompactionOverride } from './lib/compaction-engine.mjs'
 import { createPrecompactManager, sameSeqList } from './lib/precompact.mjs'
@@ -69,6 +69,8 @@ import { truncateChars } from './lib/handoff.mjs'
 import { createTidyHost } from './lib/tidy-host.mjs'
 import { createContextGuard } from './lib/context-guard.mjs'
 import { createToolStatusController } from './lib/tool-status.mjs'
+import { createSquadMode } from './lib/squad-mode.mjs'
+import { installDirectorRecovery } from './lib/director-recovery.mjs'
 import { checkHostCompatibility, readHostDshVersion } from './lib/compat.mjs'
 
 export const name = PLUGIN_NAME
@@ -167,6 +169,8 @@ export function resolveConfig(config = {}) {
     handoffPrebuild: readConfigField(raw.handoffPrebuild) ?? DEFAULTS.HANDOFF_PREBUILD,
     toolPruneKeepTokens: readConfigField(raw.toolPruneKeepTokens) ?? DEFAULTS.TOOL_PRUNE_KEEP_TOKENS,
     toolPruneMinPruneTokens: readConfigField(raw.toolPruneMinPruneTokens) ?? DEFAULTS.TOOL_PRUNE_MIN_PRUNE_TOKENS,
+    squadModeEnabled: readConfigField(raw.squadModeEnabled) ?? DEFAULTS.SQUAD_MODE_ENABLED,
+    directorRecoveryEnabled: readConfigField(raw.directorRecoveryEnabled) ?? DEFAULTS.DIRECTOR_RECOVERY_ENABLED,
   }
   if (resolved.enabled === false) return resolved
   if (typeof resolved.enabled !== 'boolean') throw badConfig('enabled must be a boolean')
@@ -233,6 +237,25 @@ export async function apply(ctx, config = {}) {
     ctx.effect(() => () => contextGuard?.dispose(), 'kt-rewind.context-guard.plugin-dispose')
   } catch (error) {
     warn(`context-guard init failed: ${messageOf(error)}`)
+  }
+  // 小队模式（Squad Mode）：由本插件向 agentPresets 注入 squad 预设与执行门禁，卸载/关闭时自动注销。
+  // 失败隔离：注入异常仅告警，不影响回退、交接与整理主功能。
+  let squadMode = null
+  try {
+    squadMode = createSquadMode({ ctx, getLive, warn })
+    ctx.effect(() => () => squadMode?.dispose(), 'kt-rewind.squad-mode.dispose')
+  } catch (error) {
+    warn(`squad-mode init failed: ${messageOf(error)}`)
+  }
+  // 导演模式现场恢复（director-v2）：回退/压缩后从项目磁盘重建现场卡；
+  // 只对当前活跃的导演项目生效，未绑定项目的会话完全不注入。
+  // 与其它 host 一致：返回的 dispose 交给 ctx.effect，disable/卸载时释放
+  // systemPrompt 段与 ctx.on 监听，避免热重载后旧段残留、同 name 双注册。
+  try {
+    const directorRecovery = installDirectorRecovery({ ctx, getLive, dataDirOf, warn })
+    ctx.effect(() => () => directorRecovery.dispose(), 'kt-rewind.director-recovery.dispose')
+  } catch (error) {
+    warn(`director recovery init failed: ${messageOf(error)}`)
   }
   const toolStatus = createToolStatusController({ ctx, getContextGuard: () => contextGuard })
   ctx.effect(() => () => toolStatus.dispose(), 'kt-rewind.tool-status.dispose')
@@ -580,6 +603,47 @@ export async function apply(ctx, config = {}) {
    * @param {{checkpointShort?: number}} [meta] - 归档元数据。
    * @returns {Promise<{ok: true, affected: number, startSeq: number, endSeq: number, markerSeq: number, archiveId: string, warning: string} | {ok: false, error: string}>} 结果。
    */
+  /** 给手动压缩 replace 套上官方 compaction/start -> summary -> replace -> end 日志生命周期，触发系统提示按当前预设重建。 */
+  async function runManualCompactionWithLifecycle(session, fresh, opts, summaryMeta) {
+    const compactionId = randomUUID()
+    session.append('compaction/start', buildManualCompactionLifecycleData({ phase: 'start', compactionId }), {})
+    const tokenCount = Array.isArray(fresh.shadowedSeqs)
+      ? fresh.shadowedSeqs.reduce((sum, seq) => {
+          const e = sessionEvents(session).find(item => item.seq === seq)
+          const text = JSON.stringify(e?.data?.message?.content ?? e?.data?.content ?? '')
+          return sum + Math.ceil(text.length / 3)
+        }, 0)
+      : 0
+    session.append('compaction/summary', buildManualCompactionLifecycleData({
+      phase: 'summary',
+      compactionId,
+      plan: fresh,
+      summaryText: opts.replacementText,
+      provider: summaryMeta?.provider,
+      model: summaryMeta?.model,
+      tokenCount,
+    }), {})
+    let closed = false
+    const closeEnd = (errorText) => {
+      if (closed) return
+      closed = true
+      try {
+        session.append('compaction/end', buildManualCompactionLifecycleData({ phase: 'end', compactionId, error: errorText }), {})
+      } catch (endError) {
+        warn(`kt-rewind: compaction/end append failed: ${messageOf(endError)}`)
+      }
+    }
+    try {
+      const replaced = await archiveAndReplace(session, fresh, opts)
+      if (!replaced.ok) closeEnd(replaced.error)
+      else closeEnd()
+      return replaced
+    } catch (error) {
+      closeEnd(messageOf(error))
+      throw error
+    }
+  }
+
   async function archiveAndReplace(session, plan, meta = {}) {
     const sessionId = String(session.id)
     const events = sessionEvents(session)
@@ -671,6 +735,31 @@ export async function apply(ctx, config = {}) {
   }
 
   /**
+   * 追加 hide-range 记录：把本次 replace 区间内（含该回合收尾）的非 surface 生命周期事件
+   * 一并交给界面隐藏，保证 turn/end 上的「本轮运行失败」报错卡随回退/删除/重试一起消失。
+   * 删除类沿用 computeUiHiddenSeqsForPlan 的既有口径；回退/重试/撤回按区间所属回合计算。
+   * @param {any} session - 会话。
+   * @param {any} plan - 成功的截断规划（含 startSeq/endSeq/shadowedSeqs）。
+   * @param {number} markerSeq - replace 标记事件 seq（投影按它合并区间）。
+   * @param {'rewind' | 'rewind-to' | 'delete' | 'delete-turn' | 'withdraw' | 'retry'} kind - 操作类型。
+   */
+  function appendHideRangeRecord(session, plan, markerSeq, kind) {
+    try {
+      const uiSeqs = kind === 'delete' || kind === 'delete-turn'
+        ? computeUiHiddenSeqsForPlan(sessionEvents(session), plan, kind, surfaceNodesOf(session))
+        : computeUiHiddenSeqsForRange(sessionEvents(session), plan, surfaceNodesOf(session))
+      appendPluginRecord(session, HIDE_RANGE_RECORD_TYPE, {
+        startSeq: plan.startSeq,
+        endSeq: plan.endSeq,
+        markerSeq,
+        seqs: uiSeqs,
+      })
+    } catch (error) {
+      warn(`kt-rewind: hide-range record append failed: ${messageOf(error)}`)
+    }
+  }
+
+  /**
    * 通用截断操作（rewind / rewind-to / delete / delete-turn / withdraw）：空闲检查 → 规划 → 可选确认门 →
    * 串行重校验 → 归档 + replace 标记追加。
    * - rewind：命令回退到检查点之前（从目标到末尾）；
@@ -744,8 +833,15 @@ export async function apply(ctx, config = {}) {
       if (busyAgain !== null) return { ok: false, error: `会话正忙（${busyAgain}），未执行操作` }
       const fresh = planForKind(kind, sessionEvents(session), surfaceNodesOf(session), targetSeq)
       if (!fresh.ok) return { ok: false, error: `${fresh.error.message}（${fresh.error.code}）` }
-      const replaced = await archiveAndReplace(session, fresh, { checkpointShort })
+      const replaceMeta = { checkpointShort }
+      if (kind === 'delete-turn') {
+        replaceMeta.replacementText = '此处的一轮对话（含提问、助手回复与工具过程）已被删除，不再进入当前上下文。'
+      } else if (kind === 'delete') {
+        replaceMeta.replacementText = '此处的一条消息已被删除，不再进入当前上下文。'
+      }
+      const replaced = await archiveAndReplace(session, fresh, replaceMeta)
       if (!replaced.ok) return replaced
+      appendHideRangeRecord(session, fresh, replaced.markerSeq, kind)
       return { ...replaced, text: withdrawText }
     })
   }
@@ -1279,7 +1375,7 @@ export async function apply(ctx, config = {}) {
       if (fresh.startSeq !== plan.startSeq || fresh.endSeq !== plan.endSeq || !sameSeqList(fresh.shadowedSeqs, plan.shadowedSeqs)) {
         return { kind: 'error', text: 'kt-rewind compact: 生成交接文档期间会话可见区间有变化，未修改会话；请重新执行 /kt-rewind compact' }
       }
-      const replaced = await archiveAndReplace(session, fresh, { replacementText, sourceKind: COMPACT_SOURCE_KIND, archiveKind: 'compact' })
+      const replaced = await runManualCompactionWithLifecycle(session, fresh, { replacementText, sourceKind: COMPACT_SOURCE_KIND, archiveKind: 'compact' }, { provider: summary.provider, model: summary.model })
       if (!replaced.ok) return { kind: 'error', text: `kt-rewind compact: ${replaced.error}` }
       precompact.noteCompactionSucceeded(String(session.id))
       try {
@@ -1543,7 +1639,10 @@ export async function apply(ctx, config = {}) {
           if (busyAgain !== null) return { ok: false, error: `会话正忙（${busyAgain}），未执行重试` }
           const fresh = planRetryTurn(sessionEvents(session), surfaceNodesOf(session), seq)
           if (!fresh.ok) return { ok: false, error: `${fresh.error.message}（${fresh.error.code}）` }
-          return archiveAndReplace(session, fresh, { checkpointShort, replacementText: RETRY_MARKER_TEXT })
+          const replaced = await archiveAndReplace(session, fresh, { checkpointShort, replacementText: RETRY_MARKER_TEXT })
+          if (!replaced.ok) return replaced
+          appendHideRangeRecord(session, fresh, replaced.markerSeq, 'retry')
+          return replaced
         })
         if (!prep.ok) return { ok: false, error: prep.error }
 

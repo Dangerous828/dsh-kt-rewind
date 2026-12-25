@@ -830,3 +830,27 @@ export function searchEvidence(events, options = {}) {
   }
   return { ok: true, total, hits }
 }
+
+
+/**
+ * 手动压缩（自带归档 replace、不经宿主 compactNow）补齐的官方纯日志压缩生命周期事件数据。
+ * compaction/summary 写入日志后 dsh-system-prompt 投影置 needsRebuild=true，下一轮按当前实际挂载的 preset
+ * 重建系统提示并清空残留旧 persona 的 system/message 块；全部事件为 log-only，不产生假 turn、不改 surface 顺序。
+ */
+export function buildManualCompactionLifecycleData({ phase, compactionId, plan, summaryText = '', provider = 'kt-rewind', model = 'summary', tokenCount = 0, error }) {
+  if (phase === 'start') return { compactionId, turn: null }
+  if (phase === 'end') return error ? { compactionId, turn: null, error: String(error) } : { compactionId, turn: null }
+  const rangeStart = Number.isInteger(plan?.startSeq) ? plan.startSeq : Number(plan?.startSeq)
+  const rangeEnd = Number.isInteger(plan?.endSeq) ? plan.endSeq : Number(plan?.endSeq)
+  const seqs = Array.isArray(plan?.shadowedSeqs) ? [...plan.shadowedSeqs] : []
+  const tokens = Number.isFinite(Number(tokenCount)) && Number(tokenCount) >= 0 ? Math.round(Number(tokenCount)) : seqs.length
+  return {
+    compactionId,
+    summary: [{ type: 'text', text: String(summaryText ?? '').slice(0, 200000) }],
+    shadowedRange: { start: rangeStart, end: rangeEnd },
+    shadowedSeqs: seqs,
+    shadowedTokenCount: Math.max(0, tokens),
+    provider: String(provider || 'kt-rewind'),
+    model: String(model || 'summary'),
+  }
+}
