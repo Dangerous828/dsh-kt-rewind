@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-25
 
 - **导演模式现场恢复卡并入 KT Rewind（修复长短镜口径漂移）**：原 `skill-tool-guard` 内嵌的 `directorContinuity` 恢复卡迁为 KT Rewind 的正式模块 `lib/director-recovery.mjs`（`directorRecoveryEnabled` 默认 true，可在配置关闭），由 `index.mjs` 挂载：`systemPrompt` 动态段 `director:live-state-card` + `compaction/end` 后追加去重持久消息，只读项目磁盘状态、不写项目、不泄漏确认码，未绑定导演项目时不注入；状态落 `<dataDir>/director-recovery/`，并兼容读取旧的 `~/.dsh/director-continuity/session-roots.json` 映射。恢复卡同步新口径：常规覆盖镜 5–8s 整条采用、在 take 之间剪；单窗 `long_take` ≤10.125s；连续动作超过单次生成上限（>15s/362 帧）走 `multishot` 多窗（名义总数 >362f、实交须 >362f）；不再出现旧的「拆短覆盖镜 0.8–3.0s」硬编码。`skill-tool-guard` 只保留 bypassGuard（MCP/SSH 绕过检测），media-studio 预设移除 `directorContinuity` 配置。
 

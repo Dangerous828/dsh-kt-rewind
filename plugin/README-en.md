@@ -14,7 +14,7 @@
 
 - **Squad mode (`squadModeEnabled`, default true)**: injects the `squad` agent preset plus the squad-lead execution gate at runtime; turning it off (or disabling the plugin) unregisters the preset, and existing squad sessions need it enabled again.
 
-Install: `dsh plugin --profile desktop add dsh-kt-rewind@0.3.2` (npm package `dsh-kt-rewind`, current 0.3.2), then restart DSH.
+Install: `dsh plugin --profile desktop add dsh-kt-rewind@0.4.0` (npm package `dsh-kt-rewind`, current 0.4.0), then restart DSH.
 
 Pure DSH plugin for conversation context operations: in-place rewind via the official surface `replace` primitive (model context is really cleared; old rows hidden with a "rewound to here" divider; log append-only), delete a single message, delete a whole turn (keeps later turns), withdraw & resend the last user message (refill draft), rewind-to-here (keeps the selected message and removes only what follows; icon-only action buttons with Chinese tooltips on hover), undo via structured replay of archived events, conversation handoff to a fresh same-workspace session (LLM tool `kt_handoff`, `/kt-rewind handoff` or the sidebar "交接…" menu), old-conversation tidy (official archive, plugin trash with restore, audit, optional auto checks, settings tab and sidebar actions, async trash title resolution via the `titles` op), and Context Guard (global MCP servers loaded on demand per conversation; `auto` / `keep` / `ask` modes, trigger-word matching on word boundaries, `minTools` threshold, idle unload). It never touches workspace files, git, host code/config, or forks (plugin switches are saved to this plugin's own profile config via DSH Settings).
 
