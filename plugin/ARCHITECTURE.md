@@ -23,7 +23,11 @@
 - `lib/handoff-draft.mjs`：交接摘要结果缓存与可选后台预写（纯内存；按当前可见 surface seq 指纹匹配，提交时生成一次并复用已生成结果；`handoffPrebuild` 与 `handoffDialogPrebuild` 均默认 false，分别独立控制回合结束预写与弹窗打开预写；surface 变化或回退删除时作废）。
 - `lib/tidy.mjs` / `lib/tidy-store.mjs` / `lib/go-cli.mjs` / `lib/tidy-host.mjs` / `lib/trash-titles.mjs`：整理策略与计划、状态/审计/回收站落盘、Go CLI 调用与 JS 兜底、官方归档/软删护栏/自动检查；`tidyGet` 只读标题缓存，回收站标题走持久缓存（`tidy/trash-titles-cache.json`，按 mtime/size 校验）与独立的 `titles` op，不阻塞快照。
 - `lib/context-guard.mjs`：Context Guard——收编全局 MCP（`dsh-mcp-client`）为按对话按需挂载，`auto/keep/ask` 三态、`minTools` 门槛、触发词词边界匹配、`kt_load_mcp_tools` 加载、闲置卸载与 Figma 回写兼容；`<dataDir>/context-guard.json` 保存配置。
-- `index.mjs`：Cordis 入口——自动检查点、`/kt-rewind` 命令、`/kt-handoff`（与 `/kt-rewind handoff` 共用）、`kt_handoff` / `kt_recall` / `kt_load_mcp_tools` 工具注册（`ctx.inject(['tools'])`）、原生压缩接管钩子、Remote 挂载、`tidyCall` 的 `contextGuardGet` / `contextGuardAction` 分派、自动整理定时器（unref）。
+- `lib/squad-mode.mjs`：Squad Mode 预设注入与 Host 层约束控制器——通过 `ctx.inject(['agentPresets'])` 调用官方 `agentPresets.register` 注入 `squad` 预设（`squadModeEnabled` 开关支持 `settings/document-updated` 热改，关闭 kt-rewind 时预设同步注销，生命周期与官方 bundle 注入预设一致）；注册前按 `list()` 可用名册裁剪子代理 `allowedAgentPresets`，注册后异步 `resolve` 诊断 `broken` 并告警。同时在 Host 层（无 scope 标签的 `tools/pre-execute` 全局监听）执行小队后代叶子约束（沿 `parentSession` 链识别 `agentPreset === 'squad'` 祖先，禁止其再调 `subagent`）和意外继承 `squad` persona 的非根子代理执行者人设兜底。
+- `lib/squad-preset.mjs`：Squad Mode 预设纯数据定义构建器（persona 队长契约、工具面、`subagent` 默认挂载 `engineer` 预设、按可用名册裁剪 `writer`、`maxDepth: 1`、`planning`/`compaction`/`delegation` 组），引用 `squad-lead-gate.mjs` 导出的 `SQUAD_LEAD_DENY_TOOLS` 单一常量；门禁插件 `name` 以 `import.meta.url` 拼为同包内 `squad-lead-gate.mjs` 的绝对 `file://` URL。
+- `lib/director-recovery.mjs`：导演模式（director-v2）现场恢复卡——按工具参数/工作目录绑定活跃项目，从 `.short-drama/director/compiled.lock.json`、`registry.json`、`jobs/*.json` 与 `.short-drama/production/{jobs,runs,confirmations,executions}` 只读生成恢复卡；注册 `systemPrompt` 动态段 `director:live-state-card`（每次模型调用前重建）并在 `compaction/end` 后延时追加去重持久消息；状态在 `<dataDir>/director-recovery/`。`directorRecoveryEnabled` 默认 true，无活跃导演项目时不注入。
+- `lib/squad-lead-gate.mjs`：Squad Mode 队长执行门禁插件（作为预设插件行被 DSH Loader 加载，单一职责）——导出 `SQUAD_LEAD_DENY_TOOLS` 常量与 `isRootLead`，在 `tools/pre-execute` 实时拦截 `composedPreset === 'squad'` 根队长调用 `bash`/`pwsh`/`write`/`edit`/`apply_patch`/`cua_run_code`（切走预设自动失效，不传染子代理）。
+- `index.mjs`：Cordis 入口——自动检查点、`/kt-rewind` 命令、`/kt-handoff`（与 `/kt-rewind handoff` 共用）、`kt_handoff` / `kt_recall` / `kt_load_mcp_tools` 工具注册（`ctx.inject(['tools'])`）、原生压缩接管钩子、Remote 挂载、`tidyCall` 的 `contextGuardGet` / `contextGuardAction` 分派、自动整理定时器（unref）、Squad Mode 挂载（`createSquadMode` + `ctx.effect` 注销，独立 try/catch 失败隔离）。
 
 ## 客户端半（client/index.js）
 
@@ -32,7 +36,7 @@
 ## 数据
 
 - DSH 存储域 `kt_rewind`：检查点。
-- `<dataDir>`（默认 `~/.dsh/kt-rewind`；`DSH_HOME` 优先级见 `lib/archive.mjs`）：`archive/`、`tidy/`、`trash/`、`bin/`、`context-guard.json`。
+- `<dataDir>`（默认 `~/.dsh/kt-rewind`；`DSH_HOME` 优先级见 `lib/archive.mjs`）：`archive/`、`tidy/`、`trash/`、`bin/`、`context-guard.json`、`director-recovery/`（`session-roots.json`、`appended-compactions.json`）。
 
 ## Go（../vacuum/）
 

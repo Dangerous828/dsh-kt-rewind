@@ -4,7 +4,7 @@ DeepSeek Harness（DSH）的纯插件对话上下文工具，一个包、一套�
 
 - **回退**：同一会话原地回退到某条用户消息之前（官方 surface replace）；模型上下文立刻清掉被回退部分，界面隐藏旧消息并显示「已回退到此处」，日志只追加不删，刷新/重启仍生效。
 - **删除单条**：只移除目标一条消息（assistant 连同其工具调用/结果组），后续消息保留。
-- **删除整轮**：从目标用户消息移除到下一个真实用户消息之前（用户消息 + 助手回复 + 工具调用/结果），后续轮次保留。
+- **删除整轮**：从目标用户消息移除到下一个真实用户消息之前（用户消息 + 助手回复 + 工具调用/结果），后续轮次保留（包括该轮的 AI 回复与报错卡片，界面与模型上下文同步移除）。
 - **对话工具现状控制器**：会话底部「轮次 / 用量」行新增「工具现状」胶囊，点开可查看当前对话里所有 MCP 的工具数与挂载状态，误放行的 MCP 可一键「收回」（只影响当前对话、不写配置文件），随时「恢复 / 开启」。
 
 **撤回重发**：只对最后一条真实用户消息开放；移除该轮并把原文回填到输入框，不自动发送。
@@ -12,7 +12,9 @@ DeepSeek Harness（DSH）的纯插件对话上下文工具，一个包、一套�
 - **回退到此**：消息行入口，保留选中的那条消息（用户或助手），只移除它之后的对话。命令 `/kt-rewind <短号>` 仍是回退到该用户消息之前。
 - **撤销**：`/kt-rewind undo` 把最近一次回退/删除/撤回的归档事件结构化重放进新 turn；归档有上限并可清空。
 - **上下文压缩（交接文档）**：设置页「智能压缩」可选 KT 交接压缩引擎并用滑块/档位调整触发百分比；手动 `/kt-rewind compact [重点]` 用内置压缩指南文档 `docs/compaction-guide.md` + 用户保留要求 `compaction-preserve.md` 生成结构化语义状态文档，替换较早历史并保留最近 2 轮消息原文（保留轮里的旧工具输出仍会被清理成占位符）；旧消息归档可 undo（撤销时同时移出交接文档）。状态文档里的 `〔seq:N〕` 可用工具 `kt_recall` 或 `/kt-rewind recall <seq|关键词>` 按需取回原始证据（含被隐藏的消息/工具结果），对应 SCH 的「状态–证据分离」与 ACON 的「压缩指南」思路。
-- **对话交接**：`/kt-rewind handoff [重点]`（别名 `/kt-handoff`）、LLM 工具 `kt_handoff`、侧栏右键「交接…」——生成 `/handoff` 规范的交接摘要，新建同工作区会话并自动发送首条消息、界面跳转；首条消息的 `## 交接` 开头固定写一行 `来源会话 ID：<来源 session id>`（字节截断也不会裁掉），方便新会话回去查原对话。**交接弹窗可带入并选择新对话的 Agent 预设、模型、推理等级（effort）和是否开启团队协作（Agent Teams）**：弹窗先用当前会话的选择预填；默认交接（命令/工具）也沿用当前选择；新会话先设模型/effort/团队开关，再发送首条消息。**弹窗支持图片输入**：在「下一段重点」中直接粘贴、拖入或点击「添加图片」选择 PNG/JPEG/WebP/GIF（最多 6 张，带缩略图预览与删除）；新会话模型支持图片输入时作为原生图片块随首条消息发送并在对话里直接显示，不支持图片输入时自动把图片保存到本地 `handoff-images/` 目录并把绝对路径写进首条消息（附提示，不中断交接）。**省 token 的精简摘要与结果复用**：默认不做后台预写（`handoffDialogPrebuild` 与 `handoffPrebuild` 默认均为 `false`），打开弹窗、回合结束都不会额外调模型；只在真正提交交接时现场生成一次不含「下一段重点」的 6 节摘要正文（输入只取对话文字与已有压缩摘要、不喂工具原始日志，输出上限 3072 token），并融合可见压缩摘要与压缩预写草稿上下文，「下一段重点」单独作为下一步任务发送。同一可见 surface 指纹下已生成结果在内存中直接复用，重复交接不重复消耗 token；回退、删除、撤销或压缩替换导致可见 surface 变化时立即作废。「打开弹窗预写」可在设置页「对话交接偏好」勾选 `handoffDialogPrebuild`（开启后取消弹窗也会消耗一次预写摘要的模型 token）；回合结束防抖预写可由 `handoffPrebuild: true` 单独开启。交接摘要只读当前 surface（被回退/删除/压缩隐藏的消息不会复活），旧规则与用户点名项由代码确定性兜底保留。
+- **对话交接**：`/kt-rewind handoff [重点]`（别名 `/kt-handoff`）、LLM 工具 `kt_handoff`、侧栏右键「交接…」——生成 `/handoff` 规范的交接摘要，新建同工作区会话并自动发送首条消息、界面跳转；首条消息的 `## 交接` 开头固定写一行 `来源会话 ID：<来源 session id>`（字节截断也不会裁掉），方便新会话回去查原对话。**交接弹窗可带入并选择新对话的 Agent 预设、模型、推理等级（effort）和是否开启团队协作（Agent Teams）**：弹窗先用当前会话的选择预填；默认交接（命令/工具）也沿用当前选择；新会话先设模型/effort/团队开关，并在发送首条消息前核对实际挂载预设与所选一致，再发送首条消息。弹窗「自动发送首条消息」开关默认开启（记住上次选择）：关闭后交接正文只填入新会话输入框而不自动发送，新会话保持空白、agent 预设不被首回合锁定，可先换好预设再发送。**弹窗支持图片输入**：在「下一段重点」中直接粘贴、拖入或点击「添加图片」选择 PNG/JPEG/WebP/GIF（最多 6 张，带缩略图预览与删除）；新会话模型支持图片输入时作为原生图片块随首条消息发送并在对话里直接显示，不支持图片输入时自动把图片保存到本地 `handoff-images/` 目录并把绝对路径写进首条消息（附提示，不中断交接）。**省 token 的精简摘要与结果复用**：默认不做后台预写（`handoffDialogPrebuild` 与 `handoffPrebuild` 默认均为 `false`），打开弹窗、回合结束都不会额外调模型；只在真正提交交接时现场生成一次不含「下一段重点」的 6 节摘要正文（输入只取对话文字与已有压缩摘要、不喂工具原始日志，输出上限 3072 token），并融合可见压缩摘要与压缩预写草稿上下文，「下一段重点」单独作为下一步任务发送。同一可见 surface 指纹下已生成结果在内存中直接复用，重复交接不重复消耗 token；回退、删除、撤销或压缩替换导致可见 surface 变化时立即作废。「打开弹窗预写」可在设置页「对话交接偏好」勾选 `handoffDialogPrebuild`（开启后取消弹窗也会消耗一次预写摘要的模型 token）；回合结束防抖预写可由 `handoffPrebuild: true` 单独开启。交接摘要只读当前 surface（被回退/删除/压缩隐藏的消息不会复活），旧规则与用户点名项由代码确定性兜底保留。交接不搬运旧摘要里的 `Agent Preset` 人设节（目标新会话的人设完全由所选 agent 预设决定），只保留用户点名 Must-Keep 项。压缩后由宿主按当前实际 preset 重建系统提示，避免旧 persona 残留在保留区。
+- **导演模式现场恢复卡（director-v2，`directorRecoveryEnabled` 默认 true）**：当会话通过工具参数/工作目录绑定到某个 director-v2 项目时，KT Rewind 从项目磁盘实时构建现场卡（片名、锁哈希、阶段、关键帧/已批准状态、各生产 job 当前 prepare/确认/运行状态），经两路恢复：`systemPrompt` 动态段 `director:live-state-card` 每次模型调用前重建；`compaction/end` 后追加一条去重、持久的 `user/message` 恢复消息。卡内固定写明当前分镜口径（5–8s 常规镜整条采用、单窗 long_take ≤10.125s、>15s 走 multishot 多窗），只读项目文件、不修改项目、不携带任何确认码；找不到活跃导演项目时完全不注入。状态保存在 `<dataDir>/director-recovery/`（session→project 映射、compaction 去重记录）；`directorRecoveryEnabled: false` 可关闭。该功能原先内嵌在 `skill-tool-guard`，现已整体迁入 KT Rewind，原插件只保留 bypassGuard。
+
 - **老对话整理**：设置页「对话整理」+ 侧栏右键「保护对话 / 立即归档 / 移入回收站」+ `/kt-rewind tidy …`；归档用 DSH 官方归档，删除先移入插件回收站（可恢复；`autoDelete` 开启时才按保留天数到期物理清理，受工作区覆盖控制），带确认护栏与审计；回收站标题走缓存 + 独立 `titles` op 异步补全，不阻塞快照；可选自动归档/自动删除（默认：自动归档开、自动删除关）。
 - **上下文守护（Context Guard）**：把全局 MCP 收编为按对话按需挂载，支持 `auto`（触发后自动加载）/ `keep`（始终全局）/ `ask`（达到 `minTools` 门槛时在界面询问）三态；触发词按词边界匹配；状态条提供「关闭」按钮（不卸载工具；关闭状态按 sessionId + `serverName:status` 存 `localStorage` 的 `kt-rewind:cg-dismissed:<sessionId>`）。
 - **兼容自检**：`/kt-rewind selfcheck`。
@@ -158,7 +160,7 @@ DSH 原生 `dsh-compaction-basic` 已有固定提示词的交接摘要压缩；�
 
 ## 配置（插件 Config）
 
-`enabled`、`confirmVia`（auto/userQuestions/approval）、`maxArchives`、`maxArchiveBytes`、`dataDir`、`handoffEnabled`、`handoffMaxBytes`（默认 16KB）、`handoffAutoOpen`、`handoffPrebuild`（默认 false，回合结束后台预写交接底稿）、`handoffDialogPrebuild`（默认 false，设置页可勾选：打开交接弹窗时预写底稿）、`goCliPath`、`compactReplaceNative`（默认 false）、`compactThresholdPercent`（默认 0 = 宿主原生；1–99 自填百分比），以及整理策略的首次默认值 `tidyArchiveAfterDays` / `tidyDeleteAfterDays` / `tidyTrashRetentionDays` / `tidyAutoArchive` / `tidyAutoDelete` / `tidyCheckIntervalMinutes`。
+`enabled`、`confirmVia`（auto/userQuestions/approval）、`maxArchives`、`maxArchiveBytes`、`dataDir`、`handoffEnabled`、`handoffMaxBytes`（默认 16KB）、`handoffAutoOpen`、`handoffPrebuild`（默认 false，回合结束后台预写交接底稿）、`handoffDialogPrebuild`（默认 false，设置页可勾选：打开交接弹窗时预写底稿）、`goCliPath`、`squadModeEnabled`（默认 true：注入 squad 小队模式预设与队长执行门禁）、`directorRecoveryEnabled`（默认 true：导演模式现场恢复卡）、`compactReplaceNative`（默认 false）、`compactThresholdPercent`（默认 0 = 宿主原生；1–99 自填百分比），以及整理策略的首次默认值 `tidyArchiveAfterDays` / `tidyDeleteAfterDays` / `tidyTrashRetentionDays` / `tidyAutoArchive` / `tidyAutoDelete` / `tidyCheckIntervalMinutes`。
 
 > 整理策略首次从上述配置取默认，之后以 `<dataDir>/tidy/state.json`（设置页保存）为准；交接两个开关实时读取配置。
 

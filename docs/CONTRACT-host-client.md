@@ -17,12 +17,14 @@
 ```json
 {
   "version": 1,
-  "hidden": [{ "startSeq": 12, "endSeq": 48, "markerSeq": 49 }]
+  "hidden": [{ "startSeq": 12, "endSeq": 48, "markerSeq": 49, "seqs": [50, 51, 53] }]
 }
 ```
 
-- `hidden` 由投影折叠日志里的回退标记事件得到：`startSeq/endSeq` 取 `surfaceOp`，`markerSeq` 为标记事件自身 seq。
-- 客户端把 `hidden` 与 `useChat` 快照节点（`anchorSeq`/`location`/`messageId`）对应，隐藏落在区间内的旧消息行；`markerSeq` 的节点显示为「已回退到此处」分隔线。
+- `hidden` 每条区间的 `startSeq/endSeq/markerSeq` 表示一条标记区间：`startSeq/endSeq` 取标记事件的 `surfaceOp`，`markerSeq` 为标记事件自身 seq；可选字段 `seqs` 是该区间内需要一并隐藏的非 surface 生命周期事件 seq（升序去重，如失败轮锚在 `turn/end` 的「本轮运行失败」报错卡、过程卡与工具卡）。
+- `hidden` 由两类日志事件折叠得到：回退/压缩标记事件（`source.kind` 为 `plugin:kt-rewind` / `plugin:kt-rewind-compact` 的 replace 事件）产生标记区间，自身不带 `seqs`；仅日志的 `hide-range` 记录（`ignorable: true`，类型 `plugin:kt-rewind/hide-range`，载荷 `{ startSeq, endSeq, markerSeq, seqs }`）在回退 / 回退到此 / 重试 / 撤回 / 删除单条 / 删除整轮成功后追加，补上 `seqs`。
+- 同一 `markerSeq` 的标记区间与 `hide-range` 记录合并为一条：`startSeq` 取最小、`endSeq` 取最大、`seqs` 取并集，两者不互相顶掉；旧日志只有标记事件时，区间保持 `{ startSeq, endSeq, markerSeq }` 形状、不出现 `seqs`。
+- 客户端把 `hidden` 与 `useChat` 快照节点（`anchorSeq`/`location`/`messageId`）对应，隐藏落在区间内或落在 `seqs` 内的旧消息行；`markerSeq` 的节点显示为「已回退到此处」分隔线。
 
 ## Typert Remote 服务（client 按钮调 host）
 
