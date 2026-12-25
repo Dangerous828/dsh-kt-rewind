@@ -1,0 +1,117 @@
+# npm 自动发布：推 v* tag 时发布 plugin/ 下的 dsh-kt-rewind。
+#
+# 一次性准备（仓库维护者）：
+#   仓库 Settings → Secrets and variables → Actions → New repository secret
+#   名称 NPM_TOKEN，值为 npm Automation token（classic Automation 或 granular
+#   token 均可，需对 dsh-kt-rewind 有 read+write/publish 权限）。classic 账号
+#   开了 2FA 时必须用 Automation token，否则发布会卡在 OTP。
+#
+# 推荐发版流程：
+#   1. 改 plugin/package.json 的 version（同步 CHANGELOG.md）
+#   2. cd plugin && npm run verify 全绿
+#   3. git commit && git push origin main
+#   4. git tag vX.Y.Z && git push origin vX.Y.Z
+#   tag 版本必须与 plugin/package.json 的 version 一致，否则本 workflow 直接失败。
+#
+# 手动触发（workflow_dispatch）仅用于调试：可填 version 覆盖 tag 推导，
+# 但同样要与 package.json 一致；无法校验时按 package.json 版本发布并在日志警告。
+
+name: Publish
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '调试用：要发布的版本号（不带 v）。留空则按 tag 或 package.json 推导'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  id-token: write # npm publish --provenance 需要 OIDC 签名
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          cache: npm
+          cache-dependency-path: plugin/package-lock.json
+
+      # plugin/.npmrc 已设 legacy-peer-deps=true（peer 面向多个 DSH 版本区间），
+      # 因此优先 npm ci。若 lock 与 package.json 不一致导致 npm ci 失败，
+      # 回退 npm install --legacy-peer-deps，避免发布被 stale lock 卡死。
+      - name: Install dependencies
+        working-directory: plugin
+        run: |
+          if npm ci --no-audit --no-fund; then
+            echo "npm ci 成功"
+          else
+            echo "::warning::npm ci 失败（package-lock.json 与 package.json 可能不一致），回退 npm install --legacy-peer-deps"
+            npm install --no-audit --no-fund --legacy-peer-deps
+          fi
+
+      - name: Verify package version against tag
+        env:
+          DISPATCH_VERSION: ${{ inputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          pkg=$(node -p "require('./package.json').version")
+          echo "package.json version: $pkg"
+
+          candidate="${DISPATCH_VERSION:-}"
+          if [ -z "$candidate" ] && [ "$REF_TYPE" = "tag" ]; then
+            candidate="$REF_NAME"
+          fi
+
+          if [ -z "$candidate" ]; then
+            echo "::warning::未找到 tag 或 workflow_dispatch.version，跳过版本比对；将按 package.json 版本 $pkg 发布"
+          else
+            candidate="${candidate#v}"
+            echo "trigger version: $candidate"
+            if [ "$candidate" != "$pkg" ]; then
+              echo "::error::版本不一致：触发版本 $candidate ≠ plugin/package.json 的 $pkg"
+              echo "触发版本: $candidate"
+              echo "package.json 版本: $pkg"
+              exit 1
+            fi
+            echo "版本一致：$pkg"
+          fi
+
+      - name: Check npm token
+        working-directory: plugin
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "$NODE_AUTH_TOKEN" ]; then
+            echo "::error::缺少 NPM_TOKEN。请在仓库 Settings → Secrets and variables → Actions 添加 NPM_TOKEN（npm Automation token，需有 publish 权限）"
+            exit 1
+          fi
+          if ! npm whoami; then
+            echo "::error::npm whoami 失败，NPM_TOKEN 无效或无发布权限。请在仓库 Secrets 添加 NPM_TOKEN（npm Automation token，需有 dsh-kt-rewind 的 publish 权限）"
+            exit 1
+          fi
+
+      - name: Run tests
+        working-directory: plugin
+        run: npm run verify
+
+      - name: Publish to npm
+        working-directory: plugin
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public
